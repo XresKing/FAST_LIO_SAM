@@ -2,6 +2,7 @@ build/
 devel/
 .cache/
 bags/
+logs/
 
 .cache/
 .vscode/

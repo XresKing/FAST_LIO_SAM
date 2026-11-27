@@ -32,7 +32,9 @@
 // CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
+//#include <Eigen/src/Core/Matrix.h>
 #include <omp.h>
+#include <algorithm>
 #include <mutex>
 #include <math.h>
 #include <thread>
@@ -59,6 +61,10 @@
 #include <livox_ros_driver2/CustomMsg.h>
 #include "preprocess.h"
 #include <ikd-Tree/ikd_Tree.h>
+#include <std_msgs/Float32MultiArray.h>
+#include "degenerate_aware_module.hpp"
+#include "ros/publisher.h"
+#include "use-ikfom.hpp"
 
 #define INIT_TIME           (0.1)
 #define LASER_POINT_COV     (0.001)
@@ -95,6 +101,21 @@ bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 int lidar_type;
+
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project syntaxes]
+ */
+bool degeneracy_aware_subspace_projection = false;
+
+ros::Publisher pub_degeneracy_marker;
+ros::Publisher pub_eigen_values;
+
+Eigen::VectorXd g_eigenvalues = Eigen::VectorXd::Zero(6);
+Eigen::Matrix<double, 6, 6> g_eigenvectors = Eigen::Matrix<double, 6, 6>::Identity();
+bool g_is_degenerate = false;
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project syntaxes]
+ */
 
 vector<vector<int>>  pointSearchInd_surf; 
 vector<BoxPointType> cub_needrm;
@@ -719,7 +740,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
     ekfom_data.h.resize(effct_feat_num);
-
+    
     for (int i = 0; i < effct_feat_num; i++)
     {
         const PointType &laser_p  = laserCloudOri->points[i];
@@ -729,11 +750,11 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         V3D point_this = s.offset_R_L_I * point_this_be + s.offset_T_L_I;
         M3D point_crossmat;
         point_crossmat<<SKEW_SYM_MATRX(point_this);
-
+        
         /*** get the normal vector of closest surface/corner ***/
         const PointType &norm_p = corr_normvect->points[i];
         V3D norm_vec(norm_p.x, norm_p.y, norm_p.z);
-
+        
         /*** calculate the Measuremnt Jacobian matrix H ***/
         V3D C(s.rot.conjugate() *norm_vec);
         V3D A(point_crossmat * C);
@@ -746,12 +767,122 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         {
             ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
         }
-
+        
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
     }
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware Subspace Projection]
+    Intent: fix the map-bending problem when going through super long hallway 
+*/
+    if (effct_feat_num > 10)
+    {
+        Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
+        Eigen::Matrix<double, 6, 6> A_geom = H_pose.transpose() * H_pose;
+
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
+        g_eigenvalues  = saes.eigenvalues();  // 升序
+        g_eigenvectors = saes.eigenvectors();
+
+
+        double deg_thresh = std::max(g_eigenvalues(5) * 1e-3, 20.0);
+        g_is_degenerate = (g_eigenvalues(0) < deg_thresh);
+
+        if (g_is_degenerate)
+        {
+            Eigen::Matrix<double, 6, 6> P_safe = Eigen::Matrix<double, 6, 6>::Identity();
+            for (int k = 0; k < 6; ++k)
+            {
+                if (g_eigenvalues(k) < deg_thresh)
+                {
+                    P_safe -= g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                }
+            }
+            ekfom_data.h_x.leftCols<6>() = H_pose * P_safe;
+        }
+    }
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware Subspace Projection]
+ */
     solve_time += omp_get_wtime() - solve_start_;
 }
+
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project publisher]
+ */
+void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
+{
+    if (pub_eigen_values.getNumSubscribers() > 0)
+    {
+        std_msgs::Float32MultiArray eig_msg;
+        eig_msg.data.resize(6);
+        for (int i = 0; i < 6; ++i)
+        {
+            eig_msg.data[i] = static_cast<float>(g_eigenvalues(i));
+        }
+        pub_eigen_values.publish(eig_msg);
+    }
+
+    if (pub_degeneracy_marker.getNumSubscribers() > 0)
+    {
+        visualization_msgs::Marker marker;
+        marker.header.frame_id = "camera_init"; // FAST-LIO 的世界坐标系
+        marker.header.stamp = stamp;
+        marker.ns = "degeneracy";
+        marker.id = 0;
+        marker.type = visualization_msgs::Marker::ARROW;
+        marker.action = visualization_msgs::Marker::ADD;
+
+        // 提取最小特征值对应的平移退化向量 (World 系)
+        Eigen::Vector3d v_deg_pos = g_eigenvectors.block<3, 1>(0, 0);
+        if (v_deg_pos.norm() > 1e-5)
+        {
+            v_deg_pos.normalize();
+        }
+
+        // 箭头起点：当前机器人世界坐标系位置
+        geometry_msgs::Point p_start;
+        p_start.x = state.pos(0);
+        p_start.y = state.pos(1);
+        p_start.z = state.pos(2);
+
+        // 箭头终点：起点沿退化方向延伸 2.0 米
+        geometry_msgs::Point p_end;
+        const double arrow_length = 2.0;
+        p_end.x = p_start.x + arrow_length * v_deg_pos(0);
+        p_end.y = p_start.y + arrow_length * v_deg_pos(1);
+        p_end.z = p_start.z + arrow_length * v_deg_pos(2);
+
+        marker.points.push_back(p_start);
+        marker.points.push_back(p_end);
+
+        // 箭头线宽
+        marker.scale.x = 0.08; // 轴径
+        marker.scale.y = 0.16; // 箭头直径
+        marker.scale.z = 0.20; // 箭头长度
+
+        // 状态显色：严重退化显示为高亮红色，几何良好显示为绿色
+        if (g_is_degenerate)
+        {
+            marker.color.r = 1.0f;
+            marker.color.g = 0.0f;
+            marker.color.b = 0.0f;
+            marker.color.a = 0.9f;
+        }
+        else
+        {
+            marker.color.r = 0.0f;
+            marker.color.g = 1.0f;
+            marker.color.b = 0.0f;
+            marker.color.a = 0.4f;
+        }
+
+        pub_degeneracy_marker.publish(marker);
+    }
+}
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project publisher]
+ */
 
 int main(int argc, char** argv)
 {
@@ -791,6 +922,14 @@ int main(int argc, char** argv)
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
     nh.param<vector<double>>("mapping/extrinsic_T", extrinT, vector<double>());
     nh.param<vector<double>>("mapping/extrinsic_R", extrinR, vector<double>());
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project syntaxes]
+ */
+    nh.param<bool>("degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_aware_subspace_projection, false);
+    ROS_INFO_STREAM(ANSI_COLOR_GREEN << "Degeneracy-Aware subspace project is ON" << ANSI_COLOR_RESET);
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project syntaxes]
+ */
 
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
@@ -858,6 +997,15 @@ int main(int argc, char** argv)
             ("/Odometry", 100000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
+
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project publisher]
+ */
+    pub_degeneracy_marker = nh.advertise<visualization_msgs::Marker>("/fast_lio/degeneracy_direction", 100);
+    pub_eigen_values      = nh.advertise<std_msgs::Float32MultiArray>("/fast_lio/eigenvalues", 100);
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project publisher]
+ */
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -970,6 +1118,7 @@ int main(int argc, char** argv)
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
+            publish_degeneracy_info(ros::Time().fromSec(lidar_end_time), state_point);
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
