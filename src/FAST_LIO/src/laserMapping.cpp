@@ -36,8 +36,10 @@
 // 不要直接 include Eigen 的 src/ 内部头文件（Eigen/src/... 是实现细节，
 // 换 Eigen 版本会直接编译失败），统一用 <Eigen/Dense> 这类公开入口。
 #include <Eigen/Dense>
+#include <Eigen/src/Geometry/Transform.h>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <omp.h>
 #include <algorithm>
 #include <mutex>
@@ -72,6 +74,7 @@
 #include "ros/console.h"
 #include "ros/publisher.h"
 #include "use-ikfom.hpp"
+#include "pose_graph.hpp"
 
 #define INIT_TIME           (0.1)
 #define LASER_POINT_COV     (0.001)
@@ -132,6 +135,20 @@ bool g_is_degenerate = false;
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware project syntaxes]
  */
+
+ /****
+ * [PGO MODIFICATION BEGIN: graph]
+ ****/
+ PgoConfig pgo_config_;
+ std::unique_ptr<PgoBackend> pgo_backend_;
+
+ KeyFrameData tmp_keyframe;
+ bool has_last_keyframe = false;
+ double last_keyframe_stamp = 0.0;
+ Eigen::Isometry3d last_keyframe_odom_pose_lidar = Eigen::Isometry3d::Identity();
+  /****
+ * [PGO MODIFICATION END: graph]
+ ****/
 
 vector<vector<int>>  pointSearchInd_surf; 
 vector<BoxPointType> cub_needrm;
@@ -1155,6 +1172,8 @@ int main(int argc, char** argv)
     nh.param<double>("degeneracy_aware_feature/gyr_quiet_thresh", degeneracy_params.gyr_quiet_thresh, 0.15);
     nh.param<double>("degeneracy_aware_feature/mu_thresh", degeneracy_params.mu_thresh, 0.3);
     nh.param<bool>("degeneracy_aware_feature/legacy_h_attenuation_en", degeneracy_params.legacy_h_attenuation_en, false);
+
+    //nh.param<bool>("pgo_backend/enable", )
     ROS_INFO_STREAM(ANSI_COLOR_GREEN
         << "Degeneracy-Aware: subspace_projection="
         << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")

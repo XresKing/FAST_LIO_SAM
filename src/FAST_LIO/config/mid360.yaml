@@ -49,3 +49,28 @@ degeneracy_aware_feature:
     acc_quiet_thresh: 0.35    # m/s^2  低动态窗口判据，手持用；无人机可放宽到 0.8
     acc_std_thresh: 0.25      # m/s^2
     gyr_quiet_thresh: 0.15    # rad/s
+
+pgo_backend:
+    enable: true
+    keyframe_distance: 1.0
+    keyframe_angle_deg: 10.0
+    keyframe_max_interval: 2.0
+    keyframe_voxel_leaf: 0.4
+
+    enable_loop_factors: false
+
+    loop_min_index_gap: 50
+    loop_candidate_num: 5
+    loop_submap_half_width: 10
+    loop_min_time_gap: 30.0
+    loop_search_radius: 15.0
+
+    icp_max_iterations: 50
+    icp_min_inliers: 150
+    icp_min_inlier_ratio: 0.2
+    icp_max_correspondence: 1.5
+    icp_fitness_threshold: 0.25
+    gicp_voxel_leaf: 0.3
+
+    publish_global_map: true
+    global_map_voxel_lear: 0.1
