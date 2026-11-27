@@ -33,6 +33,9 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 //#include <Eigen/src/Core/Matrix.h>
+// 不要直接 include Eigen 的 src/ 内部头文件（Eigen/src/... 是实现细节，
+// 换 Eigen 版本会直接编译失败），统一用 <Eigen/Dense> 这类公开入口。
+#include <Eigen/Dense>
 #include <omp.h>
 #include <algorithm>
 #include <mutex>
@@ -63,6 +66,7 @@
 #include <ikd-Tree/ikd_Tree.h>
 #include <std_msgs/Float32MultiArray.h>
 #include "degenerate_aware_module.hpp"
+#include "ros/console.h"
 #include "ros/publisher.h"
 #include "use-ikfom.hpp"
 
@@ -105,7 +109,9 @@ int lidar_type;
 /****
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project syntaxes]
  */
-bool degeneracy_aware_subspace_projection = false;
+ // bool degeneracy_aware_subspace_projection = false;
+degen::Params degeneracy_params;
+degen::GeometryMetrics geometry_metrics;
 
 ros::Publisher pub_degeneracy_marker;
 ros::Publisher pub_eigen_values;
@@ -775,54 +781,126 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware Subspace Projection]
     Intent: fix the map-bending problem when going through super long hallway 
 */
-    if (effct_feat_num > 10 && degeneracy_aware_subspace_projection)
+    geometry_metrics.valid = false;
+    if (effct_feat_num > 10 &&
+        (degeneracy_params.diagnostics_en || degeneracy_params.degeneracy_aware_subspace_projection))
         {
-            // extract 6-DOF matrix A 
+            // 原始 6 列：0-2 是世界系平移（单位法向量，无量纲），
+            //           3-5 是体系旋转（[p]x R^T n，量纲为米）
             Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
-            Eigen::Matrix<double, 6, 6> A_geom = H_pose.transpose() * H_pose;
+
+            // 坐标系统一到body(IMU)系
+            Eigen::Matrix3d R_wi = s.rot.toRotationMatrix();
+
+            // calculate Lchar as intented
+            double sum_sq_dist = 0.0;
+            for(int i = 0; i < effct_feat_num; ++i)
+            {
+                const auto& point = laserCloudOri->points[i];
+                sum_sq_dist += (point.x * point.x + point.y * point.y + point.z * point.z);
+            }
+            double L_char = std::sqrt(sum_sq_dist / effct_feat_num);
+            L_char = std::max(L_char, 1.0);
+
+            // T满足 H_u = H_pose * T：
+            // 平移列右乘 R_wi 转到体系，旋转列除以 L_char 消掉米的单位。
+            const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+            Eigen::Matrix<double, 6, 6> T = Eigen::Matrix<double, 6, 6>::Zero();
+            T.topLeftCorner<3, 3>()     = R_wi;
+            T.bottomRightCorner<3, 3>() = I3 / L_char;
+
+            Eigen::Matrix<double, Eigen::Dynamic, 6> H_u = H_pose * T;
+
+            // 每个元属于0～1， 平均每个点在自由度上提供多少信息
+            Eigen::Matrix<double, 6, 6> A_geom = ((H_u.transpose() * H_u) / effct_feat_num);
+            Eigen::Matrix3d A_tt = A_geom.topLeftCorner<3,3>();
+            Eigen::Matrix3d A_tr = A_geom.topRightCorner<3,3>();
+            Eigen::Matrix3d A_rt = A_geom.bottomLeftCorner<3,3>();
+            Eigen::Matrix3d A_rr = A_geom.bottomRightCorner<3,3>();
+
+            constexpr double EPS = 1e-9;
+            Eigen::Matrix3d A_tt_damped = A_tt + EPS * I3;
+            Eigen::Matrix3d A_rr_damped = A_rr + EPS * I3;
+            bool tt_invertible = std::abs(A_tt_damped.determinant()) > 1e-8;
+            bool rr_invertible = std::abs(A_rr_damped.determinant()) > 1e-8;
+
+            Eigen::Matrix3d A_tt_red = rr_invertible ? Eigen::Matrix3d(A_tt - (A_tr * A_rr_damped.inverse() * A_rt)) : A_tt;
+            Eigen::Matrix3d A_rr_red = tt_invertible ? Eigen::Matrix3d(A_rr - (A_rt * A_tt_damped.inverse() * A_tr)) : A_rr;
 
             // do SVD on A
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_trans(A_tt_red);
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_rot(A_rr_red);
+
+            double lambda_t_min = saes_trans.eigenvalues()(0);
+            double lambda_r_min = saes_rot.eigenvalues()(0);
+            Eigen::Vector3d v_t_min = saes_trans.eigenvectors().col(0);
+            Eigen::Vector3d v_r_min = saes_rot.eigenvectors().col(0);
+
+            // 注意：saes 现在分解的是归一化后的 A_geom，g_eigenvalues 的量级已经从
+            // 原来的几十~几百变成 0~1，下游所有阈值都要按新量级重新标定。
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
             g_eigenvalues = saes.eigenvalues();
             g_eigenvectors = saes.eigenvectors();
 
-            // lamda下限
-            // TODO: 这个值如果钉死太难绷了，或许用上自适应处理会更好（狭窄走廊特侦值已经到了10以下）
-            const double LAMBDA_SAFE = 80.0;
-            bool need_regularization = false;
+            // 另外保留一份未归一化的特征值作对照
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes_raw(H_pose.transpose() * H_pose);
 
-            Eigen::Matrix<double, 6, 6> A_damped = Eigen::Matrix<double, 6, 6>::Zero();
+            // 把所有雷霆数据都存到雷霆大结构体里
+            geometry_metrics.valid           = true;
+            geometry_metrics.L_char          = L_char;
+            geometry_metrics.effect_feat_num = effct_feat_num;
+            geometry_metrics.mean_res        = ekfom_data.h.cwiseAbs().mean();
             for (int k = 0; k < 6; ++k)
             {
-                double lambda_mod = g_eigenvalues(k);
-                if (lambda_mod < LAMBDA_SAFE)
-                {
-                    lambda_mod = LAMBDA_SAFE;
-                    need_regularization = true;
-                }
-                A_damped += lambda_mod * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                geometry_metrics.lambda_raw[k]  = saes_raw.eigenvalues()(k);
+                geometry_metrics.lambda_norm[k] = g_eigenvalues(k);
+                geometry_metrics.diag_norm[k]   = A_geom(k, k);
             }
-
-            // H_new = V * sqrt(Lambda_damped) * V^T
-            if (need_regularization)
+            geometry_metrics.cond_norm = g_eigenvalues(5) / std::max(g_eigenvalues(0), 1e-12);
+            for (int k = 0; k < 3; ++k)
             {
-                Eigen::Matrix<double, 6, 6> sqrt_A = Eigen::Matrix<double, 6, 6>::Zero();
+                geometry_metrics.lambda_t[k] = saes_trans.eigenvalues()(k);
+                geometry_metrics.lambda_r[k] = saes_rot.eigenvalues()(k);
+            }
+            geometry_metrics.v_t_min = v_t_min;
+            geometry_metrics.v_r_min = v_r_min;
+
+            geometry_metrics.degenrate_trans =
+                (lambda_t_min < degeneracy_params.lambda_thresh) && (std::abs(v_t_min.x()) > 0.85);
+            geometry_metrics.degenrate_rot =
+                (lambda_r_min < degeneracy_params.lambda_thresh) && (std::abs(v_r_min.y()) > 0.85);
+
+            if (degeneracy_params.degeneracy_aware_subspace_projection)
+            {
+                // lamda下限
+                const double LAMBDA_SAFE = degeneracy_params.lambda_safe_norm;
+                bool need_regularization = false;
+
                 for (int k = 0; k < 6; ++k)
                 {
-                    double lambda_mod = std::max(g_eigenvalues(k), LAMBDA_SAFE);
-                    sqrt_A += std::sqrt(lambda_mod) * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                    if (g_eigenvalues(k) < LAMBDA_SAFE) { need_regularization = true; break; }
                 }
 
-                Eigen::Matrix<double, 6, 6> S_scale = Eigen::Matrix<double, 6, 6>::Identity();
-                for (int k = 0; k < 6; ++k)
+                // H_new = V * sqrt(Lambda_damped) * V^T
+                if (need_regularization)
                 {
-                    if (g_eigenvalues(k) < LAMBDA_SAFE)
+                    Eigen::Matrix<double, 6, 6> S_scale = Eigen::Matrix<double, 6, 6>::Identity();
+                    for (int k = 0; k < 6; ++k)
                     {
-                        double scale = std::sqrt(std::max(g_eigenvalues(k), 1e-4) / LAMBDA_SAFE);
-                        S_scale -= (1.0 - scale) * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                        if (g_eigenvalues(k) < LAMBDA_SAFE)
+                        {
+                            double scale = std::sqrt(std::max(g_eigenvalues(k), 1e-4) / LAMBDA_SAFE);
+                            S_scale -= (1.0 - scale) * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                        }
                     }
+
+                    // S_scale ，T * S_scale * T^-1
+                    Eigen::Matrix<double, 6, 6> T_inv = Eigen::Matrix<double, 6, 6>::Zero();
+                    T_inv.topLeftCorner<3, 3>()       = R_wi.transpose();
+                    T_inv.bottomRightCorner<3, 3>()   = I3 * L_char;
+
+                    ekfom_data.h_x.leftCols<6>() = H_pose * (T * S_scale * T_inv);
                 }
-                ekfom_data.h_x.leftCols<6>() = H_pose * S_scale;
             }
         }
 /****
@@ -838,16 +916,35 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
 {
     if (pub_eigen_values.getNumSubscribers() > 0)
     {
+        // 话题布局（启动时会 ROS_INFO 打印一次）：
+        // [0..5]   lambda_norm  归一化后的 6 个特征值
+        // [6..11]  diag_norm    A_geom 对角线，即体系 x/y/z/roll/pitch/yaw 的边际信息
+        // [12..14] lambda_t     平移块 Schur 约简后的特征值（升序）
+        // [15..17] lambda_r     旋转块 Schur 约简后的特征值（升序）
+        // [18]     cond_norm    条件数
+        // [19]     L_char       本帧特征臂长
+        // [20]     mean_res     平均 |pd2| 残差
+        // [21]     effct_feat_num
         std_msgs::Float32MultiArray eig_msg;
-        eig_msg.data.resize(6);
+        eig_msg.data.resize(22);
         for (int i = 0; i < 6; ++i)
         {
-            eig_msg.data[i] = static_cast<float>(g_eigenvalues(i));
+            eig_msg.data[i]     = static_cast<float>(geometry_metrics.lambda_norm[i]);
+            eig_msg.data[6 + i] = static_cast<float>(geometry_metrics.diag_norm[i]);
         }
+        for (int i = 0; i < 3; ++i)
+        {
+            eig_msg.data[12 + i] = static_cast<float>(geometry_metrics.lambda_t[i]);
+            eig_msg.data[15 + i] = static_cast<float>(geometry_metrics.lambda_r[i]);
+        }
+        eig_msg.data[18] = static_cast<float>(geometry_metrics.cond_norm);
+        eig_msg.data[19] = static_cast<float>(geometry_metrics.L_char);
+        eig_msg.data[20] = static_cast<float>(geometry_metrics.mean_res);
+        eig_msg.data[21] = static_cast<float>(geometry_metrics.effect_feat_num);
         pub_eigen_values.publish(eig_msg);
     }
 
-    if (pub_degeneracy_marker.getNumSubscribers() > 0)
+    if (pub_degeneracy_marker.getNumSubscribers() > 0 && geometry_metrics.valid)
     {
         visualization_msgs::Marker marker;
         marker.header.frame_id = "camera_init"; // FAST-LIO 的世界坐标系
@@ -857,8 +954,13 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         marker.type = visualization_msgs::Marker::ARROW;
         marker.action = visualization_msgs::Marker::ADD;
 
-        // 提取最小特征值对应的平移退化向量 (World 系)
-        Eigen::Vector3d v_deg_pos = g_eigenvectors.block<3, 1>(0, 0);
+        // 提取最小特征值对应的平移退化向量
+        // 原来取的是混合 6x6 特征向量的前 3 维，那是错的：6x6 的特征向量横跨
+        // 平移和旋转两个子空间，当主模态偏旋转时前 3 维根本不是一个方向向量。
+        // 现在改用平移块 Schur 约简后的最弱轴 v_t_min，它是纯平移方向。
+        // v_t_min 存的是 IMU 体系方向，画在世界系里要先左乘 R_wi。
+        Eigen::Vector3d v_deg_pos =
+            state.rot.toRotationMatrix() * geometry_metrics.v_t_min;
         if (v_deg_pos.norm() > 1e-5)
         {
             v_deg_pos.normalize();
@@ -886,6 +988,9 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         marker.scale.z = 0.20; // 箭头长度
 
         // 状态显色：严重退化显示为高亮红色，几何良好显示为绿色
+        // g_is_degenerate 原先声明后从未被赋值，箭头永远是绿色。现在由本帧的
+        // 平移/旋转退化标志置位。
+        g_is_degenerate = geometry_metrics.degenrate_trans || geometry_metrics.degenrate_rot;
         if (g_is_degenerate)
         {
             marker.color.r = 1.0f;
@@ -902,6 +1007,29 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         }
 
         pub_degeneracy_marker.publish(marker);
+
+        // 第二支箭头：旋转块最弱轴（退化的转轴，走廊里若是 pitch 退化应指向体系 y）。
+        // 与平移退化分开画，避免把两种完全不同的退化混成一个方向。
+        visualization_msgs::Marker marker_rot = marker;
+        marker_rot.id = 1;
+        marker_rot.points.clear();
+        Eigen::Vector3d v_deg_rot =
+            state.rot.toRotationMatrix() * geometry_metrics.v_r_min;
+        if (v_deg_rot.norm() > 1e-5)
+        {
+            v_deg_rot.normalize();
+        }
+        geometry_msgs::Point p_end_rot;
+        p_end_rot.x = p_start.x + arrow_length * v_deg_rot(0);
+        p_end_rot.y = p_start.y + arrow_length * v_deg_rot(1);
+        p_end_rot.z = p_start.z + arrow_length * v_deg_rot(2);
+        marker_rot.points.push_back(p_start);
+        marker_rot.points.push_back(p_end_rot);
+        marker_rot.color.r = geometry_metrics.degenrate_rot ? 1.0f : 0.0f;
+        marker_rot.color.g = 0.4f;
+        marker_rot.color.b = 1.0f;
+        marker_rot.color.a = geometry_metrics.degenrate_rot ? 0.9f : 0.4f;
+        pub_degeneracy_marker.publish(marker_rot);
     }
 }
 /****
@@ -949,8 +1077,25 @@ int main(int argc, char** argv)
 /****
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project syntaxes]
  */
-    nh.param<bool>("degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_aware_subspace_projection, false);
-    ROS_INFO_STREAM(ANSI_COLOR_GREEN << "Degeneracy-Aware subspace project is ON" << ANSI_COLOR_RESET);
+    nh.param<bool>("degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_params.degeneracy_aware_subspace_projection, false);
+    nh.param<bool>("degeneracy_aware_feature/diagnostics_en", degeneracy_params.diagnostics_en, false);
+    nh.param<double>("degeneracy_aware_feature/lambda_thresh", degeneracy_params.lambda_thresh, 0.02);
+    nh.param<double>("degeneracy_aware_feature/lambda_safe_norm", degeneracy_params.lambda_safe_norm, 0.05);
+    // 原来这里无条件打印 "is ON"，不管开关是不是 false，看日志会被误导
+    ROS_INFO_STREAM(ANSI_COLOR_GREEN
+        << "Degeneracy-Aware: subspace_projection="
+        << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")
+        << ", diagnostics=" << (degeneracy_params.diagnostics_en ? "ON" : "OFF")
+        << ", lambda_thresh=" << degeneracy_params.lambda_thresh
+        << ", lambda_safe_norm=" << degeneracy_params.lambda_safe_norm
+        << ANSI_COLOR_RESET);
+    if (degeneracy_params.diagnostics_en)
+    {
+        ROS_INFO_STREAM(ANSI_COLOR_CYAN
+            << "/fast_lio/eigenvalues layout: [0..5]lambda_norm [6..11]diag_norm(x,y,z,roll,pitch,yaw) "
+            << "[12..14]lambda_t [15..17]lambda_r [18]cond [19]L_char [20]mean_res [21]n_feat"
+            << ANSI_COLOR_RESET);
+    }
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware project syntaxes]
  */
@@ -1142,6 +1287,19 @@ int main(int argc, char** argv)
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
+            // 退化告警统一放在这里：h_share_model 内部每帧会被 IEKF 迭代调用多次，
+            // 在那里打日志会一帧刷多条。这里每帧只报一次，并用 THROTTLE 限流。
+            if (geometry_metrics.valid && geometry_metrics.degenrate_trans)
+            {
+                ROS_WARN_THROTTLE(1.0, "X方向(前进方向)可能存在退化: lambda_t_min=%.4f",
+                                  geometry_metrics.lambda_t[0]);
+            }
+            if (geometry_metrics.valid && geometry_metrics.degenrate_rot)
+            {
+                ROS_WARN_THROTTLE(1.0, "Y俯仰角可能存在退化: lambda_r_min=%.4f",
+                                  geometry_metrics.lambda_r[0]);
+            }
+            geometry_metrics.timestamp = lidar_end_time;
             publish_degeneracy_info(ros::Time().fromSec(lidar_end_time), state_point);
 
             /*** add the feature points to map kdtree ***/
