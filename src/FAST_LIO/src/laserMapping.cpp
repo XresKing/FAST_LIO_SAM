@@ -775,32 +775,56 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware Subspace Projection]
     Intent: fix the map-bending problem when going through super long hallway 
 */
-    if (effct_feat_num > 10)
-    {
-        Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
-        Eigen::Matrix<double, 6, 6> A_geom = H_pose.transpose() * H_pose;
-
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
-        g_eigenvalues  = saes.eigenvalues();  // 升序
-        g_eigenvectors = saes.eigenvectors();
-
-
-        double deg_thresh = std::max(g_eigenvalues(5) * 1e-3, 20.0);
-        g_is_degenerate = (g_eigenvalues(0) < deg_thresh);
-
-        if (g_is_degenerate)
+    if (effct_feat_num > 10 && degeneracy_aware_subspace_projection)
         {
-            Eigen::Matrix<double, 6, 6> P_safe = Eigen::Matrix<double, 6, 6>::Identity();
+            // extract 6-DOF matrix A 
+            Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
+            Eigen::Matrix<double, 6, 6> A_geom = H_pose.transpose() * H_pose;
+
+            // do SVD on A
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
+            g_eigenvalues = saes.eigenvalues();
+            g_eigenvectors = saes.eigenvectors();
+
+            // lamda下限
+            // TODO: 这个值如果钉死太难绷了，或许用上自适应处理会更好（狭窄走廊特侦值已经到了10以下）
+            const double LAMBDA_SAFE = 80.0;
+            bool need_regularization = false;
+
+            Eigen::Matrix<double, 6, 6> A_damped = Eigen::Matrix<double, 6, 6>::Zero();
             for (int k = 0; k < 6; ++k)
             {
-                if (g_eigenvalues(k) < deg_thresh)
+                double lambda_mod = g_eigenvalues(k);
+                if (lambda_mod < LAMBDA_SAFE)
                 {
-                    P_safe -= g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                    lambda_mod = LAMBDA_SAFE;
+                    need_regularization = true;
                 }
+                A_damped += lambda_mod * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
             }
-            ekfom_data.h_x.leftCols<6>() = H_pose * P_safe;
+
+            // H_new = V * sqrt(Lambda_damped) * V^T
+            if (need_regularization)
+            {
+                Eigen::Matrix<double, 6, 6> sqrt_A = Eigen::Matrix<double, 6, 6>::Zero();
+                for (int k = 0; k < 6; ++k)
+                {
+                    double lambda_mod = std::max(g_eigenvalues(k), LAMBDA_SAFE);
+                    sqrt_A += std::sqrt(lambda_mod) * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                }
+
+                Eigen::Matrix<double, 6, 6> S_scale = Eigen::Matrix<double, 6, 6>::Identity();
+                for (int k = 0; k < 6; ++k)
+                {
+                    if (g_eigenvalues(k) < LAMBDA_SAFE)
+                    {
+                        double scale = std::sqrt(std::max(g_eigenvalues(k), 1e-4) / LAMBDA_SAFE);
+                        S_scale -= (1.0 - scale) * g_eigenvectors.col(k) * g_eigenvectors.col(k).transpose();
+                    }
+                }
+                ekfom_data.h_x.leftCols<6>() = H_pose * S_scale;
+            }
         }
-    }
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware Subspace Projection]
  */
