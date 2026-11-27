@@ -6,6 +6,7 @@ Developer: XresKing Howard <XresKing1109935337@outlook.com>
 This file implements loop detection and pose graph optimization.
 */
 #include "pose_graph.hpp"
+#include "diagnostic_io.hpp"
 #include "common_lib.h"
 #include "degenerate_aware_module.hpp"
 #include "ros/console.h"
@@ -151,7 +152,7 @@ gtsam::ISAM2Params makeIsamParams()
 // 超绝构建函数
 PgoBackend::PgoBackend(const PgoConfig& config) : config_(config), isam_(makeIsamParams())
 {
-    ;
+    initializeDiagnostics();
 }
 
 PgoBackend::~PgoBackend()
@@ -178,6 +179,21 @@ void PgoBackend::stop()
     queue_cv_.notify_all();
     if(worker_thread_.joinable())
         worker_thread_.join();
+    if(!config_.diagnostics_directory.empty())
+    {
+        // stop() is idempotent. Replace only this run's completion marker.
+        std::ofstream final;
+        if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
+        {
+            final << "last_successful_batch,keyframes,estimates,verified_loops\n"
+                  << graph_version_.load() << ',' << keyframes_.size() << ','
+                  << optimized_estimates_.size() << ',' << loop_constraints_.size() << '\n';
+            diagnostic::check(final, "pgo_final.csv", true);
+        }
+        for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
+                        &loop_log_, &gravity_log_, &residual_log_})
+            diagnostic::check(*out, "PGO logs", true);
+    }
 }
 
 bool PgoBackend::enqueueKeyframe(KeyFrameData keyframe)
@@ -214,6 +230,13 @@ void PgoBackend::workerLoop()
         catch (const std::exception &error)
         {
             ROS_ERROR_STREAM("[PGO] Faied to process keyframe " << current_keyframe.id << ": " << error.what());
+            if(!config_.diagnostics_directory.empty())
+            {
+                std::ofstream errors(config_.diagnostics_directory + "/pgo_errors.txt", std::ios::app);
+                errors << "keyframe=" << current_keyframe.id << " next_batch="
+                       << graph_version_.load() + 1 << ' ' << error.what() << '\n';
+                diagnostic::check(errors, "pgo_errors.txt", true);
+            }
         }
     }
 }
@@ -225,6 +248,18 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
     const gtsam::Symbol current_symbol('x', keyframe.id);
     const gtsam::Pose3 current_pose = toPose3(keyframe.odom_pose_lidar);
     gtsam::Pose3 current_initial_pose = current_pose;
+    if(keyframe_log_.is_open())
+    {
+        keyframe_log_ << graph_version_.load() + 1 << ',' << keyframe.id << ','
+                      << keyframe.frontend_frame_id << ',' << keyframe.stamp << ','
+                      << (keyframe.cloud_lidar ? keyframe.cloud_lidar->size() : 0);
+        diagnostic::pose(keyframe_log_, keyframe.odom_pose_lidar);
+        diagnostic::pose(keyframe_log_, keyframe.imu_T_lidar);
+        keyframe_log_ << ',' << keyframe.interval.samples << ',' << keyframe.interval.invalid_samples
+                      << ',' << keyframe.interval.start_stamp << ',' << keyframe.interval.end_stamp
+                      << ',' << keyframe.interval.last_frame_id << '\n';
+        diagnostic::check(keyframe_log_, "keyframes.csv");
+    }
 
     if(keyframes_.empty())
     {
@@ -234,6 +269,8 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
         graph_.add(gtsam::PriorFactor<gtsam::Pose3>(
             current_symbol, current_pose, gtsam::noiseModel::Diagonal::Sigmas(sigmas)
         ));
+        writeFactorDiagnostic("prior", keyframe.id, keyframe.id, keyframe.odom_pose_lidar,
+                              pgo::Matrix6::Identity() * 1e-16);
     }
     else
     {
@@ -285,15 +322,40 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
             gtsam::noiseModel::Diagonal::Sigmas(sigmas),
             gtsam::Unit3(-gravity.acceleration_lidar.normalized())));
     }
+    if(gravity_log_.is_open())
+    {
+        const Eigen::Vector3d measured = gravity.acceleration_lidar.norm() > 1e-6 &&
+            gravity.acceleration_lidar.allFinite()
+            ? Eigen::Vector3d(-gravity.acceleration_lidar.normalized())
+            : Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+        const Eigen::Vector3d reference = gravity_reference_initialized_
+            ? Eigen::Vector3d(gravity_reference_map_.unitVector())
+            : Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+        gravity_log_ << graph_version_.load() + 1 << ',' << keyframe.id << ','
+                     << keyframe.frontend_frame_id << ',' << keyframe.stamp << ','
+                     << valid_gravity << ',' << config_.enable_gravity_factors << ','
+                     << gravity.valid << ',' << gravity.frame_id << ',' << gravity.stamp << ','
+                     << gravity.samples << ',' << gravity.first_imu_stamp << ',' << gravity.last_imu_stamp
+                     << ',' << gravity.acc_norm_mean << ',' << gravity.acc_norm_std << ',' << gravity.gyr_norm_max;
+        for(int i = 0; i < 3; ++i) gravity_log_ << ',' << gravity.acceleration_lidar(i);
+        for(int i = 0; i < 3; ++i) gravity_log_ << ',' << measured(i);
+        for(int i = 0; i < 3; ++i) gravity_log_ << ',' << reference(i);
+        gravity_log_ << ',' << config_.gravity_factor_sigma_deg / degen::kRad2Deg << ','
+                     << gravity_reference_initialized_ << '\n';
+        diagnostic::check(gravity_log_, "gravity.csv");
+    }
     initial_estimates_.insert(current_symbol, current_initial_pose);
 
     LoopConstraint best_constraint;
     bool has_verified_loop = false;
     const std::vector<std::size_t> candidate_indices = detectLoopCandidates(keyframe);
+    std::vector<LoopConstraint> attempted_loops;
     for(const std::size_t candidate_index : candidate_indices)
     {
         LoopConstraint candidate_constraint;
-        if(!verifyLoopByRegistration(keyframe, candidate_index, candidate_constraint)) 
+        const bool verified = verifyLoopByRegistration(keyframe, candidate_index, candidate_constraint);
+        if(loop_log_.is_open()) attempted_loops.push_back(candidate_constraint);
+        if(!verified)
             continue;
         if(!has_verified_loop || candidate_constraint.fitness_score < best_constraint.fitness_score)
         {
@@ -301,6 +363,9 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
             has_verified_loop = true;
         }
     }
+
+    for(const auto& loop : attempted_loops)
+        writeLoopDiagnostic(keyframe, loop, has_verified_loop && loop.target_id == best_constraint.target_id);
 
     if(has_verified_loop)
     {
@@ -318,6 +383,8 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
             graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
                 gtsam::Symbol('x', best_constraint.target_id), current_symbol, toPose3(best_constraint.relative_pose), gtsam::noiseModel::Diagonal::Sigmas(sigmas)
             ));
+            writeFactorDiagnostic("loop", best_constraint.target_id, keyframe.id,
+                                  best_constraint.relative_pose, pgo::Matrix6::Identity() * sigma * sigma);
             ROS_INFO_STREAM("[PGO] Added loop factor " << best_constraint.target_id
                             << " -> " << best_constraint.source_id);
         }
@@ -327,6 +394,7 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
     updateIsam();
     updateMapToOdomCorrection();
     ++graph_version_;
+    writeOptimizationDiagnostics(candidate_indices.size());
 }
 
 void PgoBackend::addOdomFactor(const KeyFrameData& previous,const KeyFrameData& current)
@@ -334,15 +402,17 @@ void PgoBackend::addOdomFactor(const KeyFrameData& previous,const KeyFrameData& 
     const gtsam::Pose3 relative_pose = toPose3(previous.odom_pose_lidar).between(toPose3(current.odom_pose_lidar));
     const Eigen::Matrix3d world_R_imu = current.odom_pose_lidar.linear() *
                                       current.imu_T_lidar.linear().transpose();
+    const char* noise_status = "unknown";
     const pgo::Matrix6 covariance = pgo::odomCovariance(
         current.interval, current.stamp, current.frontend_frame_id,
-        world_R_imu, current.imu_T_lidar, config_.odom_covariance);
+        world_R_imu, current.imu_T_lidar, config_.odom_covariance, &noise_status);
     const gtsam::SharedNoiseModel noise =
         gtsam::noiseModel::Gaussian::Covariance(covariance);
 
     graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
         gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, noise
     ));
+    writeFactorDiagnostic("odom", previous.id, current.id, toIsometry(relative_pose), covariance, noise_status);
 }
 
 void PgoBackend::addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData &previous, const KeyFrameData &current)
@@ -440,14 +510,21 @@ pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::siz
 
 bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std::size_t candidate_index, LoopConstraint& constraint) const
 {
+    constraint.source_id = current.id;
+    if(candidate_index < keyframes_.size()) constraint.target_id = keyframes_[candidate_index].id;
+    constraint.rejection_reason = "invalid_input";
     if(candidate_index >= keyframes_.size() || !current.cloud_lidar || current.cloud_lidar -> empty())
         return false;
 
     const KeyFrameData& candidate = keyframes_[candidate_index];
+    constraint.target_id = candidate.id;
     const double t_build_0 = omp_get_wtime();
     pcl::PointCloud<PointType>::Ptr target_submap = buildCandidatesSubmap(candidate_index);
     if(target_submap -> empty())
+    {
+        constraint.rejection_reason = "empty_submap";
         return false;
+    }
     const double t_build_1 = omp_get_wtime();
 
     Eigen::Isometry3d map_from_target = map_to_odom_ * candidate.odom_pose_lidar;
@@ -455,12 +532,19 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
     if(optimized_estimates_.exists(target_symbol))
         map_from_target = toIsometry(optimized_estimates_.at<gtsam::Pose3>(target_symbol));
     const Eigen::Isometry3d initial_target_from_source = map_from_target.inverse() * map_to_odom_ * current.odom_pose_lidar;
+    constraint.initial_relative_pose = initial_target_from_source;
 
     const double gicp_leaf = std::max(config_.gicp_voxel_leaf, config_.keyframe_voxel_leaf);
     pcl::PointCloud<PointType>::Ptr source_gicp = voxelSelect(current.cloud_lidar, gicp_leaf);
     pcl::PointCloud<PointType>::Ptr target_gicp = voxelSelect(target_submap, gicp_leaf);
 
-    if(source_gicp -> empty() || target_gicp -> empty()) return false;
+    constraint.source_points = source_gicp->size();
+    constraint.target_points = target_gicp->size();
+    if(source_gicp -> empty() || target_gicp -> empty())
+    {
+        constraint.rejection_reason = "empty_registration_cloud";
+        return false;
+    }
 
     const double t_gicp_0 = omp_get_wtime();
     auto source_native = toSmallGicpCloud(*source_gicp);
@@ -534,6 +618,16 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
     constraint.relative_pose.matrix() = target_from_source;
     constraint.fitness_score = fitness;
     constraint.inlier_count = inlier_count;
+    constraint.inlier_ratio = inlier_ratio;
+    constraint.converged = result.converged;
+    constraint.registration_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
+    constraint.rejection_reason = !result.converged ? "not_converged" :
+        !target_from_source.allFinite() ? "nonfinite_transform" :
+        inlier_count < config_.icp_min_inliers ? "too_few_inliers" :
+        inlier_ratio < config_.icp_min_inlier_ratio ? "low_inlier_ratio" :
+        !std::isfinite(fitness) ? "nonfinite_fitness" :
+        fitness > config_.icp_fitness_threshold ? "high_fitness" : "verified";
+    constraint.verified = constraint.rejection_reason == "verified";
 
     const double t_build_ms = (t_build_1 - t_build_0) * 1000.0;
     const double t_gicp_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
@@ -552,10 +646,161 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
 
 void PgoBackend::updateIsam()
 {
+    if(residual_log_.is_open())
+    {
+        try
+        {
+            gtsam::Values before = optimized_estimates_;
+            before.insert(initial_estimates_);
+            writeResidualDiagnostics(isam_.getFactorsUnsafe(), before, "before");
+            writeResidualDiagnostics(graph_, before, "before", isam_.getFactorsUnsafe().size());
+        }
+        catch(const std::exception& error)
+        {
+            ROS_ERROR_STREAM("[diagnostics] Disabling residual log: " << error.what());
+            residual_log_.close();
+        }
+    }
     isam_.update(graph_, initial_estimates_);
     graph_.resize(0);
     initial_estimates_.clear();
     optimized_estimates_ = isam_.calculateEstimate();
+    if(residual_log_.is_open())
+    {
+        try { writeResidualDiagnostics(isam_.getFactorsUnsafe(), optimized_estimates_, "after"); }
+        catch(const std::exception& error)
+        {
+            ROS_ERROR_STREAM("[diagnostics] Disabling residual log: " << error.what());
+            residual_log_.close();
+        }
+    }
+}
+
+void PgoBackend::initializeDiagnostics()
+{
+    if(config_.diagnostics_directory.empty()) return;
+    const std::string prefix = config_.diagnostics_directory + "/";
+    if(diagnostic::open(keyframe_log_, prefix + "keyframes.csv"))
+    {
+        keyframe_log_ << "batch,id,frame_id,t,cloud_points";
+        diagnostic::poseHeader(keyframe_log_, "odom_lidar_");
+        diagnostic::poseHeader(keyframe_log_, "imu_T_lidar_");
+        keyframe_log_ << ",interval_samples,interval_invalid_samples,interval_start,interval_end,interval_last_frame_id\n";
+    }
+    if(diagnostic::open(pose_history_log_, prefix + "optimized_poses.csv"))
+    {
+        pose_history_log_ << "batch,id,frame_id,t";
+        diagnostic::poseHeader(pose_history_log_, "map_lidar_");
+        pose_history_log_ << '\n';
+    }
+    if(diagnostic::open(batch_log_, prefix + "optimization_batches.csv"))
+    {
+        batch_log_ << "batch,latest_id,latest_t,keyframes,verified_loops,factors,candidates";
+        diagnostic::poseHeader(batch_log_, "map_T_odom_");
+        batch_log_ << '\n';
+    }
+    if(diagnostic::open(factor_log_, prefix + "pose_factors.csv"))
+    {
+        factor_log_ << "batch,factor_index,type,from_id,to_id,noise_status";
+        diagnostic::poseHeader(factor_log_, "measurement_");
+        for(int r = 0; r < 6; ++r)
+            for(int c = 0; c < 6; ++c) factor_log_ << ",cov_" << r << c;
+        factor_log_ << '\n';
+    }
+    if(diagnostic::open(loop_log_, prefix + "loop_candidates.csv"))
+    {
+        loop_log_ << "batch,source_id,target_id,source_t,converged,verified,selected,inserted,reason,fitness,inliers,inlier_ratio,source_points,target_points,registration_ms,sigma";
+        diagnostic::poseHeader(loop_log_, "initial_target_T_source_");
+        diagnostic::poseHeader(loop_log_, "target_T_source_");
+        loop_log_ << '\n';
+    }
+    if(diagnostic::open(gravity_log_, prefix + "gravity.csv"))
+        gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized\n";
+    if(diagnostic::open(residual_log_, prefix + "factor_residuals.csv"))
+        residual_log_ << "batch,phase,factor_index,type,from_id,to_id,dim,e0,e1,e2,e3,e4,e5,whitened_squared_norm\n";
+}
+
+void PgoBackend::writeFactorDiagnostic(const char* type, std::size_t from, std::size_t to,
+                                     const Eigen::Isometry3d& measurement,
+                                     const pgo::Matrix6& covariance, const char* noise_status)
+{
+    if(!factor_log_.is_open()) return;
+    factor_log_ << graph_version_.load() + 1 << ',' << isam_.getFactorsUnsafe().size() + graph_.size() - 1
+                << ',' << type << ',' << from << ',' << to << ',' << noise_status;
+    diagnostic::pose(factor_log_, measurement);
+    for(int r = 0; r < 6; ++r)
+        for(int c = 0; c < 6; ++c) factor_log_ << ',' << covariance(r, c);
+    factor_log_ << '\n';
+    diagnostic::check(factor_log_, "pose_factors.csv");
+}
+
+void PgoBackend::writeLoopDiagnostic(const KeyFrameData& current, const LoopConstraint& loop,
+                                   bool selected)
+{
+    if(!loop_log_.is_open()) return;
+    loop_log_ << graph_version_.load() + 1 << ',' << loop.source_id << ',' << loop.target_id << ','
+              << current.stamp << ',' << loop.converged << ',' << loop.verified << ',' << selected
+              << ',' << (selected && config_.enable_loop_factors) << ',' << loop.rejection_reason
+              << ',' << loop.fitness_score << ',' << loop.inlier_count << ',' << loop.inlier_ratio
+              << ',' << loop.source_points << ',' << loop.target_points << ',' << loop.registration_ms
+              << ',' << (selected && config_.enable_loop_factors
+                  ? std::max(0.1, std::sqrt(loop.fitness_score)) : std::numeric_limits<double>::quiet_NaN());
+    diagnostic::pose(loop_log_, loop.initial_relative_pose);
+    diagnostic::pose(loop_log_, loop.relative_pose);
+    loop_log_ << '\n';
+    diagnostic::check(loop_log_, "loop_candidates.csv");
+}
+
+void PgoBackend::writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& factors,
+                                        const gtsam::Values& values, const char* phase,
+                                        std::size_t offset)
+{
+    if(!residual_log_.is_open()) return;
+    for(std::size_t i = 0; i < factors.size(); ++i)
+    {
+        const auto* factor = dynamic_cast<const gtsam::NoiseModelFactor*>(factors[i].get());
+        if(!factor) continue;
+        const char* type = dynamic_cast<const gtsam::Pose3AttitudeFactor*>(factor) ? "gravity" :
+            dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(factor) ? "prior" : "between";
+        const gtsam::Vector error = factor->unwhitenedError(values);
+        const auto& keys = factor->keys();
+        residual_log_ << graph_version_.load() + 1 << ',' << phase << ',' << offset + i << ','
+                      << type << ',' << gtsam::Symbol(keys.front()).index() << ','
+                      << gtsam::Symbol(keys.back()).index() << ',' << error.size();
+        for(int j = 0; j < 6; ++j)
+            residual_log_ << ',' << (j < error.size() ? error(j) : std::numeric_limits<double>::quiet_NaN());
+        residual_log_ << ',' << factor->noiseModel()->whiten(error).squaredNorm() << '\n';
+    }
+    diagnostic::check(residual_log_, "factor_residuals.csv");
+}
+
+void PgoBackend::writeOptimizationDiagnostics(std::size_t candidate_count)
+{
+    if(batch_log_.is_open())
+    {
+        batch_log_ << graph_version_.load() << ',' << keyframes_.back().id << ','
+                   << keyframes_.back().stamp << ',' << keyframes_.size() << ','
+                   << loop_constraints_.size() << ',' << isam_.getFactorsUnsafe().size() << ','
+                   << candidate_count;
+        diagnostic::pose(batch_log_, map_to_odom_);
+        batch_log_ << '\n';
+    }
+    if(pose_history_log_.is_open())
+    {
+        for(const auto& frame : keyframes_)
+        {
+            const gtsam::Symbol symbol('x', frame.id);
+            if(!optimized_estimates_.exists(symbol)) continue;
+            pose_history_log_ << graph_version_.load() << ',' << frame.id << ','
+                              << frame.frontend_frame_id << ',' << frame.stamp;
+            diagnostic::pose(pose_history_log_, toIsometry(optimized_estimates_.at<gtsam::Pose3>(symbol)));
+            pose_history_log_ << '\n';
+        }
+    }
+    // One flush per optimization, no per-frame fsync or additional point clouds.
+    for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
+                    &loop_log_, &gravity_log_, &residual_log_})
+        diagnostic::check(*out, "PGO logs", true);
 }
 
 void PgoBackend::updateMapToOdomCorrection()

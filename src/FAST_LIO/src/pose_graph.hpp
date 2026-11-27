@@ -46,6 +46,7 @@
 #include <queue>
 #include <thread>
 #include <vector>
+#include <fstream>
 
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/geometry/Pose3.h>
@@ -105,6 +106,8 @@ struct KeyFrameData {
 
 struct PgoConfig {
     bool enabled                 = false;
+    // Empty disables diagnostics. Mapper supplies a unique run directory.
+    std::string diagnostics_directory;
 
     double keyframe_distance     = 1.0;
     double keyframe_angle_deg    = 10.0;
@@ -142,6 +145,14 @@ struct LoopConstraint {
     Eigen::Isometry3d relative_pose = Eigen::Isometry3d::Identity();
     double fitness_score = std::numeric_limits<double>::infinity();
     int inlier_count = 0;
+    double inlier_ratio = 0.0;
+    bool converged = false;
+    bool verified = false;
+    std::string rejection_reason = "not_attempted";
+    Eigen::Isometry3d initial_relative_pose = Eigen::Isometry3d::Identity();
+    std::size_t source_points = 0;
+    std::size_t target_points = 0;
+    double registration_ms = 0.0;
 };
 
 struct PgoSnapshot {
@@ -182,6 +193,16 @@ private:
     // gtsam::noiseModel::Diagonal::shared_ptr calculateDynamicNoiseModel(const LoopConstraint& constraint) const;
     void updateIsam();
     void updateMapToOdomCorrection();
+    void initializeDiagnostics();
+    void writeOptimizationDiagnostics(std::size_t candidate_count);
+    void writeLoopDiagnostic(const KeyFrameData& current, const LoopConstraint& loop,
+                             bool selected);
+    void writeFactorDiagnostic(const char* type, std::size_t from, std::size_t to,
+                               const Eigen::Isometry3d& measurement,
+                               const pgo::Matrix6& covariance, const char* noise_status = "configured");
+    void writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& factors,
+                                  const gtsam::Values& values, const char* phase,
+                                  std::size_t offset = 0);
 
 private:
     PgoConfig config_;
@@ -207,6 +228,8 @@ private:
     gtsam::Values optimized_estimates_;
     bool gravity_reference_initialized_ = false;
     gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
+    std::ofstream keyframe_log_, pose_history_log_, batch_log_, factor_log_;
+    std::ofstream loop_log_, gravity_log_, residual_log_;
 };
 
 

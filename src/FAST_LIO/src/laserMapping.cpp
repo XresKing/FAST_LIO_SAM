@@ -34,8 +34,14 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include "laserMapping.hpp"
 #include "IMU_Processing.hpp"
+#include "pgo_measurements.hpp"
 #include <Eigen/src/Core/Matrix.h>
+#include <mutex>
 #include <stdexcept>
+#include "diagnostic_io.hpp"
+#include <chrono>
+#include <filesystem>
+#include <unistd.h>
 
 LaserMapper* LaserMapper::instance_ = nullptr;
 volatile std::sig_atomic_t LaserMapper::pending_signal_ = 0;
@@ -306,8 +312,6 @@ void LaserMapper::initializeComponents()
     kf_.init_dyn_share(get_f, df_dx, df_dw, hShareModelWrapper,
                        num_max_iterations_, epsi);
 
-    if(pgo_config_.enabled)
-        pgo_backend_ = std::make_unique<PgoBackend>(pgo_config_);
     ROS_INFO("\033[32m" "=================================================\n" "\033[0m");
     ROS_INFO("\033[32m" "           [PGO] Backend started\n" "\033[0m");
     ROS_INFO("\033[32m" "=================================================\n" "\033[0m");
@@ -328,7 +332,133 @@ void LaserMapper::initializeFiles()
         cout << "~~~~" << ROOT_DIR << " doesn't exist" << endl;
 
     if(degeneracy_params_.diagnostics_en)
-        degeneracy_logger_.open(degeneracy_params_.path_to_logs);
+    {
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::filesystem::path parent = std::filesystem::path(root_dir_) / "Log";
+        std::error_code error;
+        std::filesystem::create_directories(parent, error);
+        for(unsigned suffix = 0; !error; ++suffix)
+        {
+            diagnostics_directory_ = (parent / ("run_" + std::to_string(micros) + "_" +
+                std::to_string(getpid()) + "_" + std::to_string(suffix))).string();
+            if(std::filesystem::create_directory(diagnostics_directory_, error)) break;
+        }
+        if(error)
+        {
+            ROS_ERROR_STREAM("[diagnostics] Cannot create run directory: " << error.message());
+            diagnostics_directory_.clear();
+        }
+        else
+        {
+            pgo_config_.diagnostics_directory = diagnostics_directory_;
+            if(diagnostic::open(pgo_publication_log_, diagnostics_directory_ + "/pgo_publications.csv"))
+                pgo_publication_log_ << "batch,stamp,keyframes,map_published,map_points\n";
+            const std::string csv = degeneracy_params_.path_to_logs.empty()
+                ? diagnostics_directory_ + "/degeneracy_log.csv" : degeneracy_params_.path_to_logs;
+            degeneracy_logger_.open(csv);
+            std::ofstream metadata;
+            if(diagnostic::open(metadata, diagnostics_directory_ + "/run_info.txt"))
+            {
+                metadata << "schema_version=1\nrun_directory=" << diagnostics_directory_
+                         << "\nfrontend_csv=" << csv << "\nnode=" << ros::this_node::getName()
+                         << "\nwall_start_unix_us=" << micros
+                         << "\npose=T_parent_child; translation_m; quaternion_xyzw"
+                         << "\nodom=camera_init; imu=body; graph_node=LiDAR; graph_frame=map"
+                         << "\nbetween_measurement=T_from_to; tangent=[rx,ry,rz,tx,ty,tz]"
+                         << "\ncovariance=row_major_6x6; rotation_rad; translation_m"
+                         << "\ngravity=negative_corrected_specific_force_in_lidar; Unit3 residual_2d"
+                         << "\natt_res_valid=quiet; z_grav_is_frontend_derived_not_ground_truth"
+                         << "\nhistory=all_nodes_each_successful_batch; final_batch=last_successful_batch_after_drain"
+                         << "\nmap_topic=/pgo/map; map_frame=map; map_version=published_graph_version"
+                         << "\nfrontend_pcd=" << root_dir_ << "PCD/scans.pcd"
+                         << "\nfrontend_pcd_frame=camera_init; pcd_is_not_optimized_map\n";
+                // Capture loaded parameters (including launch overrides), plus resolved
+                // defaults and sanitized backend values used by this process below.
+                for(const char* key : {"common", "mapping", "preprocess", "publish", "pcd_save",
+                     "degeneracy_aware_feature", "pgo_backend", "max_iteration", "point_filter_num",
+                     "feature_extract_enable", "filter_size_surf", "filter_size_map",
+                     "cube_side_length", "runtime_pos_log_enable", "/use_sim_time"})
+                {
+                    XmlRpc::XmlRpcValue value;
+                    if(nh_.getParam(key, value)) metadata << "parameter " << key << '=' << value << '\n';
+                }
+#define LOG_EFFECTIVE(value) metadata << "effective " #value "=" << value << '\n'
+                LOG_EFFECTIVE(pgo_config_.enabled);
+                LOG_EFFECTIVE(pgo_config_.keyframe_distance);
+                LOG_EFFECTIVE(pgo_config_.keyframe_angle_deg);
+                LOG_EFFECTIVE(pgo_config_.keyframe_max_interval);
+                LOG_EFFECTIVE(pgo_config_.keyframe_voxel_leaf);
+                LOG_EFFECTIVE(pgo_config_.enable_loop_factors);
+                LOG_EFFECTIVE(pgo_config_.loop_min_index_gap);
+                LOG_EFFECTIVE(pgo_config_.loop_candidate_num);
+                LOG_EFFECTIVE(pgo_config_.loop_submap_half_width);
+                LOG_EFFECTIVE(pgo_config_.loop_min_time_gap);
+                LOG_EFFECTIVE(pgo_config_.loop_search_radius);
+                LOG_EFFECTIVE(pgo_config_.icp_max_iterations);
+                LOG_EFFECTIVE(pgo_config_.icp_min_inliers);
+                LOG_EFFECTIVE(pgo_config_.icp_min_inlier_ratio);
+                LOG_EFFECTIVE(pgo_config_.icp_max_correspondence);
+                LOG_EFFECTIVE(pgo_config_.icp_fitness_threshold);
+                LOG_EFFECTIVE(pgo_config_.gicp_voxel_leaf);
+                LOG_EFFECTIVE(pgo_config_.publish_global_map);
+                LOG_EFFECTIVE(pgo_config_.global_map_voxel_lear);
+                LOG_EFFECTIVE(pgo_config_.enable_gravity_factors);
+                LOG_EFFECTIVE(pgo_config_.gravity_factor_sigma_deg);
+                LOG_EFFECTIVE(pgo_config_.odom_covariance.enabled);
+                LOG_EFFECTIVE(pgo_config_.odom_covariance.rotation_sigma);
+                LOG_EFFECTIVE(pgo_config_.odom_covariance.translation_sigma);
+                LOG_EFFECTIVE(pgo_config_.odom_covariance.lambda_floor);
+                LOG_EFFECTIVE(pgo_config_.odom_covariance.max_inflation);
+                LOG_EFFECTIVE(pgo_config_.gravity_max_imu_age);
+                LOG_EFFECTIVE(pgo_config_.gravity_max_acc_norm_error);
+                LOG_EFFECTIVE(pgo_config_.gravity_max_acc_std);
+                LOG_EFFECTIVE(pgo_config_.gravity_max_gyr_norm);
+                LOG_EFFECTIVE(num_max_iterations_);
+                LOG_EFFECTIVE(filter_size_surf_min_);
+                LOG_EFFECTIVE(filter_size_map_min_);
+                LOG_EFFECTIVE(cube_len_);
+                LOG_EFFECTIVE(time_sync_en_);
+                LOG_EFFECTIVE(time_diff_lidar_to_imu_);
+                LOG_EFFECTIVE(extrinsic_est_en_);
+                LOG_EFFECTIVE(degeneracy_params_.diagnostics_en);
+                LOG_EFFECTIVE(degeneracy_params_.degeneracy_aware_subspace_projection);
+                LOG_EFFECTIVE(degeneracy_params_.lambda_thresh_trans);
+                LOG_EFFECTIVE(degeneracy_params_.lambda_thresh_rot);
+                LOG_EFFECTIVE(degeneracy_params_.lambda_safe_norm);
+                LOG_EFFECTIVE(degeneracy_params_.mu_thresh);
+                LOG_EFFECTIVE(degeneracy_params_.legacy_h_attenuation_en);
+                LOG_EFFECTIVE(degeneracy_params_.acc_quiet_thresh);
+                LOG_EFFECTIVE(degeneracy_params_.acc_std_thresh);
+                LOG_EFFECTIVE(degeneracy_params_.gyr_quiet_thresh);
+                LOG_EFFECTIVE(gyr_cov_);
+                LOG_EFFECTIVE(acc_cov_);
+                LOG_EFFECTIVE(b_gyr_cov_);
+                LOG_EFFECTIVE(b_acc_cov_);
+                LOG_EFFECTIVE(lidar_type_);
+                LOG_EFFECTIVE(p_pre_->blind);
+                LOG_EFFECTIVE(p_pre_->N_SCANS);
+                LOG_EFFECTIVE(p_pre_->time_unit);
+                LOG_EFFECTIVE(p_pre_->SCAN_RATE);
+                LOG_EFFECTIVE(p_pre_->point_filter_num);
+                LOG_EFFECTIVE(p_pre_->feature_enabled);
+                LOG_EFFECTIVE(pcd_save_en_);
+                LOG_EFFECTIVE(pcd_save_interval_);
+                LOG_EFFECTIVE(scan_pub_en_);
+                LOG_EFFECTIVE(dense_pub_en_);
+                LOG_EFFECTIVE(scan_body_pub_en_);
+                LOG_EFFECTIVE(det_range_);
+                LOG_EFFECTIVE(fov_deg_);
+                metadata << "effective extrinsic_T=" << Lidar_T_wrt_IMU_.transpose()
+                         << "\neffective extrinsic_R=\n" << Lidar_R_wrt_IMU_ << '\n';
+#undef LOG_EFFECTIVE
+                diagnostic::check(metadata, "run_info.txt", true);
+            }
+            ROS_INFO_STREAM("[diagnostics] Run directory: " << diagnostics_directory_);
+        }
+    }
+    if(pgo_config_.enabled)
+        pgo_backend_ = std::make_unique<PgoBackend>(pgo_config_);
 }
 
 void LaserMapper::initializeSubscribersAndPublishers(ros::NodeHandle& nh)
@@ -1456,19 +1586,19 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp)
         Eigen::Vector3d mean_acc_imu = Eigen::Vector3d::Zero();
         double max_corrected_gyr = 0.0;
         bool finite_imu = true;
-        for(const auto& imu : Measures_.imu)
-        {
-            const Eigen::Vector3d acc(imu -> linear_acceleration.x,
-                                      imu -> linear_acceleration.y,
-                                      imu -> linear_acceleration.z);
-            const Eigen::Vector3d gyr(imu -> angular_velocity.x,
-                                      imu -> angular_velocity.y,
-                                      imu -> angular_velocity.z);
-            finite_imu = finite_imu && acc.allFinite() && gyr.allFinite() &&
-                         std::isfinite(imu -> header.stamp.toSec());
-            mean_acc_imu += acc;
-            max_corrected_gyr = std::max(max_corrected_gyr, (gyr - gravity_metrics_.bg).norm());
-        }
+            for(const auto& imu : Measures_.imu)
+            {
+                const Eigen::Vector3d acc(imu -> linear_acceleration.x,
+                                          imu -> linear_acceleration.y,
+                                          imu -> linear_acceleration.z);
+                const Eigen::Vector3d gyr(imu -> angular_velocity.x,
+                                          imu -> angular_velocity.y,
+                                          imu -> angular_velocity.z);
+                finite_imu = finite_imu && acc.allFinite() && gyr.allFinite() &&
+                             std::isfinite(imu -> header.stamp.toSec());
+                mean_acc_imu += acc;
+                max_corrected_gyr = std::max(max_corrected_gyr, (gyr - gravity_metrics_.bg).norm());
+            }
         mean_acc_imu /= Measures_.imu.size();
         const double mean_acc_norm = p_imu_ -> get_mean_acc().norm();
         const double acc_scale = mean_acc_norm > 1e-6 ? G_m_s2 / mean_acc_norm : 1.0;
@@ -1598,6 +1728,13 @@ void LaserMapper::publishPgoResults(const ros::Time& stamp)
         pcl::toROSMsg(*global_map, message);
         message.header = pgo_path_.header;
         pubPgoMap_.publish(message);
+    }
+    if(pgo_publication_log_.is_open())
+    {
+        pgo_publication_log_ << snapshot.version << ',' << stamp.toSec() << ','
+                             << snapshot.keyframes.size() << ',' << build_map << ','
+                             << global_map->size() << '\n';
+        diagnostic::check(pgo_publication_log_, "pgo_publications.csv", true);
     }
 
     visualization_msgs::MarkerArray markers;
@@ -1907,7 +2044,7 @@ void LaserMapper::run()
 
                     // 地面真水平时位移 d 垂直于真重力，估计器里的 dz 就全由重力
                     // 估计的倾斜决定：dz_grav = (d.x*g.x + d.y*g.y) / (-g.z)。
-                    // 不依赖静止窗口，每帧都有效，是比 z_pred 更硬的见证量。
+                    // 与前端状态同源，仅用于关联诊断，不能作为独立地面真值。
                     {
                         const V3D& g = gravity_metrics_.grav_w;
                         const double gz = -g.z();
@@ -1921,7 +2058,7 @@ void LaserMapper::run()
 
                 // 一帧一行 CSV + 终端彩色摘要（终端由 debug_en 单独控制）
                 degeneracy_logger_.write(geometry_metrics_, gravity_metrics_,
-                                         traj_metrics_);
+                                         traj_metrics_, frontend_frame_id_, state_point_);
                 degen::printConsole(geometry_metrics_, gravity_metrics_, traj_metrics_,
                                     degeneracy_params_);
             }
@@ -2037,6 +2174,7 @@ void LaserMapper::saveOutputs()
     fout_out_.close();
     fout_pre_.close();
     degeneracy_logger_.close();
+    pgo_publication_log_.close();
 
     if(runtime_pos_log_)
     {

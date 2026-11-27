@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
+#include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -170,8 +171,10 @@ inline Matrix6 odomCovariance(const IntervalCovariance& interval,
                               double stamp, std::uint64_t frame_id,
                               const Eigen::Matrix3d& world_R_imu,
                               const Eigen::Isometry3d& imu_T_lidar,
-                              const CovarianceConfig& config)
+                              const CovarianceConfig& config,
+                              const char** diagnostic_status = nullptr)
 {
+    if(diagnostic_status) *diagnostic_status = "baseline_invalid_or_stale_input";
     const Matrix6 baseline = baselineCovariance(config);
     if(!config.enabled || !config.valid() || interval.samples == 0 ||
        interval.last_frame_id != frame_id || !std::isfinite(interval.end_stamp) ||
@@ -179,6 +182,7 @@ inline Matrix6 odomCovariance(const IntervalCovariance& interval,
        !interval.extra_world.allFinite() || !isRotation(world_R_imu) ||
        !isRotation(imu_T_lidar.linear()) || !imu_T_lidar.translation().allFinite())
     {
+        if(diagnostic_status && !config.enabled) *diagnostic_status = "baseline_disabled";
         return baseline;
     }
     Matrix6 world_to_imu = Matrix6::Zero();
@@ -194,6 +198,7 @@ inline Matrix6 odomCovariance(const IntervalCovariance& interval,
     if(!normalized.allFinite() || solver.info() != Eigen::Success ||
        solver.eigenvalues().minCoeff() < 1.0 - 1e-6)
     {
+        if(diagnostic_status) *diagnostic_status = "baseline_invalid_spectrum";
         return baseline;
     }
     const Matrix6 bounded = solver.eigenvectors() *
@@ -202,7 +207,9 @@ inline Matrix6 odomCovariance(const IntervalCovariance& interval,
     Matrix6 result = sigma.asDiagonal() * bounded * sigma.asDiagonal();
     result = (0.5 * (result + result.transpose())).eval();
     Eigen::LLT<Matrix6> spd(result);
-    return result.allFinite() && spd.info() == Eigen::Success ? result : baseline;
+    const bool valid_result = result.allFinite() && spd.info() == Eigen::Success;
+    if(diagnostic_status) *diagnostic_status = valid_result ? "adaptive" : "baseline_not_spd";
+    return valid_result ? result : baseline;
 }
 
 struct GravityObservation

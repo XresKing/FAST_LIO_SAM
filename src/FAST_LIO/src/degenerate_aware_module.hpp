@@ -7,6 +7,7 @@
 #include <Eigen/src/Core/Matrix.h>
 #include <string>
 #include <fstream>
+#include <cstdint>
 #include <sensor_msgs/Imu.h>
 #include <use-ikfom.hpp>
 #include <deque>
@@ -34,7 +35,7 @@ namespace degen {
         bool degeneracy_aware_subspace_projection;
         bool diagnostics_en;
         bool debug_en;            // 终端彩色打印开关，只影响终端，不影响 CSV
-        std::string path_to_logs; // CSV 输出路径，空则用 Log/degeneracy_log.csv
+        std::string path_to_logs; // 显式 CSV 路径；空则由 mapper 分配运行目录
 
         // 平移与旋转的最小特征值量纲不可比，必须分开标定。
         // 走廊实测：lam_t 两总体只差 1.8x（没真退化），lam_r 差 6.2x。
@@ -147,17 +148,19 @@ namespace degen {
     class Logger {
     public:
         ~Logger();
-        // path 为空时写到 ROOT_DIR/Log/degeneracy_log.csv
+        // mapper 默认传入单次运行目录；直接调用且 path 为空时保留旧回退路径。
         bool open(const std::string& path);
         bool isOpen() const { return fout_.is_open(); }
         void write(const GeometryMetrics& geo,
                    const GravityMetrics& grav,
-                   const TrajMetrics&    traj);
+                   const TrajMetrics& traj, std::uint64_t frame_id,
+                   const state_ikfom& state);
         void close();
 
     private:
         void writeHeader();
         std::ofstream fout_;
+        std::size_t rows_ = 0;
     };
 
     // 终端彩色打印，1 Hz 限流。由 Params::debug_en 控制是否调用。

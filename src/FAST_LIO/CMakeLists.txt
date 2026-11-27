@@ -97,7 +97,7 @@ target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYT
 target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
 
 if(CATKIN_ENABLE_TESTING)
-  catkin_add_gtest(test_pgo_measurements test/test_pgo_measurements.cpp src/pose_graph.cpp)
+  catkin_add_gtest(test_pgo_measurements test/test_pgo_measurements.cpp src/pose_graph.cpp src/degenerate_aware_module.cpp)
   if(TARGET test_pgo_measurements)
     add_dependencies(test_pgo_measurements ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(test_pgo_measurements ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)

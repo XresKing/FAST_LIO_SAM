@@ -8,7 +8,7 @@
 
 只依赖 stdlib + numpy；matplotlib 可选（缺了自动退化为纯文本）。
 
-CSV 里没有 x/y，只有 z 和 arc_len，所以航向投影算不出来。若 CSV 没有 z_grav 列
+新版 CSV 追加了 IMU/LiDAR 完整位姿，本脚本仍兼容旧字段。若 CSV 没有 z_grav 列
 （旧数据），脚本会去读同目录的 mat_pre.txt 补出位置，见 load_mat_pre()。
 
 用法:

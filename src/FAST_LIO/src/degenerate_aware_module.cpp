@@ -1,4 +1,5 @@
 #include "degenerate_aware_module.hpp"
+#include "diagnostic_io.hpp"
 #include "common_lib.h"
 #include <ros/ros.h>
 #include <cmath>
@@ -106,6 +107,7 @@ bool degen::Logger::open(const std::string &path)
                                         << " (Log/ 目录是否存在?)" << ANSI_COLOR_RESET);
         return false;
     }
+    rows_ = 0;
     fout_ << std::fixed;
     writeHeader();
     ROS_INFO_STREAM(ANSI_COLOR_GREEN << "[degen] CSV: " << file << ANSI_COLOR_RESET);
@@ -136,13 +138,18 @@ void degen::Logger::writeHeader()
           << "grav_tilt_deg,grav_tilt_dir,grav_x,grav_y,grav_z,"
           << "ba_x,ba_y,ba_z,bg_x,bg_y,bg_z,"
           << "arc_len,z,dz_darc,z_pred,z_grav,"
-          << "mu0,mu1,mu2,mu3,mu4,mu5\n";
+          << "mu0,mu1,mu2,mu3,mu4,mu5,frame_id,geometry_valid,mu_valid,att_res_valid";
+    diagnostic::poseHeader(fout_, "odom_imu_");
+    diagnostic::poseHeader(fout_, "odom_lidar_");
+    diagnostic::poseHeader(fout_, "imu_T_lidar_");
+    fout_ << '\n';
     fout_.flush();
 }
 
 void degen::Logger::write(const GeometryMetrics &geo,
                           const GravityMetrics &grav,
-                          const TrajMetrics &traj)
+                          const TrajMetrics &traj, std::uint64_t frame_id,
+                          const state_ikfom& state)
 {
     if (!fout_.is_open()) return;
 
@@ -185,11 +192,22 @@ void degen::Logger::write(const GeometryMetrics &geo,
     
     for (int i = 0; i < 6; ++i) fout_ << ',' << geo.mu[i];
 
+    Eigen::Isometry3d odom_imu = Eigen::Isometry3d::Identity();
+    odom_imu.linear() = state.rot.toRotationMatrix();
+    odom_imu.translation() = state.pos;
+    Eigen::Isometry3d imu_lidar = Eigen::Isometry3d::Identity();
+    imu_lidar.linear() = state.offset_R_L_I.toRotationMatrix();
+    imu_lidar.translation() = state.offset_T_L_I;
+    fout_ << ',' << frame_id << ',' << gv << ',' << geo.mu_valid << ',' << grav.quiet
+          << std::setprecision(9);
+    diagnostic::pose(fout_, odom_imu);
+    diagnostic::pose(fout_, odom_imu * imu_lidar);
+    diagnostic::pose(fout_, imu_lidar);
+
     fout_ << '\n';
 
     // 不每帧 flush，攒够一批再落盘；析构和 close() 会补最后一次
-    static int cnt = 0;
-    if (++cnt % 20 == 0) fout_.flush();
+    diagnostic::check(fout_, "degeneracy_log.csv", ++rows_ % 20 == 0);
 }
 
 void degen::printConsole(const GeometryMetrics &geo,

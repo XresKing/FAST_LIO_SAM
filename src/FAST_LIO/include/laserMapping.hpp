@@ -43,6 +43,7 @@
 
 #include "common_lib.h"
 #include "degenerate_aware_module.hpp"
+#include "pgo_measurements.hpp"
 #include "pose_graph.hpp"
 #include "preprocess.h"
 #include "use-ikfom.hpp"
@@ -407,6 +408,7 @@ private:
 
     // 基础配置与参数
     std::string root_dir_;
+    std::string diagnostics_directory_;
     std::string map_file_path_;
     std::string lid_topic_;
     std::string imu_topic_;
@@ -552,6 +554,7 @@ private:
     std::ofstream fout_pre_;
     std::ofstream fout_out_;
     std::ofstream fout_dbg_;
+    std::ofstream pgo_publication_log_;
 };
 
 #endif // LASER_MAPPING_HPP_

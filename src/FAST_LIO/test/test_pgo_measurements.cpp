@@ -3,6 +3,11 @@
 #include <gtest/gtest.h>
 #include <gtsam/navigation/AttitudeFactor.h>
 #include <limits>
+#include "degenerate_aware_module.hpp"
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <cstdlib>
 
 namespace
 {
@@ -163,13 +168,14 @@ KeyFrameData keyframe(double stamp, double pitch)
     return frame;
 }
 
-PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale)
+PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale, const std::string& directory = "")
 {
     PgoConfig config;
     config.enabled = true;
     config.loop_candidate_num = 0;
     config.odom_covariance.enabled = adaptive;
     config.enable_gravity_factors = gravity;
+    config.diagnostics_directory = directory;
     PgoBackend backend(config);
     auto frame = keyframe(1.0, 0.0);
     EXPECT_FALSE(backend.enqueueKeyframe(frame));
@@ -210,5 +216,188 @@ TEST(PgoBackend, SnapshotOwnershipAndGravityQualityGating)
     const double rejected_pitch = gtsam::Rot3(stale.optimized_poses.back().linear()).rpy()(1);
     EXPECT_LT(std::abs(corrected_pitch), std::abs(original_pitch) - 0.01);
     EXPECT_NEAR(rejected_pitch, original_pitch, 1e-6);
+}
+
+std::vector<std::vector<std::string>> readCsv(const std::string& file)
+{
+    std::ifstream input(file);
+    EXPECT_TRUE(input.is_open()) << file;
+    std::vector<std::vector<std::string>> rows;
+    std::string line;
+    while(std::getline(input, line))
+    {
+        std::istringstream stream(line);
+        std::vector<std::string> row;
+        std::string cell;
+        while(std::getline(stream, cell, ',')) row.push_back(cell);
+        if(!rows.empty()) EXPECT_EQ(row.size(), rows.front().size()) << file << ": " << line;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+TEST(PgoDiagnostics, CompleteHistoryResidualsAndUnchangedEstimates)
+{
+    char pattern[] = "/tmp/fastlio_diagnostics_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+    const auto baseline = runBackend(true, true, false);
+    const auto logged = runBackend(true, true, false, directory);
+    ASSERT_EQ(logged.version, 2u);
+    ASSERT_EQ(logged.optimized_poses.size(), baseline.optimized_poses.size());
+    for(std::size_t i = 0; i < baseline.optimized_poses.size(); ++i)
+        EXPECT_TRUE(logged.optimized_poses[i].matrix().isApprox(baseline.optimized_poses[i].matrix(), 1e-12));
+    const auto history = readCsv(directory + "/optimized_poses.csv");
+    ASSERT_EQ(history.size(), 4u); // header, batch1/node0, batch2/node0, batch2/node1
+    EXPECT_EQ(history[2][0], "2");
+    EXPECT_EQ(history[3][1], "1");
+    EXPECT_NEAR(std::stod(history[3][4]), logged.optimized_poses.back().translation().x(), 1e-12);
+    const auto final = readCsv(directory + "/pgo_final.csv");
+    ASSERT_EQ(final.size(), 2u);
+    EXPECT_EQ(final[1][0], "2");
+    const auto factors = readCsv(directory + "/pose_factors.csv");
+    ASSERT_EQ(factors.size(), 3u);
+    EXPECT_EQ(factors.back()[2], "odom");
+    EXPECT_EQ(factors.back()[5], "adaptive");
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 3u);
+    EXPECT_EQ(gravity.back()[4], "1");
+    const auto residuals = readCsv(directory + "/factor_residuals.csv");
+    double before = -1.0, after = -1.0;
+    for(std::size_t i = 1; i < residuals.size(); ++i)
+    {
+        const auto& row = residuals[i];
+        if(row[0] != "2" || row[3] != "gravity" || row[5] != "1") continue;
+        const double magnitude = std::hypot(std::stod(row[7]), std::stod(row[8]));
+        if(row[1] == "before") before = magnitude;
+        if(row[1] == "after") after = magnitude;
+    }
+    EXPECT_GT(before, 0.1);
+    EXPECT_GE(after, 0.0);
+    EXPECT_LT(after, before);
+    EXPECT_EQ(readCsv(directory + "/loop_candidates.csv").size(), 1u);
+    EXPECT_EQ(readCsv(directory + "/optimization_batches.csv").size(), 3u);
+
+    // Frontend additions retain a rectangular, numeric CSV and both frame poses.
+    degen::Logger logger;
+    ASSERT_TRUE(logger.open(directory + "/degeneracy_log.csv"));
+    degen::GeometryMetrics geometry;
+    geometry.timestamp = 123.25;
+    state_ikfom state;
+    state.pos << 1.0, 2.0, 3.0;
+    state.offset_T_L_I << 0.1, 0.2, 0.3;
+    logger.write(geometry, degen::GravityMetrics(), degen::TrajMetrics(), 42, state);
+    logger.close();
+    const auto frontend = readCsv(directory + "/degeneracy_log.csv");
+    ASSERT_EQ(frontend.size(), 2u);
+    for(std::size_t i = 0; i < frontend[0].size(); ++i)
+    {
+        EXPECT_NO_THROW(std::stod(frontend[1][i]));
+        if(frontend[0][i] == "frame_id") EXPECT_EQ(frontend[1][i], "42");
+        if(frontend[0][i] == "odom_imu_z") EXPECT_DOUBLE_EQ(std::stod(frontend[1][i]), 3.0);
+        if(frontend[0][i] == "odom_lidar_z") EXPECT_DOUBLE_EQ(std::stod(frontend[1][i]), 3.3);
+        if(frontend[0][i] == "att_res_valid") EXPECT_EQ(frontend[1][i], "0");
+    }
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoDiagnostics, RejectedCandidatesAndUnavailableDirectory)
+{
+    char pattern[] = "/tmp/fastlio_loop_log_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+    PgoConfig config;
+    config.enabled = true;
+    config.diagnostics_directory = directory;
+    config.loop_min_index_gap = 1;
+    config.loop_min_time_gap = 0.0;
+    {
+        PgoBackend backend(config);
+        backend.start();
+        ASSERT_TRUE(backend.enqueueKeyframe(keyframe(1.0, 0.0)));
+        ASSERT_TRUE(backend.enqueueKeyframe(keyframe(2.0, 0.1)));
+        backend.stop();
+    }
+    const auto loops = readCsv(directory + "/loop_candidates.csv");
+    ASSERT_EQ(loops.size(), 2u);
+    EXPECT_EQ(loops[1][1], "1");
+    EXPECT_EQ(loops[1][2], "0");
+    EXPECT_EQ(loops[1][7], "0");
+    EXPECT_EQ(loops[1][8], "invalid_input");
+    const auto batches = readCsv(directory + "/optimization_batches.csv");
+    ASSERT_EQ(batches.size(), 3u);
+    EXPECT_EQ(batches.back()[6], "1");
+    const auto stale = runBackend(true, true, true, directory);
+    EXPECT_EQ(stale.version, 2u);
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    EXPECT_EQ(gravity.back()[4], "0");
+    std::filesystem::remove_all(directory);
+    // Failed output opens must not prevent estimation or queue drain.
+    EXPECT_EQ(runBackend(true, true, false, directory + "/missing").version, 2u);
+}
+
+TEST(PgoDiagnostics, VerifiedLoopMeasurementAndActualNoise)
+{
+    char pattern[] = "/tmp/fastlio_verified_loop_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_loop_factors = true;
+    config.diagnostics_directory = directory;
+    config.loop_min_index_gap = 1;
+    config.loop_min_time_gap = 0.0;
+    config.loop_submap_half_width = 0;
+    config.keyframe_voxel_leaf = 0.0;
+    config.gicp_voxel_leaf = 0.05;
+    config.icp_min_inliers = 100;
+    auto first = keyframe(1.0, 0.0);
+    first.odom_pose_lidar.setIdentity();
+    // Three perpendicular, unevenly sampled surfaces supply a full-rank match.
+    for(int a = -12; a <= 12; ++a)
+        for(int b = -12; b <= 12; ++b)
+            for(int plane = 0; plane < 3; ++plane)
+            {
+                PointType point{};
+                const float u = a * 0.13f + b * 0.003f;
+                const float v = b * 0.11f + a * 0.002f;
+                point.x = plane == 0 ? 2.0f : u;
+                point.y = plane == 1 ? 2.5f : v;
+                point.z = plane == 2 ? -1.5f : (plane == 0 ? u : v);
+                first.cloud_lidar->push_back(point);
+            }
+    auto second = first;
+    second.stamp = 2.0;
+    second.frontend_frame_id = 2;
+    second.odom_pose_lidar.translation() << 0.02, -0.01, 0.01;
+    {
+        PgoBackend backend(config);
+        backend.start();
+        ASSERT_TRUE(backend.enqueueKeyframe(first));
+        ASSERT_TRUE(backend.enqueueKeyframe(second));
+        backend.stop();
+        PgoSnapshot snapshot;
+        ASSERT_TRUE(backend.getSnapShot(snapshot));
+        ASSERT_EQ(snapshot.loop_constraints.size(), 1u);
+        EXPECT_TRUE(snapshot.loop_constraints.front().verified);
+        EXPECT_LT(snapshot.loop_constraints.front().relative_pose.translation().norm(), 0.05);
+    }
+    const auto loops = readCsv(directory + "/loop_candidates.csv");
+    ASSERT_EQ(loops.size(), 2u);
+    EXPECT_EQ(loops[1][5], "1");
+    EXPECT_EQ(loops[1][6], "1");
+    EXPECT_EQ(loops[1][7], "1");
+    EXPECT_EQ(loops[1][8], "verified");
+    const auto factors = readCsv(directory + "/pose_factors.csv");
+    ASSERT_EQ(factors.size(), 4u);
+    EXPECT_EQ(factors.back()[2], "loop");
+    const double sigma = std::stod(loops[1][15]);
+    for(int r = 0; r < 6; ++r)
+        for(int c = 0; c < 6; ++c)
+            EXPECT_NEAR(std::stod(factors.back()[13 + r * 6 + c]), r == c ? sigma * sigma : 0.0, 1e-12);
+    std::filesystem::remove_all(directory);
 }
 }
