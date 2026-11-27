@@ -62,6 +62,19 @@ class ImuProcess
   double first_lidar_time;
   int lidar_type;
 
+  /****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project]
+ */
+
+const V3D& get_mean_acc() const
+{
+  return mean_acc;
+}
+
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project]
+ */
+
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
   void UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI &pcl_in_out);
@@ -117,6 +130,8 @@ void ImuProcess::Reset()
   last_imu_.reset(new sensor_msgs::Imu());
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
+
+
 
 void ImuProcess::set_extrinsic(const MD(4,4) &T)
 {

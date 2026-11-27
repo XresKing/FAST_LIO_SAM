@@ -36,6 +36,8 @@
 // 不要直接 include Eigen 的 src/ 内部头文件（Eigen/src/... 是实现细节，
 // 换 Eigen 版本会直接编译失败），统一用 <Eigen/Dense> 这类公开入口。
 #include <Eigen/Dense>
+#include <cmath>
+#include <deque>
 #include <omp.h>
 #include <algorithm>
 #include <mutex>
@@ -62,6 +64,7 @@
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
 #include <livox_ros_driver2/CustomMsg.h>
+#include "common_lib.h"
 #include "preprocess.h"
 #include <ikd-Tree/ikd_Tree.h>
 #include <std_msgs/Float32MultiArray.h>
@@ -112,6 +115,9 @@ int lidar_type;
  // bool degeneracy_aware_subspace_projection = false;
 degen::Params degeneracy_params;
 degen::GeometryMetrics geometry_metrics;
+degen::GravityMetrics gravity_metrics;
+degen::TrajMetrics traj_metrics;
+degen::Logger degeneracy_logger;
 
 ros::Publisher pub_degeneracy_marker;
 ros::Publisher pub_eigen_values;
@@ -785,8 +791,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     if (effct_feat_num > 10 &&
         (degeneracy_params.diagnostics_en || degeneracy_params.degeneracy_aware_subspace_projection))
         {
-            // 原始 6 列：0-2 是世界系平移（单位法向量，无量纲），
-            //           3-5 是体系旋转（[p]x R^T n，量纲为米）
+            // 原始 6 列：0-2 世界系平移（单位法向量），
+            //           3-5 体系旋转（[p]x R^T n，米）
             Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
 
             // 坐标系统一到body(IMU)系
@@ -836,8 +842,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             Eigen::Vector3d v_t_min = saes_trans.eigenvectors().col(0);
             Eigen::Vector3d v_r_min = saes_rot.eigenvectors().col(0);
 
-            // 注意：saes 现在分解的是归一化后的 A_geom，g_eigenvalues 的量级已经从
-            // 原来的几十~几百变成 0~1，下游所有阈值都要按新量级重新标定。
+            // 0～1，实测一般性的走廊特侦值在0.04左右
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
             g_eigenvalues = saes.eigenvalues();
             g_eigenvectors = saes.eigenvectors();
@@ -862,6 +867,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
                 geometry_metrics.lambda_t[k] = saes_trans.eigenvalues()(k);
                 geometry_metrics.lambda_r[k] = saes_rot.eigenvalues()(k);
             }
+
+            // 存档
             geometry_metrics.v_t_min = v_t_min;
             geometry_metrics.v_r_min = v_r_min;
 
@@ -870,6 +877,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             geometry_metrics.degenrate_rot =
                 (lambda_r_min < degeneracy_params.lambda_thresh) && (std::abs(v_r_min.y()) > 0.85);
 
+            // 如果开了子空间投影
             if (degeneracy_params.degeneracy_aware_subspace_projection)
             {
                 // lamda下限
@@ -916,7 +924,7 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
 {
     if (pub_eigen_values.getNumSubscribers() > 0)
     {
-        // 话题布局（启动时会 ROS_INFO 打印一次）：
+        // 话题布局（启动打印一次）：
         // [0..5]   lambda_norm  归一化后的 6 个特征值
         // [6..11]  diag_norm    A_geom 对角线，即体系 x/y/z/roll/pitch/yaw 的边际信息
         // [12..14] lambda_t     平移块 Schur 约简后的特征值（升序）
@@ -955,10 +963,6 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         marker.action = visualization_msgs::Marker::ADD;
 
         // 提取最小特征值对应的平移退化向量
-        // 原来取的是混合 6x6 特征向量的前 3 维，那是错的：6x6 的特征向量横跨
-        // 平移和旋转两个子空间，当主模态偏旋转时前 3 维根本不是一个方向向量。
-        // 现在改用平移块 Schur 约简后的最弱轴 v_t_min，它是纯平移方向。
-        // v_t_min 存的是 IMU 体系方向，画在世界系里要先左乘 R_wi。
         Eigen::Vector3d v_deg_pos =
             state.rot.toRotationMatrix() * geometry_metrics.v_t_min;
         if (v_deg_pos.norm() > 1e-5)
@@ -988,8 +992,6 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         marker.scale.z = 0.20; // 箭头长度
 
         // 状态显色：严重退化显示为高亮红色，几何良好显示为绿色
-        // g_is_degenerate 原先声明后从未被赋值，箭头永远是绿色。现在由本帧的
-        // 平移/旋转退化标志置位。
         g_is_degenerate = geometry_metrics.degenrate_trans || geometry_metrics.degenrate_rot;
         if (g_is_degenerate)
         {
@@ -1009,7 +1011,6 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
         pub_degeneracy_marker.publish(marker);
 
         // 第二支箭头：旋转块最弱轴（退化的转轴，走廊里若是 pitch 退化应指向体系 y）。
-        // 与平移退化分开画，避免把两种完全不同的退化混成一个方向。
         visualization_msgs::Marker marker_rot = marker;
         marker_rot.id = 1;
         marker_rot.points.clear();
@@ -1081,13 +1082,18 @@ int main(int argc, char** argv)
     nh.param<bool>("degeneracy_aware_feature/diagnostics_en", degeneracy_params.diagnostics_en, false);
     nh.param<double>("degeneracy_aware_feature/lambda_thresh", degeneracy_params.lambda_thresh, 0.02);
     nh.param<double>("degeneracy_aware_feature/lambda_safe_norm", degeneracy_params.lambda_safe_norm, 0.05);
-    // 原来这里无条件打印 "is ON"，不管开关是不是 false，看日志会被误导
+    nh.param<bool>("degeneracy_aware_feature/debug_en", degeneracy_params.debug_en, false);
+    nh.param<string>("degeneracy_aware_feature/path_to_logs", degeneracy_params.path_to_logs, "");
+    nh.param<double>("degeneracy_aware_feature/acc_quiet_thresh", degeneracy_params.acc_quiet_thresh, 0.35);
+    nh.param<double>("degeneracy_aware_feature/acc_std_thresh", degeneracy_params.acc_std_thresh, 0.25);
+    nh.param<double>("degeneracy_aware_feature/gyr_quiet_thresh", degeneracy_params.gyr_quiet_thresh, 0.15);
     ROS_INFO_STREAM(ANSI_COLOR_GREEN
         << "Degeneracy-Aware: subspace_projection="
         << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")
         << ", diagnostics=" << (degeneracy_params.diagnostics_en ? "ON" : "OFF")
         << ", lambda_thresh=" << degeneracy_params.lambda_thresh
         << ", lambda_safe_norm=" << degeneracy_params.lambda_safe_norm
+        << ", debug=" << (degeneracy_params.debug_en ? "ON" : "OFF")
         << ANSI_COLOR_RESET);
     if (degeneracy_params.diagnostics_en)
     {
@@ -1095,6 +1101,7 @@ int main(int argc, char** argv)
             << "/fast_lio/eigenvalues layout: [0..5]lambda_norm [6..11]diag_norm(x,y,z,roll,pitch,yaw) "
             << "[12..14]lambda_t [15..17]lambda_r [18]cond [19]L_char [20]mean_res [21]n_feat"
             << ANSI_COLOR_RESET);
+        degeneracy_logger.open(degeneracy_params.path_to_logs);
     }
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware project syntaxes]
@@ -1287,8 +1294,9 @@ int main(int argc, char** argv)
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
-            // 退化告警统一放在这里：h_share_model 内部每帧会被 IEKF 迭代调用多次，
-            // 在那里打日志会一帧刷多条。这里每帧只报一次，并用 THROTTLE 限流。
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project]
+ */
             if (geometry_metrics.valid && geometry_metrics.degenrate_trans)
             {
                 ROS_WARN_THROTTLE(1.0, "X方向(前进方向)可能存在退化: lambda_t_min=%.4f",
@@ -1300,7 +1308,80 @@ int main(int argc, char** argv)
                                   geometry_metrics.lambda_r[0]);
             }
             geometry_metrics.timestamp = lidar_end_time;
+            if(degeneracy_params.diagnostics_en)
+            {
+                gravity_metrics.timestamp = lidar_end_time;
+                double accs = G_m_s2 / p_imu -> get_mean_acc().norm();
+                degen::analyzeGravity(Measures.imu, 
+                                     state_point,   
+                                     accs, 
+                                     degeneracy_params, 
+                                     gravity_metrics);
+                {
+                    static bool   traj_init = false;
+                    static V3D    last_pos  = V3D::Zero();
+                    static double arc_len   = 0.0;
+                    static double z_pred    = 0.0;
+                    static double pitch_hold_rad = 0.0;
+                    static std::deque<std::pair<double, double>> win; // arc_len, z
+
+                    const V3D cur_pos = state_point.pos;
+                    if(!traj_init)
+                    {
+                        last_pos = cur_pos;
+                        traj_init = true;
+                    }
+                    const V3D d = cur_pos - last_pos;
+                    const double d_arc = std::hypot(d.x(), d.y());
+                    arc_len += d_arc;
+                    last_pos = cur_pos;
+
+                    traj_metrics.arc_len = arc_len;
+                    traj_metrics.z = cur_pos.z();
+
+                    const double WIN_ARC = 10.0;
+                    win.emplace_back(arc_len, cur_pos.z());
+                    while(win.size() > 2
+                       && (arc_len - win.front().first > WIN_ARC))
+                    {
+                        win.pop_front();
+                    }
+                    if(win.size() >= 3)
+                    {
+                        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+                        const int n = win.size();
+                        for(const auto& q : win)
+                        {
+                            sx += q.first;
+                            sy += q.second;
+                            sxx += q.first * q.first;
+                            sxy += q.first * q.second;
+                        }
+                        const double den = n * sxx - sx * sx;;
+                        traj_metrics.dz_darc = (std::fabs(den) > 1e-9) ? (n * sxy - sx * sy) / den : 0.0;
+
+                    }
+
+                    // 低动态窗口只负责刷新 pitch 估计；积分必须对全部弧长做。
+                    // 若把积分也关进 if 里，z_pred 会按 quiet 占空比等比例少算
+                    // （占空比 1/3 就只有真值的 1/3），闭环判据失去意义。
+                    if(gravity_metrics.quiet)
+                    {
+                        pitch_hold_rad = gravity_metrics.att_res_pitch / degen::kRad2Deg;
+                    }
+                    z_pred += std::sin(pitch_hold_rad) * d_arc;
+                    traj_metrics.z_pred = z_pred;
+                };
+
+                // 一帧一行 CSV + 终端彩色摘要（终端由 debug_en 单独控制）
+                degeneracy_logger.write(geometry_metrics, gravity_metrics, traj_metrics);
+                degen::printConsole(geometry_metrics, gravity_metrics,
+                                    traj_metrics, degeneracy_params);
+            }
             publish_degeneracy_info(ros::Time().fromSec(lidar_end_time), state_point);
+/****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project publisher]
+ */
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
@@ -1363,6 +1444,7 @@ int main(int argc, char** argv)
 
     fout_out.close();
     fout_pre.close();
+    degeneracy_logger.close();
 
     if (runtime_pos_log)
     {

@@ -3,7 +3,9 @@
 
 // #include <Eigen/src/Core/Matrix.h>
 #include <Eigen/Dense>
+//#include <Eigen/src/Core/Matrix.h>
 #include <string>
+#include <fstream>
 #include <sensor_msgs/Imu.h>
 #include <use-ikfom.hpp>
 #include <deque>
@@ -22,22 +24,39 @@
 #define ANSI_COLOR_BOLD    "\033[1m"
 
 namespace degen {
+    constexpr double kRad2Deg = 180.0 / 3.14159265358979323846; // 57.29577951308232
     struct Params {
         bool degeneracy_aware_subspace_projection;
         bool diagnostics_en;
-        std::string path_to_logs;
-        double lambda_thresh;
+        bool debug_en;            // 终端彩色打印开关，只影响终端，不影响 CSV
+        std::string path_to_logs; // CSV 输出路径，空则用 Log/degeneracy_log.csv
 
-        // 该值必须用诊断数据标定后再启用投影。
-        double lambda_safe_norm;
+        double lambda_thresh;
+        double lambda_safe_norm;  // 该值必须用诊断数据标定后再启用投影。
+
+        double acc_quiet_thresh;
+        double acc_std_thresh;
+        double gyr_quiet_thresh;
 
         Params(){
             degeneracy_aware_subspace_projection = false;
             diagnostics_en                       = false;
+            debug_en                             = false;
             path_to_logs                         = "";
             lambda_thresh                        = 0.02;
             lambda_safe_norm                     = 0.05;
+            acc_quiet_thresh                     = 0.35;
+            acc_std_thresh                       = 0.25;
+            gyr_quiet_thresh                     = 0.15;
         };
+    };
+
+    struct TrajMetrics
+    {
+        double arc_len          = 0.0; // 累积弧长
+        double z                = 0.0; // 当前高度
+        double dz_darc          = 0.0; // 滑窗最小斜率
+        double z_pred           = 0.0; // 预测高度
     };
 
     struct GeometryMetrics {
@@ -67,19 +86,56 @@ namespace degen {
     };
 
     struct GravityMetrics {
+        double timestamp        = 0.0;
 
+        double acc_norm_mean    = 0.0;
+        double acc_norm_std     = 0.0;
+        double gyr_norm_max     = 0.0;
+
+        // only avalible when quiet is TRUE
+        double att_res_deg      = 0.0;  // define as the angle between actual gravity vector and predicted vector 
+        double att_res_roll     = 0.0;  // x direction
+        double att_res_pitch    = 0.0;  // y direction //
+
+        double grav_tilt_deg    = 0.0;
+        double grav_tilt_dir    = 0.0;
+
+        Eigen::Vector3d grav_w  = Eigen::Vector3d::Zero();
+        Eigen::Vector3d ba      = Eigen::Vector3d::Zero();
+        Eigen::Vector3d bg      = Eigen::Vector3d::Zero();
+
+        bool quiet              = false;
     };
+
     void analyzeGravity(const std::deque<sensor_msgs::Imu::ConstPtr>& imu,
-                                    const state_ikfom& state,
+                                    const state_ikfom& s,
+                                    double acc_scale,
                                     const Params& param,
-                                    GeometryMetrics& out);
+                                    GravityMetrics& out);
 
 
+    // 一帧诊断量落盘成一行 CSV。字段顺序见 writeHeader()。
     class Logger {
     public:
+        ~Logger();
+        // path 为空时写到 ROOT_DIR/Log/degeneracy_log.csv
+        bool open(const std::string& path);
+        bool isOpen() const { return fout_.is_open(); }
+        void write(const GeometryMetrics& geo,
+                   const GravityMetrics& grav,
+                   const TrajMetrics&    traj);
+        void close();
+
+    private:
         void writeHeader();
-        void write(const GeometryMetrics&);
+        std::ofstream fout_;
     };
+
+    // 终端彩色打印，1 Hz 限流。由 Params::debug_en 控制是否调用。
+    void printConsole(const GeometryMetrics& geo,
+                      const GravityMetrics& grav,
+                      const TrajMetrics&    traj,
+                      const Params&         param);
 }
 
 #endif //DEGENERATE_AWARE_MODULE_HPP_
