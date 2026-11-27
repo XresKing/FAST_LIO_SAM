@@ -96,7 +96,22 @@ add_dependencies(fastlio_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EX
 target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES} gtsam small_gicp::small_gicp)
 target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
 
+# Offline diagnostic executable: no mapper/backend, ROS node, or point clouds.
+add_executable(offline_pgo_replay tools/offline_pgo/replay.cpp)
+target_link_libraries(offline_pgo_replay gtsam)
+add_executable(offline_pgo_modes tools/offline_pgo/weak_modes.cpp)
+target_link_libraries(offline_pgo_modes gtsam)
+
 if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(test_offline_spectrum test/test_offline_spectrum.cpp)
+  if(TARGET test_offline_spectrum)
+    target_include_directories(test_offline_spectrum PRIVATE tools/offline_pgo)
+    if(TARGET gtest_main)
+      target_link_libraries(test_offline_spectrum gtest_main)
+    elseif(TARGET GTest::Main)
+      target_link_libraries(test_offline_spectrum GTest::Main)
+    endif()
+  endif()
   catkin_add_gtest(test_pgo_measurements test/test_pgo_measurements.cpp src/pose_graph.cpp src/degenerate_aware_module.cpp)
   if(TARGET test_pgo_measurements)
     add_dependencies(test_pgo_measurements ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})

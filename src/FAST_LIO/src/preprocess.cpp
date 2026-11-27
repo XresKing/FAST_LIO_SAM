@@ -1,4 +1,10 @@
 #include "preprocess.h"
+#include "pcl_conversions/pcl_conversions.h"
+#include "sensor_msgs/PointCloud2.h"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <pcl/point_cloud.h>
 
 #define RETURN0     0x00
 #define RETURN0AND1 0x10
@@ -80,6 +86,10 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
 
   case MARSIM:
     sim_handler(msg);
+    break;
+
+  case HESAI:
+    hesai_handler(msg);
     break;
   
   default:
@@ -478,6 +488,46 @@ void Preprocess::sim_handler(const sensor_msgs::PointCloud2::ConstPtr &msg) {
         added_pt.curvature = 0.0;
         pl_surf.points.push_back(added_pt);
     }
+}
+
+void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
+{
+  pl_surf.clear();
+  pl_corn.clear();
+  pl_full.clear();
+
+  pcl::PointCloud<hesai_ros::Point> cloud;
+  pcl::fromROSMsg(*msg, cloud);
+  pl_surf.reserve(cloud.size());
+
+  const double scan_start = msg -> header.stamp.toSec();
+  const int stride = std::max(1, point_filter_num);
+
+  for(std::size_t i = 0; i < cloud.size(); ++i)
+  {
+    const auto &src = cloud.points[i];
+    if(i % stride != 0 || src.ring >= N_SCANS
+      || !std::isfinite(src.x)
+      || !std::isfinite(src.y)
+      || !std::isfinite(src.z)
+      || !std::isfinite(src.timestamp))
+      continue;
+
+      const double offset_ms = (src.timestamp - scan_start) * 1000.0;
+      if(offset_ms < -1.0 || offset_ms > 200.0)
+        continue;
+      if(src.x * src.x + src.y * src.y + src.z * src.z <= blind * blind)
+        continue;
+
+      PointType dst;
+      dst.x = src.x;
+      dst.y = src.y;
+      dst.z = src.z;
+      dst.intensity = src.intensity;
+      dst.normal_x = dst.normal_y = dst.normal_z = 0.0f;
+      dst.curvature = static_cast<float>(std::max(0.0, offset_ms));
+      pl_surf.push_back(dst);
+  }
 }
 
 void Preprocess::give_feature(pcl::PointCloud<PointType> &pl, vector<orgtype> &types)

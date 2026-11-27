@@ -42,6 +42,7 @@
 #include <chrono>
 #include <filesystem>
 #include <unistd.h>
+#include <sensor_msgs/point_cloud2_iterator.h>
 
 LaserMapper* LaserMapper::instance_ = nullptr;
 volatile std::sig_atomic_t LaserMapper::pending_signal_ = 0;
@@ -127,6 +128,8 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
     nh_.param<string>("common/lid_topic", lid_topic_, "/livox/lidar");
     nh_.param<string>("common/imu_topic", imu_topic_, "/livox/imu");
     nh_.param<bool>("common/time_sync_en", time_sync_en_, false);
+    nh_.param<bool>("preprocess/geode_negative_point_time_en",
+                    geode_negative_point_time_en_, false);
     nh_.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu_,
                       0.0);
     nh_.param<double>("filter_size_corner", filter_size_corner_min_, 0.5);
@@ -651,17 +654,40 @@ void LaserMapper::standardPclCallback(
     mtx_buffer_.lock();
     scan_count_++;
     double preprocess_start_time = omp_get_wtime();
-    if(msg -> header.stamp.toSec() < last_timestamp_lidar_)
+    sensor_msgs::PointCloud2::ConstPtr input = msg;
+    if(geode_negative_point_time_en_)
+    {
+        sensor_msgs::PointCloud2 normalized = *msg;
+        double min_offset = std::numeric_limits<double>::infinity();
+        sensor_msgs::PointCloud2ConstIterator<float> time_it(*msg, "time");
+        const auto time_end = time_it.end();
+        for(; time_it != time_end; ++time_it)
+            if(std::isfinite(*time_it))
+                min_offset = std::min(min_offset, static_cast<double>(*time_it));
+        if(!std::isfinite(min_offset))
+        {
+            ROS_ERROR_THROTTLE(5.0, "GEODE point-time normalization found no finite times");
+            mtx_buffer_.unlock();
+            return;
+        }
+        sensor_msgs::PointCloud2Iterator<float> normalized_it(normalized, "time");
+        const auto normalized_end = normalized_it.end();
+        for(; normalized_it != normalized_end; ++normalized_it)
+            *normalized_it = static_cast<float>(*normalized_it - min_offset);
+        normalized.header.stamp += ros::Duration(min_offset);
+        input.reset(new sensor_msgs::PointCloud2(std::move(normalized)));
+    }
+    if(input -> header.stamp.toSec() < last_timestamp_lidar_)
     {
         ROS_ERROR("lidar loop back, clear buffer");
         lidar_buffer_.clear();
     }
 
     PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-    p_pre_ -> process(msg, ptr);
+    p_pre_ -> process(input, ptr);
     lidar_buffer_.push_back(ptr);
-    time_buffer_.push_back(msg -> header.stamp.toSec());
-    last_timestamp_lidar_ = msg -> header.stamp.toSec();
+    time_buffer_.push_back(input -> header.stamp.toSec());
+    last_timestamp_lidar_ = input -> header.stamp.toSec();
     ensureTimingCapacity(scan_count_);
     s_plot11_[scan_count_] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer_.unlock();

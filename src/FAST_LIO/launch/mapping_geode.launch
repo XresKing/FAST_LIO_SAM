@@ -1,0 +1,32 @@
+<launch>
+  <arg name="platform" default="gamma" doc="GEODE sensor platform: alpha or gamma" />
+  <arg name="rviz" default="false" />
+  <arg name="enable_loops" default="false" />
+  <arg name="adaptive_covariance" default="true" />
+  <arg name="gravity_factors" default="true" />
+
+  <param name="use_sim_time" value="true" />
+
+  <group if="$(eval arg('platform') == 'alpha')">
+    <rosparam command="load" file="$(find fast_lio)/config/geode_alpha.yaml" />
+  </group>
+  <group if="$(eval arg('platform') == 'gamma')">
+    <rosparam command="load" file="$(find fast_lio)/config/geode_gamma.yaml" />
+  </group>
+
+  <param name="feature_extract_enable" type="bool" value="false" />
+  <param name="point_filter_num" type="int" value="2" />
+  <param name="max_iteration" type="int" value="3" />
+  <param name="filter_size_surf" type="double" value="0.5" />
+  <param name="filter_size_map" type="double" value="0.5" />
+  <param name="cube_side_length" type="double" value="1000" />
+  <param name="runtime_pos_log_enable" type="bool" value="false" />
+  <param name="pgo_backend/enable_loop_factors" type="bool" value="$(arg enable_loops)" />
+  <param name="pgo_backend/enable_adaptive_covariance" type="bool" value="$(arg adaptive_covariance)" />
+  <param name="pgo_backend/enable_gravity_factors" type="bool" value="$(arg gravity_factors)" />
+
+  <node pkg="fast_lio" type="fastlio_mapping" name="laserMapping" output="screen" />
+  <group if="$(arg rviz)">
+    <node pkg="rviz" type="rviz" name="rviz" args="-d $(find fast_lio)/rviz_cfg/loam_livox.rviz" />
+  </group>
+</launch>

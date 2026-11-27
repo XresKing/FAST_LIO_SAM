@@ -416,6 +416,7 @@ private:
     bool runtime_pos_log_ = false;
     bool pcd_save_en_ = false;
     bool time_sync_en_ = false;
+    bool geode_negative_point_time_en_ = false;
     bool extrinsic_est_en_ = true;
     bool path_en_ = true;
     bool scan_pub_en_ = false;

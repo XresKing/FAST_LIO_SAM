@@ -1,0 +1,74 @@
+common:
+    lid_topic: "/velodyne_points"
+    imu_topic: "/imu/data"
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+
+preprocess:
+    lidar_type: 2
+    scan_line: 16
+    scan_rate: 10
+    timestamp_unit: 0
+    blind: 0.5
+    geode_negative_point_time_en: true
+
+mapping:
+    acc_cov: 0.1
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
+    fov_degree: 360
+    det_range: 100.0
+    extrinsic_est_en: false
+    extrinsic_T: [0.010965, -0.086864, 0.060426]
+    extrinsic_R: [0.9989892, 0.0444870, -0.0064406,
+                  -0.0446353, 0.9986885, -0.0250789,
+                  0.0053164, 0.0253410, 0.9996647]
+
+publish:
+    path_en: true
+    scan_publish_en: false
+    dense_publish_en: false
+    scan_bodyframe_pub_en: false
+
+pcd_save:
+    pcd_save_en: false
+    interval: -1
+
+degeneracy_aware_feature:
+    degeneracy_aware_subspace_projection: false
+    diagnostics_en: true
+    legacy_h_attenuation_en: false
+    debug_en: false
+
+pgo_backend:
+    enable: true
+    keyframe_distance: 1.0
+    keyframe_angle_deg: 10.0
+    keyframe_max_interval: 2.0
+    keyframe_voxel_leaf: 0.2
+    enable_loop_factors: false
+    loop_min_index_gap: 50
+    loop_candidate_num: 5
+    loop_submap_half_width: 10
+    loop_min_time_gap: 30.0
+    loop_search_radius: 15.0
+    icp_max_iterations: 50
+    icp_min_inliers: 150
+    icp_min_inlier_ratio: 0.2
+    icp_max_correspondence: 1.5
+    icp_fitness_threshold: 0.25
+    gicp_voxel_leaf: 0.3
+    publish_global_map: false
+    global_map_voxel_lear: 0.1
+    enable_adaptive_covariance: true
+    odom_rotation_sigma: 0.01
+    odom_translation_sigma: 0.05
+    enable_gravity_factors: true
+    gravity_factor_sigma_deg: 3.0
+    odom_degeneracy_lambda_floor: 0.04
+    odom_degeneracy_max_inflation: 25.0
+    gravity_max_imu_age: 0.05
+    gravity_max_acc_norm_error: 0.35
+    gravity_max_acc_std: 0.25
+    gravity_max_gyr_norm: 0.15

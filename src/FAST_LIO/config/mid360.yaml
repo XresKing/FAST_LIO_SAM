@@ -11,32 +11,43 @@ preprocess:
     blind: 0.5
 
 mapping:
-    acc_cov: 0.5
-    gyr_cov: 0.1
-    b_acc_cov: 0.0001
-    b_gyr_cov: 0.0001
+    #acc_cov: 0.5
+    #gyr_cov: 0.1
+    #b_acc_cov: 0.0001
+    #b_gyr_cov: 0.0001
+    #fov_degree:    360
+    #det_range:     100.0
+    #extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
+    #extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
+    #extrinsic_R: [ 1, 0, 0,
+    #               0, 1, 0,
+    #               0, 0, 1]
+    acc_cov: 5.5741025513357766e-03
+    gyr_cov: 5.1441059541810427e-03
+    b_acc_cov: 1.2078671772058479e-04
+    b_gyr_cov: 1.0881627554710405e-04
     fov_degree:    360
     det_range:     100.0
     extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
-    extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
-    extrinsic_R: [ 1, 0, 0,
-                   0, 1, 0,
-                   0, 0, 1]
+    extrinsic_T: [ 0.049258, -0.012500, 0.026946 ]
+    extrinsic_R: [ 0.999620, 0.027463, 0.002445,
+                   -0.027517, 0.999299, 0.025398,
+                   -0.001746, -0.025456, 0.999674]
 
 publish:
-    path_en:  false
+    path_en:  true
     scan_publish_en:  true       # false: close all the point cloud output
     dense_publish_en: true       # false: low down the points number in a global-frame point clouds scan.
     scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
 
 pcd_save:
-    pcd_save_en: true
+    pcd_save_en: false
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 
 degeneracy_aware_feature:
     # 注意： 在标定了lambda_safe_norm之前，不要开degeneracy_aware_subspace_projection，否则会发生雷霆大漂移
-    degeneracy_aware_subspace_projection: false
+    degeneracy_aware_subspace_projection: true
     diagnostics_en: true
     lambda_thresh: 0.015       # 两个分项未配置时的回退值
     lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
@@ -55,7 +66,7 @@ pgo_backend:
     keyframe_distance: 1.0
     keyframe_angle_deg: 10.0
     keyframe_max_interval: 2.0
-    keyframe_voxel_leaf: 0.2
+    keyframe_voxel_leaf: 0.1
 
     enable_loop_factors: true
 
