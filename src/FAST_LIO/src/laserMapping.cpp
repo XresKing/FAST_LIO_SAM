@@ -1834,12 +1834,12 @@ void LaserMapper::run()
        */
             if(geometry_metrics_.valid && geometry_metrics_.degenrate_trans)
             {
-                ROS_WARN_THROTTLE(1.0, "X方向(前进方向)可能存在退化: lambda_t_min=%.4f",
+                ROS_WARN_THROTTLE(1.0, "X Direction(march direction) may have been degenerated: lambda_t_min=%.4f",
                                   geometry_metrics_.lambda_t[0]);
             }
             if(geometry_metrics_.valid && geometry_metrics_.degenrate_rot)
             {
-                ROS_WARN_THROTTLE(1.0, "Y俯仰角可能存在退化: lambda_r_min=%.4f",
+                ROS_WARN_THROTTLE(1.0, "Y pitch may have been degenerated: lambda_r_min=%.4f",
                                   geometry_metrics_.lambda_r[0]);
             }
             geometry_metrics_.timestamp = lidar_end_time_;

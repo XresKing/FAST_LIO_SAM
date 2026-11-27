@@ -36,7 +36,7 @@ pcd_save:
 
 degeneracy_aware_feature:
     # 注意： 在标定了lambda_safe_norm之前，不要开degeneracy_aware_subspace_projection，否则会发生雷霆大漂移
-    degeneracy_aware_subspace_projection: false
+    degeneracy_aware_subspace_projection: true
     diagnostics_en: true
     lambda_thresh: 0.015       # 两个分项未配置时的回退值
     lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
