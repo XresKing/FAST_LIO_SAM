@@ -26,9 +26,9 @@
   /****
  * [PGO MODIFICATION END: graph]
  ****/
-#include <Eigen/src/Geometry/Transform.h>
+#include <Eigen/Geometry>
 #include <gtsam/linear/NoiseModel.h>
-#include <pcl/impl/point_types.hpp>
+#include <pcl/point_types.h>
 #ifndef POSE_GRAPH_H_
 #define POSE_GRAPH_H_
 #include <pcl/point_cloud.h>
@@ -54,9 +54,9 @@
 #include <gtsam/slam/PriorFactor.h>
 
 struct KeyFrameData {
-    std::size_t id  = 0;
-    double stamp    = 0.0;
-    Eigen::Isometry3d odom_pose_lidar   = Eigen::Isometry3d::Identity();
+    std::size_t id = 0;
+    double stamp = 0.0;
+    Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr cloud_lidar;
 
     void reset(void)

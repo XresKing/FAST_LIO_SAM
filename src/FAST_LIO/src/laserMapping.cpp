@@ -1117,6 +1117,11 @@ void publish_degeneracy_info(const ros::Time &stamp, const state_ikfom &state)
     [Degeneracy-Aware modification END: Degeneracy-Aware project publisher]
  */
 
+void submitKeyframeIfNeeded(double stamp)
+{
+    ;
+}
+
 int main(int argc, char** argv)
 {
     ros::init(argc, argv, "laserMapping");
@@ -1158,22 +1163,40 @@ int main(int argc, char** argv)
 /****
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project syntaxes]
  */
-    nh.param<bool>("degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_params.degeneracy_aware_subspace_projection, false);
-    nh.param<bool>("degeneracy_aware_feature/diagnostics_en", degeneracy_params.diagnostics_en, false);
+    nh.param<bool>(  "degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_params.degeneracy_aware_subspace_projection, false);
+    nh.param<bool>(  "degeneracy_aware_feature/diagnostics_en", degeneracy_params.diagnostics_en, false);
     nh.param<double>("degeneracy_aware_feature/lambda_thresh", degeneracy_params.lambda_thresh, 0.02);
     // 未单独配置时回退到 lambda_thresh，保持旧 yaml 可用
     nh.param<double>("degeneracy_aware_feature/lambda_thresh_trans", degeneracy_params.lambda_thresh_trans, degeneracy_params.lambda_thresh);
     nh.param<double>("degeneracy_aware_feature/lambda_thresh_rot", degeneracy_params.lambda_thresh_rot, degeneracy_params.lambda_thresh);
     nh.param<double>("degeneracy_aware_feature/lambda_safe_norm", degeneracy_params.lambda_safe_norm, 0.05);
-    nh.param<bool>("degeneracy_aware_feature/debug_en", degeneracy_params.debug_en, false);
+    nh.param<bool>(  "degeneracy_aware_feature/debug_en", degeneracy_params.debug_en, false);
     nh.param<string>("degeneracy_aware_feature/path_to_logs", degeneracy_params.path_to_logs, "");
     nh.param<double>("degeneracy_aware_feature/acc_quiet_thresh", degeneracy_params.acc_quiet_thresh, 0.35);
     nh.param<double>("degeneracy_aware_feature/acc_std_thresh", degeneracy_params.acc_std_thresh, 0.25);
     nh.param<double>("degeneracy_aware_feature/gyr_quiet_thresh", degeneracy_params.gyr_quiet_thresh, 0.15);
     nh.param<double>("degeneracy_aware_feature/mu_thresh", degeneracy_params.mu_thresh, 0.3);
-    nh.param<bool>("degeneracy_aware_feature/legacy_h_attenuation_en", degeneracy_params.legacy_h_attenuation_en, false);
+    nh.param<bool>(  "degeneracy_aware_feature/legacy_h_attenuation_en", degeneracy_params.legacy_h_attenuation_en, false);
 
-    //nh.param<bool>("pgo_backend/enable", )
+    nh.param<bool>(  "pgo_backend/enable",                 pgo_config_.enabled,                false);
+    nh.param<double>("pgo_backend/keyframe_distance",      pgo_config_.keyframe_distance,      1.0);
+    nh.param<double>("pgo_backend/keyframe_angle_deg",     pgo_config_.keyframe_angle_deg,     10.0);
+    nh.param<double>("pgo_backend/keyframe_max_interval",  pgo_config_.keyframe_max_interval,  2.0);
+    nh.param<double>("pgo_backend/keyframe_voxel_leaf",    pgo_config_.keyframe_voxel_leaf,    0.4);
+    nh.param<bool>(  "pgo_backend/enable_loop_factors",    pgo_config_.enable_loop_factors,    false);
+    nh.param<int>(   "pgo_backend/loop_min_index_gap",     pgo_config_.loop_min_index_gap,     50);
+    nh.param<int>(   "pgo_backend/loop_candidate_num",     pgo_config_.loop_candidate_num,     5);
+    nh.param<int>(   "pgo_backend/loop_submap_half_width", pgo_config_.loop_submap_half_width, 10);
+    nh.param<double>("pgo_backend/loop_min_time_gap",      pgo_config_.loop_min_time_gap,      30.0);
+    nh.param<double>("pgo_backend/loop_search_radius",     pgo_config_.loop_search_radius,     15.0);
+    nh.param<int>(   "pgo_backend/icp_max_iterations",     pgo_config_.icp_max_iterations,     50);
+    nh.param<int>(   "pgo_backend/icp_min_inliers",        pgo_config_.icp_min_inliers,        150);
+    nh.param<double>("pgo_backend/icp_min_inlier_ratio",   pgo_config_.icp_min_inlier_ratio,   0.2);
+    nh.param<double>("pgo_backend/icp_max_correspondence", pgo_config_.icp_max_correspondence, 1.5);
+    nh.param<double>("pgo_backend/icp_fitness_threshold",  pgo_config_.icp_fitness_threshold,  0.25);
+    nh.param<double>("pgo_backend/gicp_voxel_leaf",        pgo_config_.gicp_voxel_leaf,        0.3);
+    nh.param<bool>(  "pgo_backend/publish_global_map",     pgo_config_.publish_global_map,     false);
+    nh.param<double>("pgo_backend/global_map_voxel_lear",  pgo_config_.global_map_voxel_lear,  0.1);
     ROS_INFO_STREAM(ANSI_COLOR_GREEN
         << "Degeneracy-Aware: subspace_projection="
         << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")
@@ -1276,6 +1299,11 @@ int main(int argc, char** argv)
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
+
+    if(pgo_config_.enabled)
+    {
+        pgo_backend_->start();
+    }
     bool status = ros::ok();
     while (status)
     {
@@ -1431,6 +1459,8 @@ int main(int argc, char** argv)
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
+
+            
 /****
     [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project]
  */

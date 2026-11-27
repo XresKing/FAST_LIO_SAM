@@ -7,6 +7,7 @@ This file implements loop detection and pose graph optimization.
 */
 #include "pose_graph.hpp"
 #include "common_lib.h"
+#include "degenerate_aware_module.hpp"
 #include "ros/console.h"
 
 #include <Eigen/src/Core/Matrix.h>
@@ -23,6 +24,7 @@ This file implements loop detection and pose graph optimization.
 #include <gtsam/slam/BetweenFactor.h>
 #include <limits>
 #include <mutex>
+#include <memory>
 #include <omp.h>
 #include <pcl/point_cloud.h>
 #include <small_gicp/registration/registration_result.hpp>
@@ -35,7 +37,11 @@ This file implements loop detection and pose graph optimization.
 #include <pcl/registration/gicp.h>
 
 #include <small_gicp/registration/registration_helper.hpp>
-#include <small_gicp/pcl/pcl_registration.hpp>
+#include <small_gicp/ann/kdtree_omp.hpp>
+#include <small_gicp/factors/gicp_factor.hpp>
+#include <small_gicp/registration/reduction_omp.hpp>
+#include <small_gicp/registration/registration.hpp>
+#include <small_gicp/util/normal_estimation_omp.hpp>
 #include <vector>
 
 namespace
@@ -109,6 +115,16 @@ pcl::PointCloud<PointType>::Ptr voxelSelect(
   return output;
 }
 
+// Use native small_gicp clouds: its PCL adapter requires PCL >= 1.11.
+small_gicp::PointCloud::Ptr toSmallGicpCloud(const pcl::PointCloud<PointType>& input)
+{
+    auto output = std::make_shared<small_gicp::PointCloud>();
+    output->resize(input.size());
+    for(std::size_t i = 0; i < input.size(); ++i)
+        output->point(i) << input[i].x, input[i].y, input[i].z, 1.0;
+    return output;
+}
+
 gtsam::Pose3 toPose3(const Eigen::Isometry3d &transform)
 {
   return gtsam::Pose3(gtsam::Rot3(transform.rotation()),
@@ -132,7 +148,7 @@ gtsam::ISAM2Params makeIsamParams()
 }  // namespace
 
 // 超绝构建函数
-PgoBackend::PgoBackend(const PgoConfig& config) : config_, isam_(makeIsamParams())
+PgoBackend::PgoBackend(const PgoConfig& config) : config_(config), isam_(makeIsamParams())
 {
     ;
 }
@@ -149,7 +165,7 @@ void PgoBackend::start()
     //const Eigen::Isometry3d &transform;
     bool expected = false;
     if(!running_.compare_exchange_strong(expected, true)) return;
-    worker_thread_ = srd::thread(&PgoBackend::workerLoop, this);
+    worker_thread_ = std::thread(&PgoBackend::workerLoop, this);
 }
 
 void PgoBackend::stop()
@@ -193,7 +209,7 @@ void PgoBackend::workerLoop()
         {
             processKeyframe(current_keyframe);
         }
-        catch (const std::expection &error)
+        catch (const std::exception &error)
         {
             ROS_ERROR_STREAM("[PGO] Faied to process keyframe " << current_keyframe.id << ": " << error.what());
         }
@@ -211,7 +227,7 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
     if(keyframes_.empty())
     {
         // 这里就是接入那些特侦值的地方
-        gtsam::Vector6d sigmas;
+        gtsam::Vector6 sigmas;
         sigmas << 1e-8, 1e-8, 1e-8, 1e-8, 1e-8, 1e-8;
         graph_.add(gtsam::PriorFactor<gtsam::Pose3>(
             current_symbol, current_pose, gtsam::noiseModel::Diagonal::Sigmas(sigmas)
@@ -219,7 +235,7 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
     }
     else
     {
-        const KeyFrameData& previous = keyframes.back();
+        const KeyFrameData& previous = keyframes_.back();
         addOdomFactor(previous, keyframe);
         const gtsam::Symbol previous_symbol('x', previous.id);
         if(optimized_estimates_.exists(previous_symbol))
@@ -252,7 +268,7 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
                         << best_constraint.target_id
                         << " current_id=" << best_constraint.source_id
                         << " fitness=" << best_constraint.fitness_score
-                        << " inliers=" << best_constraint.inlier_count ANSI_COLOR_RESET);
+                        << " inliers=" << best_constraint.inlier_count << ANSI_COLOR_RESET);
         if(config_.enable_loop_factors)
         {
             const double sigma = std::max(0.1, std::sqrt(best_constraint.fitness_score));
@@ -298,7 +314,7 @@ void PgoBackend::addOdomFactor(const vector<double> sigma, const KeyFrameData &p
 
 std::vector<std::size_t> PgoBackend::detectLoopCandidates(const KeyFrameData& current) const
 {
-    srd::vector<std::pair<double, std::size_t>> matches;
+    std::vector<std::pair<double, std::size_t>> matches;
     if(config_.loop_candidate_num <= 0 || config_.loop_search_radius <= 0.0) return {};
 
     const double radius_squared = config_.loop_search_radius * config_.loop_search_radius;
@@ -334,7 +350,7 @@ std::vector<std::size_t> PgoBackend::detectLoopCandidates(const KeyFrameData& cu
     return result;
 }
 
-pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidateSubmap(const std::size_t candidate_index) const
+pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::size_t candidate_index) const
 {
     pcl::PointCloud<PointType>::Ptr submap(new pcl::PointCloud<PointType>());
     if(candidate_index >= keyframes_.size()) return submap;
@@ -349,7 +365,7 @@ pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidateSubmap(const std::size
 
     for(std::size_t index = begin; index < end; ++index)
     {
-        if(!keyframes[index].cloud_lidar || keyframes_[index].cloud_lidar -> empty())
+        if(!keyframes_[index].cloud_lidar || keyframes_[index].cloud_lidar -> empty())
             continue;
         Eigen::Isometry3d map_from_lidar = map_to_odom_ * keyframes_[index].odom_pose_lidar;
         const gtsam::Symbol symbol('x', keyframes_[index].id);
@@ -389,7 +405,7 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
         return false;
     const double t_build_1 = omp_get_wtime();
 
-    Eigen::Isometry3d map_to_target = map_to_odom_ * candidate.odom_pose_lidar;
+    Eigen::Isometry3d map_from_target = map_to_odom_ * candidate.odom_pose_lidar;
     const gtsam::Symbol target_symbol('x', candidate.id);
     if(optimized_estimates_.exists(target_symbol))
         map_from_target = toIsometry(optimized_estimates_.at<gtsam::Pose3>(target_symbol));
@@ -401,36 +417,40 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
 
     if(source_gicp -> empty() || target_gicp -> empty()) return false;
 
-    // 据作者说这玩意儿继承自pcl的Registration类，而**大部分**接口也和GeneralizedIterativeClosestPoint类大致对上
-    // 迟早出bug
     const double t_gicp_0 = omp_get_wtime();
-    small_gicp::RegistrationPCL<PointType, PointType> reg;
-    reg.setNumThreads(4);
-    reg.setMaximumIterations(std::max(1, config_.icp_max_iterations));
-    reg.setCorrespondenceRandomness(20);
-    reg.setMaxCorrespondenceDistance(config_.icp_max_correspondence);
-    reg.setVoxelResolution(1.0);
-    reg.setRegistrationType("VGICP");
+    auto source_native = toSmallGicpCloud(*source_gicp);
+    auto target_native = toSmallGicpCloud(*target_gicp);
+    small_gicp::KdTree<small_gicp::PointCloud> source_tree(source_native, small_gicp::KdTreeBuilderOMP(4));
+    small_gicp::KdTree<small_gicp::PointCloud> target_native_tree(target_native, small_gicp::KdTreeBuilderOMP(4));
+    small_gicp::estimate_covariances_omp(*source_native, source_tree, 20, 4);
+    small_gicp::estimate_covariances_omp(*target_native, target_native_tree, 20, 4);
 
-    reg.setInputTarget(target_gicp); 
-    reg.setInputSource(source_gicp);
+    small_gicp::GaussianVoxelMap target_voxelmap(1.0);
+    target_voxelmap.insert(*target_native);
+
+    small_gicp::Registration<small_gicp::GICPFactor, small_gicp::ParallelReductionOMP> reg;
+    reg.criteria.rotation_eps = 2e-3;
+    reg.criteria.translation_eps = 5e-4;
+    reg.reduction.num_threads = 4;
+    reg.rejector.max_dist_sq = config_.icp_max_correspondence * config_.icp_max_correspondence;
+    reg.optimizer.max_iterations = std::max(1, config_.icp_max_iterations);
+    const small_gicp::RegistrationResult result = reg.align(
+        target_voxelmap, *source_native, target_voxelmap, initial_target_from_source);
 
     auto aligned = pcl::make_shared<pcl::PointCloud<PointType>>();
-    reg.align(*aligned, initial_target_from_source.matrix().cast<float>());
-    
-    small_gicp::RegistrationResult result = reg.getRegistrationResult();
+    pcl::transformPointCloud(*source_gicp, *aligned, result.T_target_source.matrix().cast<float>());
     const Eigen::Matrix4d target_from_source = result.T_target_source.matrix();
     const double t_gicp_1 = omp_get_wtime();
 
     int inlier_count = 0;
     double squared_error_sum = 0.0;
-    if(reg.hasConverged() && target_from_source.allFinite())
+    if(result.converged && target_from_source.allFinite())
     {
         pcl::KdTreeFLANN<PointType> target_tree;
         target_tree.setInputCloud(target_submap);
         const double max_squared_distance = config_.icp_max_correspondence * config_.icp_max_correspondence;
 
-        const std::size_t n_check = aligned.size();
+        const std::size_t n_check = aligned->size();
         std::vector<int> thread_inliers(omp_get_max_threads(), 0);
         std::vector<double> thread_sq_errors(omp_get_max_threads(), 0.0);
 
@@ -445,7 +465,7 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
             #pragma omp for nowait
             for(std::size_t i = 0; i < n_check; ++i)
             {
-                if(target_tree.nearestKSearch(aligned[i], 1, nn_idx, nn_sq) > 0 && nn_sq.front() <= max_squared_distance)
+                if(target_tree.nearestKSearch((*aligned)[i], 1, nn_idx, nn_sq) > 0 && nn_sq.front() <= max_squared_distance)
                 {
                     local_sq += nn_sq.front();
                     ++local_inliers;
@@ -453,16 +473,16 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
             }
             thread_inliers[tid] = local_inliers;
             thread_sq_errors[tid] = local_sq;
+        }
 
-            for(int t = 0; t < omp_get_max_threads(); ++t)
-            {
-                inlier_count += thread_inliers[t];
-                squared_error_sum += thread_sq_errors[t];
-            }
+        for(std::size_t t = 0; t < thread_inliers.size(); ++t)
+        {
+            inlier_count += thread_inliers[t];
+            squared_error_sum += thread_sq_errors[t];
         }
     }
     const double fitness = inlier_count > 0 ? squared_error_sum / static_cast<double>(inlier_count) : std::numeric_limits<double>::infinity();
-    const double inlier_ratio = aligned.empty() ? 0.0 : static_cast<double>(inlier_count) / static_cast<double>(aligned.size());
+    const double inlier_ratio = aligned->empty() ? 0.0 : static_cast<double>(inlier_count) / static_cast<double>(aligned->size());
 
     constraint.source_id = current.id;
     constraint.target_id = candidate.id;
@@ -473,16 +493,16 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
     const double t_build_ms = (t_build_1 - t_build_0) * 1000.0;
     const double t_gicp_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
     ROS_INFO_STREAM(ANSI_COLOR_BLUE "[PGO] GICP candidate_id=" << candidate.id
-              << " current_id=" << current.id << " converged=" << gicp.hasConverged()
+              << " current_id=" << current.id << " converged=" << result.converged
               << " fitness=" << fitness << " inliers=" << inlier_count
               << " inlier_ratio=" << inlier_ratio
               << "\n[PGO]   submap=" << target_submap->size()
               << "pts src=" << source_gicp->size()
               << " tgt=" << target_gicp->size()
               << " build=" << t_build_ms << "ms gicp=" << t_gicp_ms << "ms"
-              << "\n[PGO]   T_target_source=\n" << target_from_source ANSI_COLOR_RESET);
+              << "\n[PGO]   T_target_source=\n" << target_from_source << ANSI_COLOR_RESET);
 
-    return reg.hasConverged() && inlier_count >= config_.icp_min_inliers && inlier_ratio >= config_.icp_min_inlier_ratio && std::isfinite(fitness) && fitness <= config_.icp_fitness_threshold;   
+    return result.converged && inlier_count >= config_.icp_min_inliers && inlier_ratio >= config_.icp_min_inlier_ratio && std::isfinite(fitness) && fitness <= config_.icp_fitness_threshold;
 }
 
 void PgoBackend::updateIsam()
@@ -535,7 +555,7 @@ bool PgoBackend::getSnapShot(PgoSnapshot& snapshot) const
 std::vector<Eigen::Isometry3d> PgoBackend::getOptimizedPoses() const
 {
   PgoSnapshot snapshot;
-  return getSnapshot(snapshot) ? snapshot.optimized_poses : std::vector<Eigen::Isometry3d>();
+  return getSnapShot(snapshot) ? snapshot.optimized_poses : std::vector<Eigen::Isometry3d>();
 }
 
 std::vector<KeyFrameData> PgoBackend::getKeyframesSnapshot() const
