@@ -19,6 +19,7 @@ This file implements loop detection and pose graph optimization.
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/linear/NoiseModel.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/nonlinear/PriorFactor.h>
 #include <gtsam/slam/BetweenFactor.h>
@@ -179,16 +180,17 @@ void PgoBackend::stop()
         worker_thread_.join();
 }
 
-void PgoBackend::enqueueKeyframe(KeyFrameData keyframe)
+bool PgoBackend::enqueueKeyframe(KeyFrameData keyframe)
 {
     //const Eigen::Isometry3d &transform;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        if(!config_.enabled || !running_.load()) return;
+        if(!config_.enabled || !running_.load()) return false;
         keyframe.id = next_keyframe_id_.fetch_add(1);
         keyframe_queue_.push(std::move(keyframe));
     }
     queue_cv_.notify_one();
+    return true;
 }
 
 void PgoBackend::workerLoop()
@@ -244,6 +246,45 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
             current_initial_pose = optimized_estimates_.at<gtsam::Pose3>(previous_symbol).compose(odom_delta);
         }
     }
+    const auto& gravity = keyframe.gravity;
+    const bool valid_gravity = config_.enable_gravity_factors && gravity.valid &&
+        gravity.frame_id == keyframe.frontend_frame_id && gravity.samples >= 2 &&
+        std::isfinite(config_.gravity_factor_sigma_deg) && config_.gravity_factor_sigma_deg >= 1.0 &&
+        std::isfinite(config_.gravity_max_imu_age) && config_.gravity_max_imu_age > 0.0 &&
+        std::isfinite(keyframe.stamp) && std::isfinite(gravity.stamp) &&
+        std::abs(gravity.stamp - keyframe.stamp) < 1e-6 &&
+        std::isfinite(gravity.first_imu_stamp) && std::isfinite(gravity.last_imu_stamp) &&
+        gravity.first_imu_stamp <= gravity.last_imu_stamp &&
+        gravity.last_imu_stamp - gravity.first_imu_stamp <= 0.5 &&
+        gravity.last_imu_stamp <= keyframe.stamp + 1e-6 &&
+        keyframe.stamp - gravity.last_imu_stamp <= config_.gravity_max_imu_age &&
+        gravity.acceleration_lidar.allFinite() && gravity.acceleration_lidar.norm() > 1e-6 &&
+        std::isfinite(gravity.acc_norm_mean) && std::isfinite(gravity.acc_norm_std) &&
+        std::isfinite(gravity.gyr_norm_max) && gravity.acc_norm_std >= 0.0 && gravity.gyr_norm_max >= 0.0 &&
+        std::isfinite(config_.gravity_max_acc_norm_error) && config_.gravity_max_acc_norm_error > 0.0 &&
+        std::isfinite(config_.gravity_max_acc_std) && config_.gravity_max_acc_std > 0.0 &&
+        std::isfinite(config_.gravity_max_gyr_norm) && config_.gravity_max_gyr_norm > 0.0 &&
+        std::abs(gravity.acc_norm_mean - G_m_s2) <= config_.gravity_max_acc_norm_error &&
+        std::abs(gravity.acceleration_lidar.norm() - G_m_s2) <= config_.gravity_max_acc_norm_error &&
+        gravity.acc_norm_std <= config_.gravity_max_acc_std &&
+        gravity.gyr_norm_max <= config_.gravity_max_gyr_norm;
+    if(!gravity_reference_initialized_ && valid_gravity)
+    {
+        // Establish the reference once in the graph frame, even if the first
+        // accepted observation arrives after an earlier loop correction.
+        gravity_reference_map_ = current_initial_pose.rotation().rotate(
+            gtsam::Unit3(-gravity.acceleration_lidar.normalized()));
+        gravity_reference_initialized_ = true;
+    }
+    if(valid_gravity && gravity_reference_initialized_)
+    {
+        const double sigma = config_.gravity_factor_sigma_deg / degen::kRad2Deg;
+        const gtsam::Vector2 sigmas = gtsam::Vector2::Constant(sigma);
+        graph_.add(gtsam::Pose3AttitudeFactor(
+            current_symbol, gravity_reference_map_,
+            gtsam::noiseModel::Diagonal::Sigmas(sigmas),
+            gtsam::Unit3(-gravity.acceleration_lidar.normalized())));
+    }
     initial_estimates_.insert(current_symbol, current_initial_pose);
 
     LoopConstraint best_constraint;
@@ -291,24 +332,28 @@ void PgoBackend::processKeyframe(const KeyFrameData& keyframe)
 void PgoBackend::addOdomFactor(const KeyFrameData& previous,const KeyFrameData& current)
 {
     const gtsam::Pose3 relative_pose = toPose3(previous.odom_pose_lidar).between(toPose3(current.odom_pose_lidar));
-
-    gtsam::Vector6 sigmas;
-    sigmas << 0.01, 0.01, 0.01, 0.05, 0.05, 0.05;
+    const Eigen::Matrix3d world_R_imu = current.odom_pose_lidar.linear() *
+                                      current.imu_T_lidar.linear().transpose();
+    const pgo::Matrix6 covariance = pgo::odomCovariance(
+        current.interval, current.stamp, current.frontend_frame_id,
+        world_R_imu, current.imu_T_lidar, config_.odom_covariance);
+    const gtsam::SharedNoiseModel noise =
+        gtsam::noiseModel::Gaussian::Covariance(covariance);
 
     graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
-        gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, gtsam::noiseModel::Diagonal::Sigmas(sigmas)
+        gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, noise
     ));
 }
 
-void PgoBackend::addOdomFactor(const vector<double> sigma, const KeyFrameData &previous, const KeyFrameData &current)
+void PgoBackend::addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData &previous, const KeyFrameData &current)
 {
   const gtsam::Pose3 relative_pose = toPose3(previous.odom_pose_lidar).between(toPose3(current.odom_pose_lidar));
   
-  gtsam::Vector6 sigmas = Eigen::Map<const gtsam::Vector6>(sigma.data());
+  //gtsam::Vector6 sigmas = Eigen::Map<const gtsam::Vector6>(sigma.data());
   
   //auto noise = calculateDynamicNoiseModel(loop_constraints_.at(graph_version_ - 1));
   graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
-      gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, gtsam::noiseModel::Diagonal::Sigmas(sigmas)
+      gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, odom_noise
     ));
 }
 

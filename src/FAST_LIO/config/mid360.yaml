@@ -55,9 +55,9 @@ pgo_backend:
     keyframe_distance: 1.0
     keyframe_angle_deg: 10.0
     keyframe_max_interval: 2.0
-    keyframe_voxel_leaf: 0.4
+    keyframe_voxel_leaf: 0.2
 
-    enable_loop_factors: false
+    enable_loop_factors: true
 
     loop_min_index_gap: 50
     loop_candidate_num: 5
@@ -74,3 +74,15 @@ pgo_backend:
 
     publish_global_map: true
     global_map_voxel_lear: 0.1
+    # Compare false/false, true/false, true/true on the same rosbag.
+    enable_adaptive_covariance: true
+    odom_rotation_sigma: 0.01       # rad, original fixed baseline
+    odom_translation_sigma: 0.05    # m, original fixed baseline
+    enable_gravity_factors: true
+    gravity_factor_sigma_deg: 3.0   # conservative: reuses frontend IMU data
+    odom_degeneracy_lambda_floor: 0.04
+    odom_degeneracy_max_inflation: 25.0  # variance multiplier, capped after conversion
+    gravity_max_imu_age: 0.05       # s, age of latest IMU sample at keyframe time
+    gravity_max_acc_norm_error: 0.35 # m/s^2
+    gravity_max_acc_std: 0.25       # m/s^2
+    gravity_max_gyr_norm: 0.15      # rad/s

@@ -27,6 +27,7 @@
  * [PGO MODIFICATION END: graph]
  ****/
 #include <Eigen/Geometry>
+#include <Eigen/src/Core/Matrix.h>
 #include <gtsam/linear/NoiseModel.h>
 #include <pcl/point_types.h>
 #ifndef POSE_GRAPH_H_
@@ -35,6 +36,7 @@
 #include <pcl/point_types.h>
 
 #include <common_lib.h>
+#include "pgo_measurements.hpp"
 
 #include <condition_variable>
 #include<atomic>
@@ -52,12 +54,31 @@
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/PriorFactor.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 
 struct KeyFrameData {
     std::size_t id = 0;
     double stamp = 0.0;
+
     Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr cloud_lidar;
+
+    bool degen_valid = false;
+    std::uint64_t frontend_frame_id = 0;
+    pgo::GeometrySnapshot geometry;
+    pgo::IntervalCovariance interval;
+    pgo::GravityObservation gravity;
+    Eigen::Isometry3d imu_T_lidar = Eigen::Isometry3d::Identity();
+
+    Eigen::Vector3d lambda_t = Eigen::Vector3d::Ones();
+    Eigen::Vector3d lambda_r = Eigen::Vector3d::Ones();
+
+    Eigen::Matrix3d V_t_lidar = Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d V_r_lidar = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d e_z_lidar = Eigen::Vector3d::UnitZ();
+
+    Eigen::Vector3d acc_filtered_lidar = Eigen::Vector3d(0.0, 0.0, 9.81);
+    bool acc_steady = false;
 
     void reset(void)
     {
@@ -65,6 +86,20 @@ struct KeyFrameData {
         stamp = 0.0;
         odom_pose_lidar = Eigen::Isometry3d::Identity();
         cloud_lidar.reset();
+
+        degen_valid = false;
+        frontend_frame_id = 0;
+        geometry = pgo::GeometrySnapshot();
+        interval = pgo::IntervalCovariance();
+        gravity = pgo::GravityObservation();
+        imu_T_lidar.setIdentity();
+        lambda_t.setOnes();
+        lambda_r.setOnes();
+        V_t_lidar.setIdentity();
+        V_r_lidar.setIdentity();
+        e_z_lidar = Eigen::Vector3d::UnitZ();
+        acc_filtered_lidar = Eigen::Vector3d(0.0, 0.0, 9.81);
+        acc_steady = false;
     }
 };
 
@@ -92,6 +127,13 @@ struct PgoConfig {
 
     bool publish_global_map      = true;
     double global_map_voxel_lear = 0.1;
+    bool enable_gravity_factors = false;
+    double gravity_factor_sigma_deg = 3.0;
+    pgo::CovarianceConfig odom_covariance;
+    double gravity_max_imu_age = 0.05;
+    double gravity_max_acc_norm_error = 0.35;
+    double gravity_max_acc_std = 0.25;
+    double gravity_max_gyr_norm = 0.15;
 };
 
 struct LoopConstraint {
@@ -118,7 +160,7 @@ public:
 
     void start();
     void stop();
-    void enqueueKeyframe(KeyFrameData keyframe);
+    bool enqueueKeyframe(KeyFrameData keyframe);
 
     bool getMapToOdom(Eigen::Isometry3d& map_to_odom) const;
     bool getSnapShot(PgoSnapshot& snapshot) const;
@@ -133,7 +175,7 @@ private:
     void workerLoop();
     void processKeyframe(const KeyFrameData& keyframe);
     void addOdomFactor(const KeyFrameData& previous, const KeyFrameData& current);
-    void addOdomFactor(const vector<double> sigma, const KeyFrameData& previous, const KeyFrameData& current);
+    void addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData& previous, const KeyFrameData& current);
     std::vector<std::size_t> detectLoopCandidates(const KeyFrameData& current) const;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmap(std::size_t candidate_index) const;
     bool verifyLoopByRegistration(const KeyFrameData& current, std::size_t candidate_index, LoopConstraint& constraint) const;
@@ -163,6 +205,8 @@ private:
     gtsam::NonlinearFactorGraph graph_;
     gtsam::Values initial_estimates_;
     gtsam::Values optimized_estimates_;
+    bool gravity_reference_initialized_ = false;
+    gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
 };
 
 

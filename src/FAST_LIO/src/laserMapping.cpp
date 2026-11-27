@@ -34,6 +34,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include "laserMapping.hpp"
 #include "IMU_Processing.hpp"
+#include <Eigen/src/Core/Matrix.h>
 #include <stdexcept>
 
 LaserMapper* LaserMapper::instance_ = nullptr;
@@ -216,6 +217,33 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                     pgo_config_.publish_global_map, false);
     nh_.param<double>("pgo_backend/global_map_voxel_lear",
                       pgo_config_.global_map_voxel_lear, 0.1);
+    nh_.param<bool>("pgo_backend/enable_gravity_factors",
+                    pgo_config_.enable_gravity_factors, false);
+    nh_.param<double>("pgo_backend/gravity_factor_sigma_deg",
+                      pgo_config_.gravity_factor_sigma_deg, 3.0);
+    nh_.param<double>("pgo_backend/odom_degeneracy_lambda_floor",
+                      pgo_config_.odom_covariance.lambda_floor, 0.04);
+    nh_.param<double>("pgo_backend/odom_degeneracy_max_inflation",
+                      pgo_config_.odom_covariance.max_inflation, 25.0);
+    nh_.param<bool>("pgo_backend/enable_adaptive_covariance",
+                    pgo_config_.odom_covariance.enabled, false);
+    nh_.param<double>("pgo_backend/odom_rotation_sigma",
+                      pgo_config_.odom_covariance.rotation_sigma, 0.01);
+    nh_.param<double>("pgo_backend/odom_translation_sigma",
+                      pgo_config_.odom_covariance.translation_sigma, 0.05);
+    nh_.param<double>("pgo_backend/gravity_max_imu_age",
+                      pgo_config_.gravity_max_imu_age, 0.05);
+    nh_.param<double>("pgo_backend/gravity_max_acc_norm_error",
+                      pgo_config_.gravity_max_acc_norm_error, 0.35);
+    nh_.param<double>("pgo_backend/gravity_max_acc_std",
+                      pgo_config_.gravity_max_acc_std, 0.25);
+    nh_.param<double>("pgo_backend/gravity_max_gyr_norm",
+                      pgo_config_.gravity_max_gyr_norm, 0.15);
+    if(!pgo_config_.odom_covariance.valid())
+    {
+        ROS_WARN("[PGO] Invalid covariance configuration; using fixed baseline noise.");
+        pgo_config_.odom_covariance = pgo::CovarianceConfig();
+    }
     ROS_INFO_STREAM(
         ANSI_COLOR_GREEN
         << "Degeneracy-Aware: subspace_projection="
@@ -280,6 +308,9 @@ void LaserMapper::initializeComponents()
 
     if(pgo_config_.enabled)
         pgo_backend_ = std::make_unique<PgoBackend>(pgo_config_);
+    ROS_INFO("\033[32m" "=================================================\n" "\033[0m");
+    ROS_INFO("\033[32m" "           [PGO] Backend started\n" "\033[0m");
+    ROS_INFO("\033[32m" "=================================================\n" "\033[0m");
 }
 
 void LaserMapper::initializeFiles()
@@ -860,6 +891,11 @@ void LaserMapper::hShareModel(
     state_ikfom& s, esekfom::dyn_share_datastruct<double>& ekfom_data)
 {
     double match_start = omp_get_wtime();
+    geometry_metrics_.valid = false;
+    geometry_metrics_.mu_valid = false;
+    geometry_snapshot_ = pgo::GeometrySnapshot();
+    geometry_snapshot_.stamp = lidar_end_time_;
+    geometry_snapshot_.frame_id = frontend_frame_id_;
     laserCloudOri_ -> resize(feats_down_size_);
     corr_normvect_ -> resize(feats_down_size_);
     total_residual_ = 0.0;
@@ -990,15 +1026,12 @@ void LaserMapper::hShareModel(
      Projection] Intent: fix the map-bending problem when going through super
      long hallway
   */
-    geometry_metrics_.valid = false;
-    if(effct_feat_num_ > 10 &&
-       (degeneracy_params_.diagnostics_en ||
-        degeneracy_params_.degeneracy_aware_subspace_projection))
+    if(effct_feat_num_ > 10 && (degeneracy_params_.diagnostics_en || degeneracy_params_.degeneracy_aware_subspace_projection ||
+                              (pgo_config_.enabled && pgo_config_.odom_covariance.enabled)))
     {
         // 原始 6 列：0-2 世界系平移（单位法向量），
         //           3-5 体系旋转（[p]x R^T n，米）
-        Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose =
-            ekfom_data.h_x.leftCols<6>();
+        Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
         const Eigen::Matrix<double, 6, 6>& P_pose = P_pose_honest_;
 
         // 坐标系统一到body(IMU)系
@@ -1009,8 +1042,7 @@ void LaserMapper::hShareModel(
         for(int i = 0; i < effct_feat_num_; ++i)
         {
             const auto& point = laserCloudOri_ -> points[i];
-            sum_sq_dist +=
-                (point.x * point.x + point.y * point.y + point.z * point.z);
+            sum_sq_dist += (point.x * point.x + point.y * point.y + point.z * point.z);
         }
         double L_char = std::sqrt(sum_sq_dist / effct_feat_num_);
         L_char = std::max(L_char, 1.0);
@@ -1061,6 +1093,22 @@ void LaserMapper::hShareModel(
             A_tt_red);
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_rot(
             A_rr_red);
+        if(saes_trans.info() == Eigen::Success && saes_rot.info() == Eigen::Success &&
+           A_meas.allFinite() && saes_trans.eigenvalues().allFinite() && saes_rot.eigenvalues().allFinite())
+        {
+            geometry_snapshot_.valid = true;
+            geometry_snapshot_.effective_points = effct_feat_num_;
+            geometry_snapshot_.L_char = L_char;
+            geometry_snapshot_.information_imu = 0.5 * (A_meas + A_meas.transpose());
+            geometry_snapshot_.world_T_imu.linear() = R_wi;
+            geometry_snapshot_.world_T_imu.translation() = s.pos;
+            geometry_snapshot_.imu_T_lidar.linear() = s.offset_R_L_I.toRotationMatrix();
+            geometry_snapshot_.imu_T_lidar.translation() = s.offset_T_L_I;
+            geometry_snapshot_.lambda_t = saes_trans.eigenvalues();
+            geometry_snapshot_.lambda_r = saes_rot.eigenvalues();
+            geometry_snapshot_.V_t_imu = saes_trans.eigenvectors();
+            geometry_snapshot_.V_r_imu = saes_rot.eigenvectors();
+        }
         // 广义特征问题 A_meas·v = mu·A_prior·v。
         // mu_k =「本帧 LiDAR 在第 k 个模态上的信息 / 先验已有的信息」，
         // 无量纲、不依赖场景标定，mu<1 即该方向上 LiDAR 不如先验可信。
@@ -1127,7 +1175,6 @@ void LaserMapper::hShareModel(
             H_pose.transpose() * H_pose);
 
         // 把所有雷霆数据都存到雷霆大结构体里
-        geometry_metrics_.valid = true;
         geometry_metrics_.L_char = L_char;
         geometry_metrics_.effect_feat_num = effct_feat_num_;
         geometry_metrics_.mean_res = ekfom_data.h.cwiseAbs().mean();
@@ -1137,8 +1184,7 @@ void LaserMapper::hShareModel(
             geometry_metrics_.lambda_norm[k] = g_eigenvalues_(k);
             geometry_metrics_.diag_norm[k] = A_geom(k, k);
         }
-        geometry_metrics_.cond_norm =
-            g_eigenvalues_(5) / std::max(g_eigenvalues_(0), 1e-12);
+        geometry_metrics_.cond_norm = g_eigenvalues_(5) / std::max(g_eigenvalues_(0), 1e-12);
         for(int k = 0; k < 3; ++k)
         {
             geometry_metrics_.lambda_t[k] = saes_trans.eigenvalues()(k);
@@ -1148,6 +1194,18 @@ void LaserMapper::hShareModel(
         // 存档
         geometry_metrics_.v_t_min = v_t_min;
         geometry_metrics_.v_r_min = v_r_min;
+
+        const Eigen::Matrix3d R_il = s.offset_R_L_I.toRotationMatrix();
+        geometry_metrics_.V_t = R_il.transpose() * saes_trans.eigenvectors();
+        geometry_metrics_.V_r = R_il.transpose() * saes_rot.eigenvectors();
+
+        Eigen::Vector3d e_z_world = -gravity_metrics_.grav_w.normalized();
+        if(e_z_world.norm() < 0.5)
+        {
+            e_z_world = Eigen::Vector3d(0.0, 0.0, 1.0);
+        }
+        geometry_metrics_.e_z_body = R_il.transpose() * R_wi.transpose() * e_z_world;
+        geometry_metrics_.valid = geometry_snapshot_.valid;
 
         // 弱方向沿走廊轴，前进方向 = IMU 体系 x。
         geometry_metrics_.degenrate_trans =
@@ -1371,6 +1429,58 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp)
     tmp_keyframe_.reset();
     tmp_keyframe_.stamp = stamp;
     tmp_keyframe_.odom_pose_lidar = pose;
+    tmp_keyframe_.frontend_frame_id = frontend_frame_id_;
+    tmp_keyframe_.geometry = geometry_snapshot_;
+    tmp_keyframe_.interval = interval_covariance_;
+    tmp_keyframe_.imu_T_lidar.linear() = state_point_.offset_R_L_I.toRotationMatrix();
+    tmp_keyframe_.imu_T_lidar.translation() = state_point_.offset_T_L_I;
+    tmp_keyframe_.degen_valid = geometry_snapshot_.valid;
+    if(tmp_keyframe_.degen_valid)
+    {
+        tmp_keyframe_.lambda_t = geometry_snapshot_.lambda_t;
+        tmp_keyframe_.lambda_r = geometry_snapshot_.lambda_r;
+        tmp_keyframe_.V_t_lidar = geometry_snapshot_.imu_T_lidar.linear().transpose() * geometry_snapshot_.V_t_imu;
+        tmp_keyframe_.V_r_lidar = geometry_snapshot_.imu_T_lidar.linear().transpose() * geometry_snapshot_.V_r_imu;
+    }
+    auto& gravity = tmp_keyframe_.gravity;
+    gravity.stamp = stamp;
+    gravity.frame_id = frontend_frame_id_;
+    gravity.samples = Measures_.imu.size();
+    gravity.acc_norm_mean = gravity_metrics_.acc_norm_mean;
+    gravity.acc_norm_std = gravity_metrics_.acc_norm_std;
+    gravity.gyr_norm_max = gravity_metrics_.gyr_norm_max;
+    if(!Measures_.imu.empty())
+    {
+        gravity.first_imu_stamp = Measures_.imu.front() -> header.stamp.toSec();
+        gravity.last_imu_stamp = Measures_.imu.back() -> header.stamp.toSec();
+        Eigen::Vector3d mean_acc_imu = Eigen::Vector3d::Zero();
+        double max_corrected_gyr = 0.0;
+        bool finite_imu = true;
+        for(const auto& imu : Measures_.imu)
+        {
+            const Eigen::Vector3d acc(imu -> linear_acceleration.x,
+                                      imu -> linear_acceleration.y,
+                                      imu -> linear_acceleration.z);
+            const Eigen::Vector3d gyr(imu -> angular_velocity.x,
+                                      imu -> angular_velocity.y,
+                                      imu -> angular_velocity.z);
+            finite_imu = finite_imu && acc.allFinite() && gyr.allFinite() &&
+                         std::isfinite(imu -> header.stamp.toSec());
+            mean_acc_imu += acc;
+            max_corrected_gyr = std::max(max_corrected_gyr, (gyr - gravity_metrics_.bg).norm());
+        }
+        mean_acc_imu /= Measures_.imu.size();
+        const double mean_acc_norm = p_imu_ -> get_mean_acc().norm();
+        const double acc_scale = mean_acc_norm > 1e-6 ? G_m_s2 / mean_acc_norm : 1.0;
+        gravity.acceleration_lidar = state_point_.offset_R_L_I.conjugate() *
+                                     (mean_acc_imu * acc_scale - gravity_metrics_.ba);
+        gravity.gyr_norm_max = max_corrected_gyr;
+        gravity.valid = finite_imu && std::isfinite(mean_acc_norm) && mean_acc_norm > 1e-6 &&
+                        std::abs(gravity_metrics_.timestamp - stamp) < 1e-6 &&
+                        gravity.acceleration_lidar.allFinite() && gravity.acceleration_lidar.norm() > 1e-6;
+    }
+    tmp_keyframe_.acc_steady = gravity.valid && gravity_metrics_.quiet;
+    tmp_keyframe_.acc_filtered_lidar = gravity.acceleration_lidar;
     tmp_keyframe_.cloud_lidar.reset(new PointCloudXYZI());
     if(pgo_config_.keyframe_voxel_leaf > 0.0)
     {
@@ -1388,7 +1498,11 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp)
         return;
 
     // The queue owns this cloud; no later scan may overwrite its storage.
-    pgo_backend_ -> enqueueKeyframe(std::move(tmp_keyframe_));
+    if(!pgo_backend_ -> enqueueKeyframe(std::move(tmp_keyframe_)))
+    {
+        return;
+    }
+    interval_covariance_ = pgo::IntervalCovariance();
     has_last_keyframe_ = true;
     last_keyframe_stamp_ = stamp;
     last_keyframe_odom_pose_lidar_ = pose;
@@ -1682,6 +1796,13 @@ void LaserMapper::run()
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
+            ++frontend_frame_id_;
+            // The previous-frame M_prior has already been applied above.
+            geometry_metrics_.valid = false;
+            geometry_metrics_.mu_valid = false;
+            geometry_snapshot_ = pgo::GeometrySnapshot();
+            geometry_snapshot_.stamp = lidar_end_time_;
+            geometry_snapshot_.frame_id = frontend_frame_id_;
             kf_.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
 
             // 收紧只为了这一次 update 压低退化方向上的增益，用完立刻按 M^-1 撑回去。
@@ -1707,8 +1828,6 @@ void LaserMapper::run()
 
             /******* Publish odometry *******/
             publishOdometry(pubOdomAftMapped_);
-            submitKeyframeIfNeeded(lidar_end_time_);
-            publishPgoResults(ros::Time().fromSec(lidar_end_time_));
 
             /****
           [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project]
@@ -1724,12 +1843,17 @@ void LaserMapper::run()
                                   geometry_metrics_.lambda_r[0]);
             }
             geometry_metrics_.timestamp = lidar_end_time_;
-            if(degeneracy_params_.diagnostics_en)
+            gravity_metrics_.quiet = false;
+            gravity_metrics_.timestamp = lidar_end_time_;
+            if((pgo_config_.enabled && pgo_config_.enable_gravity_factors) || degeneracy_params_.diagnostics_en)
             {
-                gravity_metrics_.timestamp = lidar_end_time_;
-                double accs = G_m_s2 / p_imu_ -> get_mean_acc().norm();
+                const double mean_acc_norm = p_imu_ -> get_mean_acc().norm();
+                const double accs = mean_acc_norm > 1e-6 ? G_m_s2 / mean_acc_norm : 1.0;
                 degen::analyzeGravity(Measures_.imu, state_point_, accs,
                                       degeneracy_params_, gravity_metrics_);
+            }
+            if(degeneracy_params_.diagnostics_en)
+            {
                 {
 
                     const V3D cur_pos = state_point_.pos;
@@ -1801,6 +1925,9 @@ void LaserMapper::run()
                 degen::printConsole(geometry_metrics_, gravity_metrics_, traj_metrics_,
                                     degeneracy_params_);
             }
+            updateIntervalWorstMetrics();
+            submitKeyframeIfNeeded(lidar_end_time_);
+            publishPgoResults(ros::Time().fromSec(lidar_end_time_));
             publishDegeneracyInfo(ros::Time().fromSec(lidar_end_time_), state_point_);
             /****
           [Degeneracy-Aware modification END: Degeneracy-Aware project
@@ -1879,6 +2006,15 @@ void LaserMapper::run()
         pgo_backend_ -> stop();
     publishPgoResults(ros::Time().fromSec(lidar_end_time_));
     saveOutputs();
+}
+
+void LaserMapper::updateIntervalWorstMetrics(void)
+{
+    if(!pgo_config_.enabled || !pgo_config_.odom_covariance.enabled)
+    {
+        return;
+    }
+    interval_covariance_.add(geometry_snapshot_, lidar_end_time_, frontend_frame_id_, pgo_config_.odom_covariance);
 }
 
 void LaserMapper::saveOutputs()

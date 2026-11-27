@@ -4,6 +4,7 @@
 // #include <Eigen/src/Core/Matrix.h>
 #include <Eigen/Dense>
 //#include <Eigen/src/Core/Matrix.h>
+#include <Eigen/src/Core/Matrix.h>
 #include <string>
 #include <fstream>
 #include <sensor_msgs/Imu.h>
@@ -101,6 +102,10 @@ namespace degen {
         // 用 state_point.rot 转回世界系。
         Eigen::Vector3d v_t_min = Eigen::Vector3d::Zero();
         Eigen::Vector3d v_r_min = Eigen::Vector3d::Zero();
+        Eigen::Vector3d e_z_body = Eigen::Vector3d::Zero();
+
+        Eigen::Matrix<double, 3, 3> V_t = Eigen::Matrix<double, 3, 3>::Identity();
+        Eigen::Matrix<double, 3, 3> V_r = Eigen::Matrix<double, 3, 3>::Identity();
 
         int effect_feat_num     = 0;
         bool valid              = false;  // 本帧诊断量是否有效（点数不足时为 false）

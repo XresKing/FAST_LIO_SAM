@@ -186,6 +186,11 @@ private:
    */
     bool syncPackages(MeasureGroup& meas);
 
+     /**
+    * @brief 在每帧 IESKF 求解完成后调用，追踪两个关键帧区间内最严重的退化状态
+    */
+    void updateIntervalWorstMetrics(void);
+
     // =========================================================================
     // 坐标变换辅助函数
     // =========================================================================
@@ -523,6 +528,9 @@ private:
     // 退化感知诊断组件 (Degeneracy-Aware Module)
     degen::Params degeneracy_params_;
     degen::GeometryMetrics geometry_metrics_;
+    pgo::GeometrySnapshot geometry_snapshot_;
+    pgo::IntervalCovariance interval_covariance_;
+    std::uint64_t frontend_frame_id_ = 0;
     Eigen::Matrix<double, 6, 6> P_pose_honest_ = Eigen::Matrix<double, 6, 6>::Identity();
     degen::GravityMetrics gravity_metrics_;
     degen::TrajMetrics traj_metrics_;
