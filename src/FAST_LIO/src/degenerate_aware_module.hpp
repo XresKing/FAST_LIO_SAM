@@ -31,7 +31,11 @@ namespace degen {
         bool debug_en;            // 终端彩色打印开关，只影响终端，不影响 CSV
         std::string path_to_logs; // CSV 输出路径，空则用 Log/degeneracy_log.csv
 
-        double lambda_thresh;
+        // 平移与旋转的最小特征值量纲不可比，必须分开标定。
+        // 走廊实测：lam_t 两总体只差 1.8x（没真退化），lam_r 差 6.2x。
+        double lambda_thresh;       // 二者未配置时的回退值
+        double lambda_thresh_trans;
+        double lambda_thresh_rot;
         double lambda_safe_norm;  // 该值必须用诊断数据标定后再启用投影。
 
         double acc_quiet_thresh;
@@ -44,6 +48,8 @@ namespace degen {
             debug_en                             = false;
             path_to_logs                         = "";
             lambda_thresh                        = 0.02;
+            lambda_thresh_trans                  = 0.075;
+            lambda_thresh_rot                    = 0.046;
             lambda_safe_norm                     = 0.05;
             acc_quiet_thresh                     = 0.35;
             acc_std_thresh                       = 0.25;
@@ -56,7 +62,8 @@ namespace degen {
         double arc_len          = 0.0; // 累积弧长
         double z                = 0.0; // 当前高度
         double dz_darc          = 0.0; // 滑窗最小斜率
-        double z_pred           = 0.0; // 预测高度
+        double z_pred           = 0.0; // 预测高度（pitch 残差积分，依赖低动态窗口）
+        double z_grav           = 0.0; // 重力倾角在航向上的投影积分，每帧都有效
     };
 
     struct GeometryMetrics {

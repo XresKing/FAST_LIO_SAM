@@ -47,7 +47,9 @@ void degen::analyzeGravity(const std::deque<sensor_msgs::Imu::ConstPtr> &imu,
         Eigen::Vector3d a(m -> linear_acceleration.x,
                           m -> linear_acceleration.y,
                           m -> linear_acceleration.z);
-        a *= acc_scale;
+        // 必须扣掉 ba 再判静止：走廊数据 |ba| 峰值 0.465 m/s^2，已超过
+        // acc_quiet_thresh 本身，不扣的话最需要静止窗口时它恰好失效。
+        a = a * acc_scale - out.ba;
         a_sum += a;
         double an = a.norm();
         n_sum += an;
@@ -133,7 +135,7 @@ void degen::Logger::writeHeader()
           << "att_res_deg,att_res_roll,att_res_pitch,"
           << "grav_tilt_deg,grav_tilt_dir,grav_x,grav_y,grav_z,"
           << "ba_x,ba_y,ba_z,bg_x,bg_y,bg_z,"
-          << "arc_len,z,dz_darc,z_pred\n";
+          << "arc_len,z,dz_darc,z_pred,z_grav\n";
     fout_.flush();
 }
 
@@ -178,6 +180,7 @@ void degen::Logger::write(const GeometryMetrics &geo,
           << ',' << traj.z
           << ',' << traj.dz_darc
           << ',' << traj.z_pred
+          << ',' << traj.z_grav
           << '\n';
 
     // 不每帧 flush，攒够一批再落盘；析构和 close() 会补最后一次

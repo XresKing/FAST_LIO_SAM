@@ -38,10 +38,12 @@ degeneracy_aware_feature:
     # 注意： 在标定了lambda_safe_norm之前，不要开degeneracy_aware_subspace_projection，否则会发生雷霆大漂移
     degeneracy_aware_subspace_projection: false
     diagnostics_en: true
-    lambda_thresh: 0.015       # 归一化特征值的退化判定阈值，需用诊断数据标定
+    lambda_thresh: 0.015       # 两个分项未配置时的回退值
+    lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
+    lambda_thresh_rot: 0.0460   # 走廊段 p75=0.0204，想只在最差几段报警可改小到 0.02
     lambda_safe_norm: 0.05    # 投影用的特征值下限
-    debug_en: true            # 终端彩色打印（1Hz 限流），只影响终端，不影响 CSV
-    path_to_logs: ""          # 空则写到 FAST_LIO/Log/degeneracy_log.csv
+    debug_en: true            
+    path_to_logs: ""          # FAST_LIO/Log/degeneracy_log.csv
     acc_quiet_thresh: 0.35    # m/s^2  低动态窗口判据，手持用；无人机可放宽到 0.8
     acc_std_thresh: 0.25      # m/s^2
     gyr_quiet_thresh: 0.15    # rad/s

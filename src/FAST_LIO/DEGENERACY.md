@@ -24,7 +24,7 @@
 | [src/laserMapping.cpp](src/laserMapping.cpp) | 三处 hook：`h_share_model()` 末尾几何分析；主循环重力见证 + 弧长累计 + 落盘 |
 | [config/mid360.yaml](config/mid360.yaml) | `degeneracy_aware_feature` 段 |
 | [tools/analyze_degeneracy.py](tools/analyze_degeneracy.py) | 离线分析 CSV |
-| `Log/degeneracy_log.csv` | 运行时输出，53 列 |
+| `Log/degeneracy_log.csv` | 运行时输出，54 列 |
 
 > **注意**：`common_lib.h` 和 `use-ikfom.hpp` 里若干头文件内定义（`Eye3d`/`Zero3d`/`calc_dist`/`get_f`/`df_dx`/`df_dw`/`SO3ToEuler`/`process_noise_cov`）已加 `inline`。原版只有一个编译单元所以不暴露，加了 `degenerate_aware_module.cpp` 之后不加 `inline` 必然链接期 `multiple definition`。纯链接属性修改，不影响数值。
 
@@ -105,10 +105,13 @@ degenrate_rot   = lam_r_min < lambda_thresh && |v_r_min.y| > 0.85   // 最弱轴
 | `z` | 当前高度 |
 | `dz/darc` | 10 m 滑窗内 z 对弧长的最小二乘斜率，**这就是"弓"的斜率** |
 | `z_pred` | 由 `att_res_pitch` 积分预测的高度：`z_pred += sin(pitch_hold) · d_arc` |
+| `z_grav` | 由重力估计的航向投影积分的高度：`z_grav += (d.x·g.x + d.y·g.y) / (−g.z)` |
 
-**`z` 与 `z_pred` 吻合 = 闭环证明**，说明弓形完全由 pitch 残差解释。
+**`z` 与 `z_grav` 吻合 = 闭环证明**，说明弓形完全由重力估计的倾斜解释。
 
-> 实现要点：低动态窗口只负责**刷新** `pitch_hold`，积分对**全部弧长**做。如果把积分也关进 `if(quiet)`，`z_pred` 会按 quiet 占空比等比例少算（占空比 1/3 就只有真值的 1/3），闭环判据直接失效。
+> `z_pred` 是早期的见证量，已知不可靠：低动态窗口只占 ~11%，非静止帧沿用 hold 住的陈旧 `pitch_hold` 继续积分，走廊数据上累成单调 +17.17 m（实测仅 +2.83 m），判据失效。保留该列只为向后兼容，判读一律看 `z_grav` —— 它不依赖静止窗口，每帧都有效。
+>
+> 量级不吻合但相关性高（走廊数据：10 m 分箱 corr 0.83，总量 +7.35 vs +2.83）说明重力估计**中途发生过重分配**，是 `ba` ↔ 重力耦合的特征，不是判据失败。
 
 ---
 
@@ -121,6 +124,8 @@ degeneracy_aware_feature:
     degeneracy_aware_subspace_projection: false
     diagnostics_en: true
     lambda_thresh: 0.015
+    lambda_thresh_trans: 0.075
+    lambda_thresh_rot: 0.046
     lambda_safe_norm: 0.05
     debug_en: true
     path_to_logs: ""
@@ -145,26 +150,32 @@ quiet = |acc_norm_mean − G| < acc_quiet_thresh
      && gyr_norm_max        < gyr_quiet_thresh
 ```
 
-三者全满足才算。**手持平台不会有严格静止（ZUPT）时刻，所以这是软窗口，必须按实测标定**：
+三者全满足才算。判据里的加速度**已扣除 `ba`**（`a = a·acc_scale − ba`）—— 走廊实测 `|ba|` 峰值 0.465 m/s²，本身就超过 `acc_quiet_thresh = 0.35`，不扣的话最需要静止窗口的时候它恰好失效。**手持平台不会有严格静止（ZUPT）时刻，所以这是软窗口，必须按实测标定**：
 
 1. 先跑一遍，看黄色 `[GRAV] move` 行里的 `acc=x.xx+-y.yy gyr=z.zzz`
 2. 把三个阈值调到**大约放进 10~30% 的帧**。占比看分析脚本的 `[3] 低动态窗口占比`
-3. 太严（< 5%）：`att_res` 几乎不更新，`z_pred` 不积分，闭环做不了
+3. 太严（< 5%）：`att_res` 几乎不更新，闭环少一个交叉验证量（`z_grav` 不受影响）
 4. 太松（> 50%）：动态加速度混进"重力"里，`att_res` 变成噪声
 
 无人机振动更大，三个值都要往上放（`acc_quiet_thresh` 可到 0.8）。
 
 > `acc_scale = G_m_s2 / p_imu->get_mean_acc().norm()` 必须与 `IMU_Processing.hpp` 初始化时用的尺度因子一致，否则会引入常值偏差。这正是给 `ImuProcess` 加 `get_mean_acc()` getter 的原因。
 
-### `lambda_thresh` —— 退化判定阈值，**必须用数据标定，不能拍脑袋**
+### `lambda_thresh_trans` / `lambda_thresh_rot` —— 退化判定阈值，**必须用数据标定，不能拍脑袋**
 
-量级是 0~1（归一化之后）。标定方法：
+量级是 0~1（归一化之后）。**平移和旋转的最小特征值量纲不可比，必须分开标定** —— 用一个 `lambda_thresh` 卡两者，必然有一边永不触发（走廊数据里 `lam_t0` 全程最小 0.035，远高于原来的 0.015）。`lambda_thresh` 保留为二者未单独配置时的回退值。
+
+标定方法：
 
 1. 跑一段**走廊** bag，记 `lam_t` / `lam_r` 的 **p75**
 2. 跑一段**开阔场景** bag，记 `lam_t` / `lam_r` 的 **p10**
-3. `lambda_thresh` 取两者之间
+3. 阈值取两者之间
 
-分析脚本的 `[2]` 节直接给出这两个分位数。判断标准：走廊里 trans 命中率应该明显高，开阔场景应该接近 0。如果两段的分布区分不开，说明退化不是主因，回头看 `[1]` 的最弱轴和 `[6]` 的 `mean_res`。
+分析脚本的 `[2]` 节不需要两个 bag —— 它按 `|v_r_min.x| > 0.85` 把单段数据自己劈成「走廊型 / 开阔型」两个总体，直接给分位数、**分离度**和建议阈值（Youden's J）。判断标准：**分离度 < 2× 就说明该自由度根本没退化，不要开这个标志**。走廊实测 `lam_r0` 分离 6.2×（真退化），`lam_t0` 只有 1.8×（假退化）。
+
+方向门控卡的是弱特征向量沿走廊轴，走廊轴 = 前进方向 = IMU 体系 **x**，`|v_min.x| > 0.85`。**平移和旋转都卡 x**（走廊实测弱轴分布：平移 x 88.8%，旋转 x 85.9%）；弱旋转轴是绕前进方向的 **roll**，早期代码卡 `.y()` 是错的，标志永不触发。`[2]` 节打印的弱轴直方图就是用来验证这一点的。
+
+如果两个总体的分布都区分不开，说明退化不是主因，回头看 `[1]` 的最弱轴和 `[6]` 的 `mean_res`。
 
 ### `lambda_safe_norm` —— 子空间投影用，**标定完成前不要开**
 
@@ -208,15 +219,21 @@ cd src/FAST_LIO/tools
 | 节 | 内容 | 用来干什么 |
 |---|---|---|
 | `[1]` | 六个自由度的 `diag_norm` 分位数 + 最弱轴 | **哪个自由度塌了** |
-| `[2]` | `lam_t`/`lam_r` 分位数 + 退化命中率 | **标定 `lambda_thresh`** |
+| `[2]` | 弱轴直方图 + 走廊型/开阔型两总体的 `lam_t`/`lam_r` 分位数、分离度、建议阈值 | **标定 `lambda_thresh_trans`/`_rot`，验证门控轴** |
 | `[3]` | 低动态占比、`att_res` 对弧长的斜率、`grav_tilt` 斜率、`ba`/`bg` 漂移 | **标定三个 quiet 阈值；看倾角是否单调增长** |
-| `[4]` | z 总变化、`dz/darc` 分布、**实测 dz vs 预测 dz_pred** | **闭环判据** |
-| `[5]` | 四组关联度 | 交叉验证 |
+| `[4]` | z 总变化、`dz/darc` 分布、**实测 dz vs 重力可解释的 dz_grav** | **闭环判据** |
+| `[5]` | `ba`↔重力逐帧耦合、轨迹类 10 m 分箱相关、重力重分配事件 | 交叉验证 |
 | `[6]` | `n_feat` / `mean_res` / `L_char` / `cond_norm` | 排除关联质量问题 |
 
-出图四张：`diag_norm` vs 弧长、Schur 最小特征值 vs 弧长、`grav_tilt`+`att_res` vs 弧长、z 与 z_pred 叠加。
+出图六张（3×2）：`diag_norm`（含 `diag_roll`）vs 弧长、Schur 最小特征值 vs 弧长、`grav_tilt`+`att_res` vs 弧长、z / `z_grav` / `z_pred` 叠加、**`ba` 与重力水平分量双轴叠画**、`|v_t.x|`/`|v_r.x|` 与门控线。
 
-`[4]` 的闭环判据：`dz_pred / dz_real` 落在 0.5~2.0 且同号 → 弓形 = 重力/pitch 漂移。
+`[4]` 的闭环判据分三档（`dz_grav / dz_real`，均在 10 m 分箱上算相关）：
+
+- 相关性高 + 量级落在 0.5~2.0 且同号 → 弓形 = 重力倾斜漂移
+- 相关性高但量级不吻合 → **重力估计中途发生过重分配**，去看 `[5]` 的 `ba` ↔ 重力耦合
+- 相关性低 → 弓形另有来源
+
+> 轨迹类相关一律在 **10 m 弧长分箱**上算。逐帧比较会被噪声淹没：同一对量逐帧 corr 0.366，分箱后 0.833。
 
 ---
 
@@ -228,7 +245,7 @@ cd ~/SLAM/fastlio_ws && cb fast_lio
 
 1. **基线一致性检查（必做）**：`diagnostics_en: false` 和 `true` 各跑一遍同一个 bag，对比 `Log/pos_log.txt` 和输出 PCD，**必须逐帧完全一致**，证明诊断零侵入。
 2. 跑走廊 bag，`analyze_degeneracy.py` 看 `[3]` 的低动态占比，回调三个 quiet 阈值，重跑。
-3. 跑开阔场景 bag 做对照，用 `[2]` 的分位数标定 `lambda_thresh`。
+3. 跑开阔场景 bag 做对照，用 `[2]` 的分位数标定 `lambda_thresh_trans` / `lambda_thresh_rot`（单段走廊数据也够，`[2]` 会自己劈两个总体）。
 4. 按下表判读。
 
 ## 六、判读与下一步

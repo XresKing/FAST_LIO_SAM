@@ -872,10 +872,13 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             geometry_metrics.v_t_min = v_t_min;
             geometry_metrics.v_r_min = v_r_min;
 
+            // 方向门控卡的是「弱方向沿走廊轴」，走廊轴 = 前进方向 = IMU 体系 x。
+            // 走廊数据实测弱轴分布：平移 x 88.8% / y 11.2%，旋转 x 85.9% / y 12.7%，
+            // 所以两个都卡 x（旋转弱轴 = 绕前进方向的 roll）。
             geometry_metrics.degenrate_trans =
-                (lambda_t_min < degeneracy_params.lambda_thresh) && (std::abs(v_t_min.x()) > 0.85);
+                (lambda_t_min < degeneracy_params.lambda_thresh_trans) && (std::abs(v_t_min.x()) > 0.85);
             geometry_metrics.degenrate_rot =
-                (lambda_r_min < degeneracy_params.lambda_thresh) && (std::abs(v_r_min.y()) > 0.85);
+                (lambda_r_min < degeneracy_params.lambda_thresh_rot) && (std::abs(v_r_min.x()) > 0.85);
 
             // 如果开了子空间投影
             if (degeneracy_params.degeneracy_aware_subspace_projection)
@@ -1081,6 +1084,9 @@ int main(int argc, char** argv)
     nh.param<bool>("degeneracy_aware_feature/degeneracy_aware_subspace_projection", degeneracy_params.degeneracy_aware_subspace_projection, false);
     nh.param<bool>("degeneracy_aware_feature/diagnostics_en", degeneracy_params.diagnostics_en, false);
     nh.param<double>("degeneracy_aware_feature/lambda_thresh", degeneracy_params.lambda_thresh, 0.02);
+    // 未单独配置时回退到 lambda_thresh，保持旧 yaml 可用
+    nh.param<double>("degeneracy_aware_feature/lambda_thresh_trans", degeneracy_params.lambda_thresh_trans, degeneracy_params.lambda_thresh);
+    nh.param<double>("degeneracy_aware_feature/lambda_thresh_rot", degeneracy_params.lambda_thresh_rot, degeneracy_params.lambda_thresh);
     nh.param<double>("degeneracy_aware_feature/lambda_safe_norm", degeneracy_params.lambda_safe_norm, 0.05);
     nh.param<bool>("degeneracy_aware_feature/debug_en", degeneracy_params.debug_en, false);
     nh.param<string>("degeneracy_aware_feature/path_to_logs", degeneracy_params.path_to_logs, "");
@@ -1092,6 +1098,8 @@ int main(int argc, char** argv)
         << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")
         << ", diagnostics=" << (degeneracy_params.diagnostics_en ? "ON" : "OFF")
         << ", lambda_thresh=" << degeneracy_params.lambda_thresh
+        << " (trans=" << degeneracy_params.lambda_thresh_trans
+        << ", rot=" << degeneracy_params.lambda_thresh_rot << ")"
         << ", lambda_safe_norm=" << degeneracy_params.lambda_safe_norm
         << ", debug=" << (degeneracy_params.debug_en ? "ON" : "OFF")
         << ANSI_COLOR_RESET);
@@ -1322,6 +1330,7 @@ int main(int argc, char** argv)
                     static V3D    last_pos  = V3D::Zero();
                     static double arc_len   = 0.0;
                     static double z_pred    = 0.0;
+                    static double z_grav    = 0.0;
                     static double pitch_hold_rad = 0.0;
                     static std::deque<std::pair<double, double>> win; // arc_len, z
 
@@ -1371,6 +1380,19 @@ int main(int argc, char** argv)
                     }
                     z_pred += std::sin(pitch_hold_rad) * d_arc;
                     traj_metrics.z_pred = z_pred;
+
+                    // 地面真水平时位移 d 垂直于真重力，估计器里的 dz 就全由重力
+                    // 估计的倾斜决定：dz_grav = (d.x*g.x + d.y*g.y) / (-g.z)。
+                    // 不依赖静止窗口，每帧都有效，是比 z_pred 更硬的见证量。
+                    {
+                        const V3D&   g  = gravity_metrics.grav_w;
+                        const double gz = -g.z();
+                        if(std::fabs(gz) > 1e-6)
+                        {
+                            z_grav += (d.x() * g.x() + d.y() * g.y()) / gz;
+                        }
+                    }
+                    traj_metrics.z_grav = z_grav;
                 };
 
                 // 一帧一行 CSV + 终端彩色摘要（终端由 debug_en 单独控制）
