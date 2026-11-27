@@ -41,7 +41,9 @@ degeneracy_aware_feature:
     lambda_thresh: 0.015       # 两个分项未配置时的回退值
     lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
     lambda_thresh_rot: 0.0460   # 走廊段 p75=0.0204，想只在最差几段报警可改小到 0.02
-    lambda_safe_norm: 0.05    # 投影用的特征值下限
+    lambda_safe_norm: 0.05    # 旧 H 衰减路线用的特征值下限，legacy 开关关掉后无效
+    mu_thresh: 0.3            # 信息增益比门限：mu<0.3 即「LiDAR 提供的信息不到先验的 3 成」
+    legacy_h_attenuation_en: false  # 旧的衰减 H 列路线，默认关
     debug_en: true            
     path_to_logs: ""          # FAST_LIO/Log/degeneracy_log.csv
     acc_quiet_thresh: 0.35    # m/s^2  低动态窗口判据，手持用；无人机可放宽到 0.8

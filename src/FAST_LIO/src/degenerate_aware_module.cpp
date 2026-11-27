@@ -135,7 +135,8 @@ void degen::Logger::writeHeader()
           << "att_res_deg,att_res_roll,att_res_pitch,"
           << "grav_tilt_deg,grav_tilt_dir,grav_x,grav_y,grav_z,"
           << "ba_x,ba_y,ba_z,bg_x,bg_y,bg_z,"
-          << "arc_len,z,dz_darc,z_pred,z_grav\n";
+          << "arc_len,z,dz_darc,z_pred,z_grav,"
+          << "mu0,mu1,mu2,mu3,mu4,mu5\n";
     fout_.flush();
 }
 
@@ -180,8 +181,11 @@ void degen::Logger::write(const GeometryMetrics &geo,
           << ',' << traj.z
           << ',' << traj.dz_darc
           << ',' << traj.z_pred
-          << ',' << traj.z_grav
-          << '\n';
+          << ',' << traj.z_grav;
+    
+    for (int i = 0; i < 6; ++i) fout_ << ',' << geo.mu[i];
+
+    fout_ << '\n';
 
     // 不每帧 flush，攒够一批再落盘；析构和 close() 会补最后一次
     static int cnt = 0;

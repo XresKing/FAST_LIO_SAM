@@ -115,6 +115,10 @@ int lidar_type;
  // bool degeneracy_aware_subspace_projection = false;
 degen::Params degeneracy_params;
 degen::GeometryMetrics geometry_metrics;
+// update 之前的、未被收紧过的 pose 先验协方差块。mu 必须对着诚实的先验算：
+// 收紧先验会把 mu 压低，若 mu 再拿被收紧的 P 去算，下一帧就会收得更狠，
+// 逐帧棘轮把退化方向的 P 压到 0。main 每帧在 update 前刷新它。
+Eigen::Matrix<double, 6, 6> P_pose_honest = Eigen::Matrix<double, 6, 6>::Identity();
 degen::GravityMetrics gravity_metrics;
 degen::TrajMetrics traj_metrics;
 degen::Logger degeneracy_logger;
@@ -794,6 +798,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             // 原始 6 列：0-2 世界系平移（单位法向量），
             //           3-5 体系旋转（[p]x R^T n，米）
             Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
+            const Eigen::Matrix<double, 6, 6> &P_pose = P_pose_honest;
 
             // 坐标系统一到body(IMU)系
             Eigen::Matrix3d R_wi = s.rot.toRotationMatrix();
@@ -810,23 +815,31 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
             // T满足 H_u = H_pose * T：
             // 平移列右乘 R_wi 转到体系，旋转列除以 L_char 消掉米的单位。
-            const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
-            Eigen::Matrix<double, 6, 6> T = Eigen::Matrix<double, 6, 6>::Zero();
-            T.topLeftCorner<3, 3>()     = R_wi;
-            T.bottomRightCorner<3, 3>() = I3 / L_char;
+            //const Eigen::Matrix3d I3          = Eigen::Matrix3d::Identity();
+            
+            Eigen::Matrix<double, 6, 6> T     = Eigen::Matrix<double, 6, 6>::Zero();
+            Eigen::Matrix<double, 6, 6> T_mat = Eigen::Matrix<double, 6, 6>::Zero();
+            T.topLeftCorner<3, 3>()           = R_wi;
+            T_mat.topLeftCorner<3, 3>()       = R_wi;
+            T.bottomRightCorner<3, 3>()       = degen::I3 / L_char;
+            T_mat.bottomRightCorner<3, 3>()   = degen::I3;
 
             Eigen::Matrix<double, Eigen::Dynamic, 6> H_u = H_pose * T;
+            Eigen::Matrix<double, Eigen::Dynamic, 6> H_u_meas = H_pose * T_mat;
+            Eigen::Matrix<double, 6, 6> A_prior = 
+                        T_mat.transpose() * (P_pose + degen::EPS * degen::I6).inverse() * T_mat;
+            A_prior = 0.5 * (A_prior + A_prior.transpose());
 
             // 每个元属于0～1， 平均每个点在自由度上提供多少信息
+            Eigen::Matrix<double, 6, 6> A_meas = ((H_u_meas.transpose() * H_u_meas) / LASER_POINT_COV);
             Eigen::Matrix<double, 6, 6> A_geom = ((H_u.transpose() * H_u) / effct_feat_num);
             Eigen::Matrix3d A_tt = A_geom.topLeftCorner<3,3>();
             Eigen::Matrix3d A_tr = A_geom.topRightCorner<3,3>();
             Eigen::Matrix3d A_rt = A_geom.bottomLeftCorner<3,3>();
             Eigen::Matrix3d A_rr = A_geom.bottomRightCorner<3,3>();
 
-            constexpr double EPS = 1e-9;
-            Eigen::Matrix3d A_tt_damped = A_tt + EPS * I3;
-            Eigen::Matrix3d A_rr_damped = A_rr + EPS * I3;
+            Eigen::Matrix3d A_tt_damped = A_tt + degen::EPS * degen::I3;
+            Eigen::Matrix3d A_rr_damped = A_rr + degen::EPS * degen::I3;
             bool tt_invertible = std::abs(A_tt_damped.determinant()) > 1e-8;
             bool rr_invertible = std::abs(A_rr_damped.determinant()) > 1e-8;
 
@@ -836,6 +849,53 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             // do SVD on A
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_trans(A_tt_red);
             Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_rot(A_rr_red);
+            // 广义特征问题 A_meas·v = mu·A_prior·v。
+            // mu_k =「本帧 LiDAR 在第 k 个模态上的信息 / 先验已有的信息」，
+            // 无量纲、不依赖场景标定，mu<1 即该方向上 LiDAR 不如先验可信。
+            // Eigen 的归一化是 V^T·A_prior·V = I（已实测确认），于是
+            //     P_prior(统一基) = A_prior^-1 = V·V^T，
+            // 把第 k 个模态的先验方差乘 s_k^2，等价于 P <- (V·S·V^-1)·P·(V·S·V^-1)^T。
+            Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> gsae(A_meas, A_prior);
+            const Eigen::Matrix<double, 6, 1> mu = gsae.eigenvalues();   // 升序
+            const Eigen::Matrix<double, 6, 6> V  = gsae.eigenvectors();
+
+            geometry_metrics.V           = V;
+            geometry_metrics.Lambda_body = A_meas;
+            Eigen::Map<Eigen::Matrix<double, 6, 1>>(geometry_metrics.mu) = mu;
+
+            // 收紧先验用的相似变换在这里算好：R_wi 用的是本帧的姿态，
+            // main 里只负责套用，不必再重建一次基。
+            {
+                const double mu_th = std::max(degeneracy_params.mu_thresh, 1e-12);
+                Eigen::Matrix<double, 6, 1> s_diag = Eigen::Matrix<double, 6, 1>::Ones();
+                bool need_tighten = false;
+                for (int k = 0; k < 6; ++k)
+                {
+                    if (mu(k) < mu_th)
+                    {
+                        // 收紧幅度随 mu 低于门限的程度平滑增大（mu=mu_th 时 s=1，不跳变）。
+                        // 注意收紧本身没有不动点：它会进一步压低 mu，所以只能用一次就
+                        // 还原（见 main 里的 M^-1 还原），不能让它在 P 上逐帧累积。
+                        s_diag(k) = std::sqrt(std::max(mu(k), 0.0) / mu_th);
+                        s_diag(k) = std::max(s_diag(k), 1e-2);   // 数值下限，保证 M 可逆
+                        need_tighten = true;
+                    }
+                }
+                if (need_tighten)
+                {
+                    const Eigen::Matrix<double, 6, 6> M_u = V * s_diag.asDiagonal() * V.inverse();
+                    // 统一基（平移在体系）转回 h_x 的基（平移在世界系）
+                    Eigen::Matrix<double, 6, 6> T_mat_inv = Eigen::Matrix<double, 6, 6>::Zero();
+                    T_mat_inv.topLeftCorner<3, 3>()       = R_wi.transpose();
+                    T_mat_inv.bottomRightCorner<3, 3>()   = degen::I3;
+                    geometry_metrics.M_prior = T_mat * M_u * T_mat_inv;
+                }
+                else
+                {
+                    geometry_metrics.M_prior = degen::I6;
+                }
+            }
+            geometry_metrics.mu_valid = true;
 
             double lambda_t_min = saes_trans.eigenvalues()(0);
             double lambda_r_min = saes_rot.eigenvalues()(0);
@@ -872,16 +932,16 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             geometry_metrics.v_t_min = v_t_min;
             geometry_metrics.v_r_min = v_r_min;
 
-            // 方向门控卡的是「弱方向沿走廊轴」，走廊轴 = 前进方向 = IMU 体系 x。
-            // 走廊数据实测弱轴分布：平移 x 88.8% / y 11.2%，旋转 x 85.9% / y 12.7%，
-            // 所以两个都卡 x（旋转弱轴 = 绕前进方向的 roll）。
+            // 弱方向沿走廊轴，前进方向 = IMU 体系 x。
             geometry_metrics.degenrate_trans =
                 (lambda_t_min < degeneracy_params.lambda_thresh_trans) && (std::abs(v_t_min.x()) > 0.85);
             geometry_metrics.degenrate_rot =
                 (lambda_r_min < degeneracy_params.lambda_thresh_rot) && (std::abs(v_r_min.x()) > 0.85);
 
-            // 如果开了子空间投影
-            if (degeneracy_params.degeneracy_aware_subspace_projection)
+            // 旧路线：直接衰减 H 的 pose 列。默认关闭——残差没变而 H 缩了 s 倍时，
+            // 修正量 dx ~ s/(s^2*lambda + (P^-1)) ，先验松的方向反而 ∝ 1/s 被放大，
+            // 而走廊里退化方向恰恰就是先验最松的方向。保留代码只为可复现对比。
+            if (degeneracy_params.legacy_h_attenuation_en)
             {
                 // lamda下限
                 const double LAMBDA_SAFE = degeneracy_params.lambda_safe_norm;
@@ -908,7 +968,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
                     // S_scale ，T * S_scale * T^-1
                     Eigen::Matrix<double, 6, 6> T_inv = Eigen::Matrix<double, 6, 6>::Zero();
                     T_inv.topLeftCorner<3, 3>()       = R_wi.transpose();
-                    T_inv.bottomRightCorner<3, 3>()   = I3 * L_char;
+                    T_inv.bottomRightCorner<3, 3>()   = degen::I3 * L_char;
 
                     ekfom_data.h_x.leftCols<6>() = H_pose * (T * S_scale * T_inv);
                 }
@@ -1093,6 +1153,8 @@ int main(int argc, char** argv)
     nh.param<double>("degeneracy_aware_feature/acc_quiet_thresh", degeneracy_params.acc_quiet_thresh, 0.35);
     nh.param<double>("degeneracy_aware_feature/acc_std_thresh", degeneracy_params.acc_std_thresh, 0.25);
     nh.param<double>("degeneracy_aware_feature/gyr_quiet_thresh", degeneracy_params.gyr_quiet_thresh, 0.15);
+    nh.param<double>("degeneracy_aware_feature/mu_thresh", degeneracy_params.mu_thresh, 0.3);
+    nh.param<bool>("degeneracy_aware_feature/legacy_h_attenuation_en", degeneracy_params.legacy_h_attenuation_en, false);
     ROS_INFO_STREAM(ANSI_COLOR_GREEN
         << "Degeneracy-Aware: subspace_projection="
         << (degeneracy_params.degeneracy_aware_subspace_projection ? "ON" : "OFF")
@@ -1101,6 +1163,8 @@ int main(int argc, char** argv)
         << " (trans=" << degeneracy_params.lambda_thresh_trans
         << ", rot=" << degeneracy_params.lambda_thresh_rot << ")"
         << ", lambda_safe_norm=" << degeneracy_params.lambda_safe_norm
+        << ", mu_thresh=" << degeneracy_params.mu_thresh
+        << ", legacy_h_atten=" << (degeneracy_params.legacy_h_attenuation_en ? "ON" : "OFF")
         << ", debug=" << (degeneracy_params.debug_en ? "ON" : "OFF")
         << ANSI_COLOR_RESET);
     if (degeneracy_params.diagnostics_en)
@@ -1286,10 +1350,56 @@ int main(int argc, char** argv)
 
             t2 = omp_get_wtime();
             
+/****
+    [Degeneracy-Aware modification BEGIN: Degeneracy-Aware project]
+    退化方向收紧先验，等价于给这些方向加一条「别动」的伪量测。
+    必须在 update 之前做，所以 M_prior 用的是上一帧算出来的——几何的变化
+    远慢于帧率，一帧的滞后可以接受。
+ */
+            typedef esekfom::esekf<state_ikfom, 12, input_ikfom>::cov cov23;
+            // 诚实先验先存一份，h_share_model 里算 mu 用它，不用被收紧过的 P
+            P_pose_honest = kf.get_P().block<6, 6>(0, 0);
+
+            // 合同变换 diag(M, I17)：左上块、互协方差一起变。
+            // 互协方差必须跟着变，否则 P 失去一致性，下一次传播就开始乱。
+            auto congruence6 = [](cov23 &P, const Eigen::Matrix<double, 6, 6> &M) {
+                P.block<6, 6>(0, 0)  = M * P.block<6, 6>(0, 0) * M.transpose();
+                P.block<6, 17>(0, 6) = M * P.block<6, 17>(0, 6);
+                P.block<17, 6>(6, 0) = P.block<6, 17>(0, 6).transpose();
+            };
+
+            // M_prior 是上一帧算出来的（必须在 update 之前用，而 mu 是 update
+            // 过程中才算出来的）。几何的变化远慢于帧率，一帧的滞后可以接受。
+            Eigen::Matrix<double, 6, 6> M_applied = degen::I6;
+            bool prior_tightened = false;
+            if (degeneracy_params.degeneracy_aware_subspace_projection &&
+                geometry_metrics.mu_valid &&
+                !geometry_metrics.M_prior.isIdentity(1e-9))
+            {
+                M_applied       = geometry_metrics.M_prior;
+                prior_tightened = true;
+                cov23 P = kf.get_P();
+                congruence6(P, M_applied);
+                kf.change_P(P);
+            }
+ /****
+    [Degeneracy-Aware modification END: Degeneracy-Aware project]
+ */
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+
+            // 收紧只为了这一次 update 压低退化方向上的增益，用完立刻按 M^-1 撑回去。
+            // 不还原的话 P 会逐帧越缩越小（收紧压低 mu -> 下一帧收得更狠）。
+            // 还原后的后验与不收紧时几乎完全一致（退化方向上量测本来就没贡献信息），
+            // 唯一留下的差别正是我们想要的：状态在退化方向上没被推动。
+            if (prior_tightened)
+            {
+                cov23 P = kf.get_P();
+                congruence6(P, M_applied.inverse());
+                kf.change_P(P);
+            }
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;

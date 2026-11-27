@@ -25,6 +25,10 @@
 
 namespace degen {
     constexpr double kRad2Deg = 180.0 / 3.14159265358979323846; // 57.29577951308232
+    constexpr double EPS = 1e-9;
+    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+    const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
+
     struct Params {
         bool degeneracy_aware_subspace_projection;
         bool diagnostics_en;
@@ -42,6 +46,9 @@ namespace degen {
         double acc_std_thresh;
         double gyr_quiet_thresh;
 
+        double mu_thresh;          // 退化判据：mu < mu_thresh 视为该方向退化
+        bool   legacy_h_attenuation_en; // 旧的 H 列衰减路线，默认关（见方案 2.1）
+
         Params(){
             degeneracy_aware_subspace_projection = false;
             diagnostics_en                       = false;
@@ -54,6 +61,8 @@ namespace degen {
             acc_quiet_thresh                     = 0.35;
             acc_std_thresh                       = 0.25;
             gyr_quiet_thresh                     = 0.15;
+            mu_thresh                            = 0.3;
+            legacy_h_attenuation_en              = false;
         };
     };
 
@@ -79,6 +88,14 @@ namespace degen {
 
         double lambda_t[3]      = {0.0};
         double lambda_r[3]      = {0.0};
+
+        // 信息增益比 mu_k = 本帧 LiDAR 在第 k 个模态上的信息 / 先验已有的信息。
+        // 无量纲、不随场景标定；mu < 1 表示这个方向上 LiDAR 还不如先验知道得多。
+        bool   mu_valid         = false;
+        double mu[6]            = {0.0};   // 升序
+        Eigen::Matrix<double, 6, 6> V           = Eigen::Matrix<double, 6, 6>::Identity();  // 广义特征向量（统一基，V^T A_prior V = I）
+        Eigen::Matrix<double, 6, 6> Lambda_body = Eigen::Matrix<double, 6, 6>::Identity();  // 未归一化的量测信息矩阵，给 GTSAM 后端用
+        Eigen::Matrix<double, 6, 6> M_prior     = Eigen::Matrix<double, 6, 6>::Identity();  // 收紧先验的相似变换（h_x 的基）
 
         // IMU 体系下的方向（x 前进 / y 俯仰），
         // 用 state_point.rot 转回世界系。
