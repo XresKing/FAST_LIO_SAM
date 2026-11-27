@@ -1,4 +1,5 @@
 #include "laserMapping.hpp"
+#include "console_log.hpp"
 
 #include <exception>
 
@@ -16,7 +17,7 @@ int main(int argc, char** argv)
     }
     catch(const std::exception& error)
     {
-        ROS_FATAL_STREAM("LaserMapper failed: " << error.what());
+        FL_FATAL("SYSTEM", "failed", "reason=" << error.what());
         return 1;
     }
     return 0;

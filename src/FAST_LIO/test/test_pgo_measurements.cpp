@@ -168,7 +168,7 @@ KeyFrameData keyframe(double stamp, double pitch)
     return frame;
 }
 
-PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale, const std::string& directory = "")
+PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale, const std::string& directory = "", bool degenerate = false)
 {
     PgoConfig config;
     config.enabled = true;
@@ -176,12 +176,15 @@ PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale, const std::strin
     config.odom_covariance.enabled = adaptive;
     config.enable_gravity_factors = gravity;
     config.diagnostics_directory = directory;
+    config.diagnostic_full_graph_interval = 1; // Verify opt-in full graph diagnostics.
     PgoBackend backend(config);
     auto frame = keyframe(1.0, 0.0);
+    frame.in_degenerate_regime = degenerate;
     EXPECT_FALSE(backend.enqueueKeyframe(frame));
     backend.start();
     EXPECT_TRUE(backend.enqueueKeyframe(frame));
     frame = keyframe(2.0, 0.15);
+    frame.in_degenerate_regime = degenerate;
     frame.geometry.lambda_r.setConstant(0.001);
     frame.interval.add(frame.geometry, frame.stamp, frame.frontend_frame_id, config.odom_covariance);
     if(stale)
@@ -197,6 +200,17 @@ PgoSnapshot runBackend(bool adaptive, bool gravity, bool stale, const std::strin
     PgoSnapshot result;
     EXPECT_TRUE(backend.getSnapShot(result));
     return result;
+}
+
+TEST(PgoBackend, DegeneracyFlagsDoNotSilentlyChangeOdometryLoss)
+{
+    const auto normal = runBackend(true, true, false);
+    const auto flagged = runBackend(true, true, false, "", true);
+    ASSERT_EQ(normal.optimized_poses.size(), flagged.optimized_poses.size());
+    for(std::size_t i = 0; i < normal.optimized_poses.size(); ++i)
+    {
+        EXPECT_TRUE(normal.optimized_poses[i].matrix().isApprox(flagged.optimized_poses[i].matrix(), 1e-12));
+    }
 }
 
 TEST(PgoBackend, SnapshotOwnershipAndGravityQualityGating)
@@ -372,7 +386,7 @@ TEST(PgoDiagnostics, VerifiedLoopMeasurementAndActualNoise)
     auto second = first;
     second.stamp = 2.0;
     second.frontend_frame_id = 2;
-    second.odom_pose_lidar.translation() << 0.02, -0.01, 0.01;
+    second.odom_pose_lidar.translation() << 0.8, -0.3, 0.5; // Nontrivial seed inside configured KD search radius.
     {
         PgoBackend backend(config);
         backend.start();

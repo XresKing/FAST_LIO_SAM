@@ -40,19 +40,26 @@ publish:
     dense_publish_en: true       # false: low down the points number in a global-frame point clouds scan.
     scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
 
+logging:
+    color_en: true
+    verbose_en: false
+    keyframe_en: true
+    status_interval_sec: 1.0
+
 pcd_save:
     pcd_save_en: false
+    pgo_pcd_save_en: false       # Save final optimized PGO map on normal mapper exit
+    pgo_pcd_save_path: "/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/PCD/pgo_map.pcd"
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 
 degeneracy_aware_feature:
-    # 注意： 在标定了lambda_safe_norm之前，不要开degeneracy_aware_subspace_projection，否则会发生雷霆大漂移
-    degeneracy_aware_subspace_projection: true
+    degeneracy_aware_subspace_projection: false  # Diagnostic compatibility only; no Jacobian attenuation
     diagnostics_en: true
     lambda_thresh: 0.015       # 两个分项未配置时的回退值
     lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
     lambda_thresh_rot: 0.0460   # 走廊段 p75=0.0204，想只在最差几段报警可改小到 0.02
-    lambda_safe_norm: 0.05    # 旧 H 衰减路线用的特征值下限，legacy 开关关掉后无效
+    lambda_safe_norm: 0.05    # Historical diagnostics parameter; it does not modify the IESKF update
     mu_thresh: 0.3            # 信息增益比门限：mu<0.3 即「LiDAR 提供的信息不到先验的 3 成」
     legacy_h_attenuation_en: false  # 旧的衰减 H 列路线，默认关
     debug_en: true            
@@ -97,3 +104,31 @@ pgo_backend:
     gravity_max_acc_norm_error: 0.35 # m/s^2
     gravity_max_acc_std: 0.25       # m/s^2
     gravity_max_gyr_norm: 0.15      # rad/s
+
+    # M2: Information-Theoretic Dynamic Keyframe Gate
+    dynamic_keyframe_en: false
+    keyframe_min_interval: 0.3
+    enable_covisibility_factors: false # Opt in only after validating independent cross-frame constraints
+    enable_robust_odom: false # Dynamic keyframes must not silently replace the odometry loss
+    covisibility_min_interval: 2.0
+    covisibility_max_registrations: 1
+    map_publish_interval: 1.0
+    diagnostic_full_graph_interval: 50
+    info_distance_thresh: 0.45
+    reference_point_count: 300.0
+    entropy_low_thresh: 0.15
+    entropy_high_thresh: 3.50
+    grad_enter_thresh: 0.15
+    grad_exit_thresh: 0.15
+    max_euclid_distance: 5.0
+    max_odom_cov_trace: 0.50
+    high_leverage_aux_info_thresh: 0.15
+
+    # M3-M5: Subspace NIS Quarantine, Inertial Takeover & Hot Reset / Stitching
+    inertial_takeover_en: false
+    takeover_min_healthy_matches: 15
+    takeover_recovery_healthy_streak: 3
+    takeover_convergence_radius_m: 2.5
+    takeover_exit_lambda_thresh: 0.03
+    takeover_cauchy_kernel_c: 0.5
+    takeover_recovery_submap_keyframes: 12

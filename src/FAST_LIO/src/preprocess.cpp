@@ -1,4 +1,5 @@
 #include "preprocess.h"
+#include "console_log.hpp"
 #include "pcl_conversions/pcl_conversions.h"
 #include "sensor_msgs/PointCloud2.h"
 #include <algorithm>
@@ -93,7 +94,7 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
     break;
   
   default:
-    printf("Error LiDAR Type");
+    FL_ERROR("LIDAR", "unsupported_type", "type=" << lidar_type);
     break;
   }
   *pcl_out = pl_surf;
@@ -166,7 +167,7 @@ void Preprocess::avia_handler(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
       // pl_surf += pl;
     }
     time += omp_get_wtime() - t0;
-    printf("Feature extraction time: %lf \n", time / count);
+    FL_DETAIL("PERF", "feature_extraction", "mean_ms=" << time / count * 1000.0);
   }
   else
   {
@@ -536,7 +537,7 @@ void Preprocess::give_feature(pcl::PointCloud<PointType> &pl, vector<orgtype> &t
   int plsize2;
   if(plsize == 0)
   {
-    printf("something wrong\n");
+    FL_WARN_EVERY(2.0, "LIDAR", "feature_skipped", "reason=empty_cloud");
     return;
   }
   uint head = 0;

@@ -1,4 +1,5 @@
 #include "degenerate_aware_module.hpp"
+#include "console_log.hpp"
 #include "diagnostic_io.hpp"
 #include "common_lib.h"
 #include <ros/ros.h>
@@ -17,21 +18,19 @@ void degen::analyzeGravity(const std::deque<sensor_msgs::Imu::ConstPtr> &imu,
     out.grav_w = Eigen::Vector3d(s.grav[0], s.grav[1], s.grav[2]);
 
     // World系的倾角，每一帧计算
-    static bool g_ref_init =false;
-    static Eigen::Vector3d g_ref = Eigen::Vector3d::Zero();
-    if(!g_ref_init && out.grav_w.norm() > 1e-6)
+    if(!out.g_ref_init && out.grav_w.norm() > 1e-6)
     {
-        g_ref = out.grav_w.normalized();
-        g_ref_init = true;
+        out.g_ref = out.grav_w.normalized();
+        out.g_ref_init = true;
     }
 
-    if(g_ref_init)
+    if(out.g_ref_init)
     {
         Eigen::Vector3d gn = out.grav_w.normalized();
         // 超绝防止NaN错误
-        double c = std::max(-1.0, std::min(1.0, gn.dot(g_ref)));
+        double c = std::max(-1.0, std::min(1.0, gn.dot(out.g_ref)));
         out.grav_tilt_deg = std::acos(c) * degen::kRad2Deg;
-        Eigen::Vector3d axis = g_ref.cross(gn);
+        Eigen::Vector3d axis = out.g_ref.cross(gn);
         out.grav_tilt_dir = std::atan2(axis.y(), axis.x()) * degen::kRad2Deg;
     }
 
@@ -81,8 +80,8 @@ void degen::analyzeGravity(const std::deque<sensor_msgs::Imu::ConstPtr> &imu,
     out.att_res_deg = std::acos(c) * degen::kRad2Deg;
     
     Eigen::Vector3d e = g_pred_b.cross(g_meas_b);
-    out.att_res_roll  = e.x() * degen::kRad2Deg;
-    out.att_res_pitch = e.y() * degen::kRad2Deg; 
+    out.att_res_roll  = std::asin(std::max(-1.0, std::min(1.0, e.x()))) * degen::kRad2Deg;
+    out.att_res_pitch = std::asin(std::max(-1.0, std::min(1.0, e.y()))) * degen::kRad2Deg; 
 }
 /****
     [Degeneracy-Aware modification BEGIN: CSV logger & console print]
@@ -103,14 +102,13 @@ bool degen::Logger::open(const std::string &path)
     fout_.open(file.c_str(), std::ios::out | std::ios::trunc);
     if (!fout_.is_open())
     {
-        ROS_ERROR_STREAM(ANSI_COLOR_RED << "[degen] CSV 打开失败: " << file
-                                        << " (Log/ 目录是否存在?)" << ANSI_COLOR_RESET);
+        FL_ERROR("DIAGNOSTICS", "open_failed", "file=" << file);
         return false;
     }
     rows_ = 0;
     fout_ << std::fixed;
     writeHeader();
-    ROS_INFO_STREAM(ANSI_COLOR_GREEN << "[degen] CSV: " << file << ANSI_COLOR_RESET);
+    FL_INFO("DIAGNOSTICS", "csv_opened", "file=" << file);
     return true;
 }
 
@@ -215,62 +213,28 @@ void degen::printConsole(const GeometryMetrics &geo,
                          const TrajMetrics &traj,
                          const Params &param)
 {
-    if (!param.debug_en) return;
-
-    char buf[512];
-
-    // 青色：几何观测度。lam_t/lam_r 是分块 Schur 约简后的最小特征值
-    if (geo.valid)
+    if(!param.debug_en) return;
+    static fastlio_log::RateGate summary_gate;
+    static fastlio_log::RateGate warning_gate;
+    static int previous_state = -1;
+    const int state = geo.valid ? (geo.degenrate_trans ? 1 : 0) + (geo.degenrate_rot ? 2 : 0) : 4;
+    const double now = ros::WallTime::now().toSec();
+    // Transitions are emitted once; repeated degradation is reminded at low rate.
+    if(warning_gate.ready(now, 5.0, state != previous_state))
     {
-        snprintf(buf, sizeof(buf),
-                 "[GEO ] n=%4d L=%5.2f res=%.3f | lam_t=%.4f lam_r=%.4f cond=%7.1f | "
-                 "diag xyz=%.3f/%.3f/%.3f rpy=%.3f/%.3f/%.3f",
-                 geo.effect_feat_num, geo.L_char, geo.mean_res,
-                 geo.lambda_t[0], geo.lambda_r[0], geo.cond_norm,
-                 geo.diag_norm[0], geo.diag_norm[1], geo.diag_norm[2],
-                 geo.diag_norm[3], geo.diag_norm[4], geo.diag_norm[5]);
-        ROS_INFO_STREAM_THROTTLE(1.0, ANSI_COLOR_CYAN << buf << ANSI_COLOR_RESET);
+        if(state != 0)
+        {
+            FL_WARN("STATUS", "geometry_degraded", "valid=" << geo.valid << " translation=" << geo.degenrate_trans << " rotation=" << geo.degenrate_rot);
+        }
+        else if(previous_state > 0)
+        {
+            FL_INFO("STATUS", "geometry_recovered", "valid=1");
+        }
     }
-
-    // 红色：退化命中，说明该方向已经几乎没有 LiDAR 约束
-    if (geo.valid && (geo.degenrate_trans || geo.degenrate_rot))
-    {
-        snprintf(buf, sizeof(buf),
-                 "[DEGEN] trans=%d(v_t=[%.2f %.2f %.2f]) rot=%d(v_r=[%.2f %.2f %.2f])",
-                 geo.degenrate_trans ? 1 : 0,
-                 geo.v_t_min.x(), geo.v_t_min.y(), geo.v_t_min.z(),
-                 geo.degenrate_rot ? 1 : 0,
-                 geo.v_r_min.x(), geo.v_r_min.y(), geo.v_r_min.z());
-        ROS_INFO_STREAM_THROTTLE(1.0, ANSI_COLOR_RED << ANSI_COLOR_BOLD
-                                      << buf << ANSI_COLOR_RESET);
-    }
-
-    // 洋红：重力见证。att_res 只在低动态窗口有效，grav_tilt 每帧都有效
-    if (grav.quiet)
-    {
-        snprintf(buf, sizeof(buf),
-                 "[GRAV] QUIET att=%.3fdeg (roll=%.3f pitch=%.3f) tilt=%.3fdeg@%.0f | "
-                 "ba=[%.3f %.3f %.3f] bg=[%.4f %.4f %.4f]",
-                 grav.att_res_deg, grav.att_res_roll, grav.att_res_pitch,
-                 grav.grav_tilt_deg, grav.grav_tilt_dir,
-                 grav.ba.x(), grav.ba.y(), grav.ba.z(),
-                 grav.bg.x(), grav.bg.y(), grav.bg.z());
-        ROS_INFO_STREAM_THROTTLE(1.0, ANSI_COLOR_MAGENTA << buf << ANSI_COLOR_RESET);
-    }
-    else
-    {
-        snprintf(buf, sizeof(buf),
-                 "[GRAV] move  tilt=%.3fdeg@%.0f | acc=%.2f+-%.2f gyr=%.3f",
-                 grav.grav_tilt_deg, grav.grav_tilt_dir,
-                 grav.acc_norm_mean, grav.acc_norm_std, grav.gyr_norm_max);
-        ROS_INFO_STREAM_THROTTLE(1.0, ANSI_COLOR_YELLOW << buf << ANSI_COLOR_RESET);
-    }
-
-    // 蓝色：弓形本体。dz_darc 与 sin(att_res_pitch) 吻合即坐实重力漂移为根因
-    snprintf(buf, sizeof(buf),
-             "[TRAJ] arc=%8.2fm z=%7.3f dz/darc=%+.5f z_pred=%7.3f",
-             traj.arc_len, traj.z, traj.dz_darc, traj.z_pred);
-    ROS_INFO_STREAM_THROTTLE(1.0, ANSI_COLOR_BLUE << buf << ANSI_COLOR_RESET);
+    previous_state = state;
+    if(!summary_gate.ready(now, fastlio_log::status_interval.load())) return;
+    FL_INFO("STATUS", "summary", "stamp=" << geo.timestamp << " matches=" << geo.effect_feat_num << " geometry_valid=" << geo.valid << " lambda_t=" << geo.lambda_t[0] << " lambda_r=" << geo.lambda_r[0] << " residual_m=" << geo.mean_res << " gravity_quiet=" << grav.quiet << " tilt_deg=" << grav.grav_tilt_deg << " arc_m=" << traj.arc_len << " z_m=" << traj.z);
+    FL_DETAIL("STATUS", "geometry_detail", "length_m=" << geo.L_char << " condition=" << geo.cond_norm << " weak_translation_x=" << geo.v_t_min.x() << " weak_translation_y=" << geo.v_t_min.y() << " weak_translation_z=" << geo.v_t_min.z() << " acceleration=" << grav.acc_norm_mean << " gyro_norm=" << grav.gyr_norm_max);
 }
 
 /****

@@ -42,7 +42,11 @@
 #include <livox_ros_driver2/CustomMsg.h>
 
 #include "common_lib.h"
+#include "c1_keyframe.hpp"
+#include "c2_map_gate.hpp"
 #include "degenerate_aware_module.hpp"
+#include "dynamic_keyframe.hpp"
+#include "inertial_takeover.hpp"
 #include "pgo_measurements.hpp"
 #include "pose_graph.hpp"
 #include "preprocess.h"
@@ -253,12 +257,14 @@ private:
     /**
    * @brief 根据当前传感器视场与运动范围动态裁剪移出视场的局部地图点
    */
-    void laserMapFovSegment();
+    void laserMapFovSegment(const V3D& pos_LiD);
 
     /**
    * @brief 将新特征点根据局部地图分辨率筛选后增量插入 ikd-Tree
    */
-    void mapIncremental();
+    int mapIncremental();
+    void logMapWrite(const char* stage, int points, int matched, bool crop_allowed,
+                     int bootstrap_points, int incremental_ops);
 
     /**
    * @brief 收集并记录 ikd-Tree 中被删除的点云缓存
@@ -381,6 +387,8 @@ private:
     tf::TransformBroadcaster tf_broadcaster_;
     nav_msgs::Path pgo_path_;
     std::size_t last_pgo_published_version_ = 0;
+    double last_pgo_publish_stamp_ = -1e9;
+    double pgo_publish_interval_ = 1.0;
 
     // 线程同步与控制标志
     std::mutex mtx_buffer_;
@@ -415,6 +423,8 @@ private:
     int lidar_type_ = AVIA;
     bool runtime_pos_log_ = false;
     bool pcd_save_en_ = false;
+    bool pgo_pcd_save_en_ = false;
+    std::string pgo_pcd_save_path_;
     bool time_sync_en_ = false;
     bool geode_negative_point_time_en_ = false;
     bool extrinsic_est_en_ = true;
@@ -487,8 +497,6 @@ private:
     KD_TREE<PointType> ikdtree_;
 
     // 几何标定与外参状态
-    V3F XAxisPoint_body_{LIDAR_SP_LEN, 0.0, 0.0};
-    V3F XAxisPoint_world_{LIDAR_SP_LEN, 0.0, 0.0};
     V3D euler_cur_{0.0, 0.0, 0.0};
     V3D position_last_{0.0, 0.0, 0.0};
     V3D Lidar_T_wrt_IMU_{0.0, 0.0, 0.0};
@@ -546,7 +554,33 @@ private:
     PgoConfig pgo_config_;
     std::unique_ptr<PgoBackend> pgo_backend_;
     KeyFrameData tmp_keyframe_;
+    pgo::WeakDirectionKeyframes weak_direction_keyframes_;
+    pgo::DynamicKeyframeGate dynamic_keyframe_gate_;
+    pgo::RawSensorWindow raw_sensor_window_{15.0};
+    pgo::RawScanEntry current_raw_scan_;
+    bool nis_quarantine_active_ = false;
+    pgo::QuarantineEvidence nis_evidence_;
+    Eigen::Vector3d quarantine_safe_bg_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d quarantine_safe_ba_ = Eigen::Vector3d::Zero();
+    bool has_prev_scan_nis_ref_ = false;
+    double prev_scan_nis_stamp_ = 0.0;
+    Eigen::Isometry3d prev_scan_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d prev_scan_vel_odom_ = Eigen::Vector3d::Zero();
+    bool has_anchor_nis_ref_ = false;
+    double anchor_nis_stamp_ = 0.0;
+    Eigen::Isometry3d anchor_nis_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d anchor_nis_vel_odom_ = Eigen::Vector3d::Zero();
+    void evaluateNisAndUpdateQuarantine(double stamp);
+    void applyPendingBackendReset();
     bool has_last_keyframe_ = false;
+    bool keyframe_in_flight_ = false;
+    std::uint64_t pending_frame_id_ = 0;
+    double pending_keyframe_stamp_ = 0.0;
+    Eigen::Isometry3d pending_keyframe_pose_ = Eigen::Isometry3d::Identity();
+    pgo::KeyframeAction pending_keyframe_action_ = pgo::KeyframeAction::Skip;
+    bool pending_keyframe_merge_ = false;
+    pgo::GeometrySnapshot pending_keyframe_geometry_;
+    int pending_keyframe_points_ = 0;
     double last_keyframe_stamp_ = 0.0;
     Eigen::Isometry3d last_keyframe_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
 
@@ -556,6 +590,18 @@ private:
     std::ofstream fout_out_;
     std::ofstream fout_dbg_;
     std::ofstream pgo_publication_log_;
+    bool frontend_update_trace_en_ = false;
+    std::ofstream frontend_update_log_;
+    map_protection::Mode map_write_mode_ = map_protection::Mode::Off;
+    map_protection::WriteGate map_write_gate_;
+    ros::Subscriber map_recovery_pose_sub_;
+    nav_msgs::Odometry::ConstPtr map_recovery_pose_;
+    bool map_recovery_enabled_ = false;
+    double map_recovery_max_position_error_m_ = 0.0;
+    double map_recovery_max_angle_error_rad_ = 0.0;
+    bool tryResumeMapWrites();
+    std::ofstream map_write_log_;
+    bool map_seeded_ = false;
 };
 
 #endif // LASER_MAPPING_HPP_

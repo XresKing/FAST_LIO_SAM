@@ -1,0 +1,388 @@
+#include "inertial_takeover.hpp"
+#include "pose_graph.hpp"
+#include <ikd-Tree/ikd_Tree.h>
+#include <pcl/common/transforms.h>
+#include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
+
+namespace
+{
+
+pcl::PointCloud<PointType>::Ptr make3DRoomCloud(const Eigen::Vector3d& offset = Eigen::Vector3d::Zero())
+{
+    pcl::PointCloud<PointType>::Ptr cloud(new pcl::PointCloud<PointType>());
+    // Floor (z = 0), Wall X (x = 4), Wall Y (y = 4) -> full 3D normal observability
+    for(int i = -6; i <= 6; ++i)
+    {
+        for(int j = -6; j <= 6; ++j)
+        {
+            PointType f{};
+            f.x = static_cast<float>(0.4 * i + offset.x());
+            f.y = static_cast<float>(0.4 * j + offset.y());
+            f.z = static_cast<float>(0.0 + offset.z());
+            cloud->push_back(f);
+
+            PointType wx{};
+            wx.x = static_cast<float>(4.0 + offset.x());
+            wx.y = static_cast<float>(0.4 * i + offset.y());
+            wx.z = static_cast<float>(0.3 * (j + 6) + offset.z());
+            cloud->push_back(wx);
+
+            PointType wy{};
+            wy.x = static_cast<float>(0.4 * i + offset.x());
+            wy.y = static_cast<float>(4.0 + offset.y());
+            wy.z = static_cast<float>(0.3 * (j + 6) + offset.z());
+            cloud->push_back(wy);
+        }
+    }
+    return cloud;
+}
+
+TEST(RecoveryHotResetTest, IkdTreeResetTreeIsThreadSafeAndReplacesPoisonedPoints)
+{
+    auto tree = std::make_unique<KD_TREE<PointType>>(0.5f, 0.7f, 0.2f);
+    KD_TREE<PointType>::PointVector poisoned;
+    for(int i = 0; i < 2000; ++i)
+    {
+        PointType p{};
+        p.x = 100.0f + 0.1f * (i % 50);
+        p.y = -200.0f + 0.1f * (i / 50);
+        p.z = 50.0f;
+        poisoned.push_back(p);
+    }
+    tree->Build(poisoned);
+    EXPECT_EQ(tree->validnum(), 2000);
+
+    KD_TREE<PointType>::PointVector clean;
+    for(int i = 0; i < 64; ++i)
+    {
+        PointType p{};
+        p.x = 1.0f + 0.25f * (i % 8);
+        p.y = 2.0f + 0.25f * (i / 8);
+        p.z = 0.0f;
+        clean.push_back(p);
+    }
+    tree->ResetTree(clean);
+    EXPECT_EQ(tree->validnum(), 64);
+
+    PointType query{};
+    query.x = 1.0f;
+    query.y = 2.0f;
+    query.z = 0.0f;
+    KD_TREE<PointType>::PointVector nearest;
+    std::vector<float> sq_dist;
+    tree->Nearest_Search(query, 1, nearest, sq_dist);
+    ASSERT_EQ(nearest.size(), 1u);
+    EXPECT_NEAR(nearest[0].x, 1.0f, 1e-4f);
+    EXPECT_NEAR(nearest[0].y, 2.0f, 1e-4f);
+}
+TEST(RecoveryHotResetTest, BranchAHotResetRecoversWithinConvergenceBasin)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.gicp_voxel_leaf = 0.25;
+    cfg.icp_min_inliers = 30;
+    cfg.icp_min_inlier_ratio = 0.3;
+    cfg.icp_max_correspondence = 1.5;
+    cfg.icp_fitness_threshold = 0.25;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1; // These fixtures exercise branch geometry independently.
+    cfg.takeover.convergence_radius_m = 5.0; // Large basin -> Branch A
+    cfg.takeover.exit_lambda_thresh = 0.03;
+    cfg.takeover.acc_cov = 0.01;
+    cfg.takeover.gyr_cov = 0.001;
+
+    PgoBackend backend(cfg);
+    backend.start();
+
+    KeyFrameData kf0;
+    kf0.stamp = 1.0;
+    kf0.vel_odom = Eigen::Vector3d(1.0, 0.0, 0.0);
+    kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    kf0.cloud_lidar = make3DRoomCloud(Eigen::Vector3d::Zero());
+    ASSERT_TRUE(backend.enqueueKeyframe(kf0));
+
+    // Quarantined exit keyframe at x = 0.5m (body cloud shifted by -0.5m in X)
+    KeyFrameData exit_kf;
+    exit_kf.stamp = 1.5;
+    exit_kf.quarantined = true;
+    exit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(300.0, -200.0, 100.0); // Poisoned!
+    exit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    exit_kf.cloud_lidar = make3DRoomCloud(Eigen::Vector3d(-0.5, 0.0, 0.0));
+    exit_kf.raw_scan.beg_stamp = 1.4;
+    exit_kf.raw_scan.end_stamp = 1.5;
+    exit_kf.raw_scan.frame_id = 1;
+    exit_kf.raw_scan.raw_cloud.reset(new pcl::PointCloud<PointType>());
+    for(const auto& pt : exit_kf.cloud_lidar->points)
+    {
+        PointType rp = pt;
+        rp.curvature = 100.0f;
+        exit_kf.raw_scan.raw_cloud->push_back(rp);
+    }
+    for(int i = 0; i <= 50; ++i)
+    {
+        pgo::RawImuSample s;
+        s.stamp = 1.0 + 0.01 * i;
+        s.acc = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+        s.gyr = Eigen::Vector3d::Zero();
+        exit_kf.raw_imu_interval.push_back(s);
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(exit_kf));
+
+    pgo::FrontendResetCommand cmd;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    backend.stop();
+
+    ASSERT_EQ(cmd.branch, pgo::RecoveryBranch::BranchAHotReset);
+    EXPECT_EQ(cmd.session_id, 0u);
+    EXPECT_NEAR(cmd.map_T_lidar.translation().x(), 0.5, 0.08);
+    EXPECT_NEAR(cmd.map_T_lidar.translation().y(), 0.0, 0.08);
+    ASSERT_TRUE(cmd.clean_map_points != nullptr);
+    EXPECT_GT(cmd.clean_map_points->size(), 50u);
+}
+
+TEST(RecoveryHotResetTest, BranchBNewSessionAndCrossSessionStitchingAlignsWorldFrames)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.gicp_voxel_leaf = 0.25;
+    cfg.icp_min_inliers = 30;
+    cfg.icp_min_inlier_ratio = 0.3;
+    cfg.icp_max_correspondence = 1.5;
+    cfg.icp_fitness_threshold = 0.25;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1;
+    cfg.takeover.convergence_radius_m = 0.001; // Force outside basin -> Branch B!
+    cfg.takeover.exit_lambda_thresh = 0.03;
+
+    PgoBackend backend(cfg);
+    backend.start();
+
+    KeyFrameData kf0;
+    kf0.stamp = 1.0;
+    kf0.vel_odom = Eigen::Vector3d(1.0, 0.0, 0.0);
+    kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    kf0.cloud_lidar = make3DRoomCloud(Eigen::Vector3d::Zero());
+    ASSERT_TRUE(backend.enqueueKeyframe(kf0));
+
+    // Exit keyframe observed at true world x = 2.0m (so body cloud is shifted -2.0m)
+    KeyFrameData exit_kf;
+    exit_kf.stamp = 1.5;
+    exit_kf.quarantined = true;
+    exit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(500.0, 0.0, 0.0);
+    exit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    exit_kf.cloud_lidar = make3DRoomCloud(Eigen::Vector3d(-2.0, 0.0, 0.0));
+    for(int i = 0; i <= 50; ++i)
+    {
+        pgo::RawImuSample s;
+        s.stamp = 1.0 + 0.01 * i;
+        s.acc = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+        s.gyr = Eigen::Vector3d::Zero();
+        exit_kf.raw_imu_interval.push_back(s);
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(exit_kf));
+
+    pgo::FrontendResetCommand cmd;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(cmd.branch, pgo::RecoveryBranch::BranchBNewSession);
+    EXPECT_EQ(backend.currentSessionId(), 1u);
+    EXPECT_EQ(backend.archivedSessionCount(), 1u);
+    EXPECT_NEAR(cmd.gravity_map.z(), -G_m_s2, 1e-9);
+    KeyFrameData blocked_kf;
+    blocked_kf.stamp = 1.6;
+    blocked_kf.cloud_lidar = make3DRoomCloud();
+    EXPECT_FALSE(backend.enqueueKeyframe(blocked_kf));
+    backend.acknowledgeFrontendReset(cmd.session_id);
+
+    // Stitch session B[0] back to archived session A[0] with initial guess near (2.0, 0, 0)
+    Eigen::Isometry3d init_a_from_b = Eigen::Isometry3d::Identity();
+    init_a_from_b.translation() = Eigen::Vector3d(1.9, 0.05, 0.0);
+    std::vector<Eigen::Isometry3d> stitched_b;
+    ASSERT_TRUE(backend.tryCrossSessionStitch(0, 0, 0, init_a_from_b, &stitched_b));
+    backend.stop();
+
+    ASSERT_EQ(stitched_b.size(), 1u);
+    EXPECT_NEAR(stitched_b[0].translation().x(), 2.0, 0.05);
+    EXPECT_NEAR(stitched_b[0].translation().y(), 0.0, 0.05);
+}
+
+TEST(RecoveryHotResetTest, OnlineScanContextAutoCrossSessionLoopMergesGlobalGraph)
+{
+    // Build a richer asymmetric 3D cloud with distinct radius/height rings for ScanContext + GICP
+    auto makeRichScene = [](const Eigen::Isometry3d& inv_sensor_pose) -> pcl::PointCloud<PointType>::Ptr
+    {
+        pcl::PointCloud<PointType>::Ptr world(new pcl::PointCloud<PointType>());
+        for(int i = -10; i <= 10; ++i)
+        {
+            for(int j = -10; j <= 10; ++j)
+            {
+                PointType g{};
+                g.x = 0.8f * i;
+                g.y = 0.8f * j;
+                g.z = 0.0f;
+                world->push_back(g);
+            }
+        }
+        // Asymmetric L-shaped walls + pillar for unambiguous yaw & translation registration
+        for(int k = 0; k <= 12; ++k)
+        {
+            for(int h = 1; h <= 6; ++h)
+            {
+                PointType w1{};
+                w1.x = 5.0f;
+                w1.y = -3.0f + 0.5f * k;
+                w1.z = 0.4f * h;
+                world->push_back(w1);
+
+                PointType w2{};
+                w2.x = -2.0f + 0.5f * k;
+                w2.y = 6.0f;
+                w2.z = 0.4f * h;
+                world->push_back(w2);
+            }
+        }
+        pcl::PointCloud<PointType>::Ptr lidar(new pcl::PointCloud<PointType>());
+        pcl::transformPointCloud(*world, *lidar, inv_sensor_pose.matrix().cast<float>());
+        return lidar;
+    };
+
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.gicp_voxel_leaf = 0.25;
+    cfg.icp_min_inliers = 30;
+    cfg.icp_min_inlier_ratio = 0.25;
+    cfg.icp_max_correspondence = 2.0;
+    cfg.icp_fitness_threshold = 0.35;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1;
+    cfg.takeover.convergence_radius_m = 0.001; // Force Branch B on exit
+    cfg.takeover.exit_lambda_thresh = 0.03;
+
+    PgoBackend backend(cfg);
+    backend.start();
+
+    // Session A kf0 at origin
+    KeyFrameData kf0;
+    kf0.stamp = 1.0;
+    kf0.vel_odom = Eigen::Vector3d(0.5, 0.0, 0.0);
+    kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    kf0.cloud_lidar = makeRichScene(Eigen::Isometry3d::Identity());
+    ASSERT_TRUE(backend.enqueueKeyframe(kf0));
+
+    // Quarantined exit kf at (2.0, 0, 0) -> triggers Branch B (archived_sessions_ = 1, session_id = 1)
+    Eigen::Isometry3d T_exit = Eigen::Isometry3d::Identity();
+    T_exit.translation() = Eigen::Vector3d(2.0, 0.0, 0.0);
+    KeyFrameData exit_kf;
+    exit_kf.stamp = 1.5;
+    exit_kf.quarantined = true;
+    exit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(400.0, 0.0, 0.0);
+    exit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    exit_kf.cloud_lidar = makeRichScene(T_exit.inverse());
+    for(int i = 0; i <= 50; ++i)
+    {
+        pgo::RawImuSample s;
+        s.stamp = 1.0 + 0.01 * i;
+        s.acc = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+        s.gyr = Eigen::Vector3d::Zero();
+        exit_kf.raw_imu_interval.push_back(s);
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(exit_kf));
+
+    pgo::FrontendResetCommand cmd;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(cmd.branch, pgo::RecoveryBranch::BranchBNewSession);
+    ASSERT_EQ(backend.archivedSessionCount(), 1u);
+    // Verify Branch B preserves non-zero velocity
+    EXPECT_NEAR(cmd.vel_map.x(), 0.5, 0.2);
+    KeyFrameData blocked_kf;
+    blocked_kf.stamp = 1.75;
+    blocked_kf.cloud_lidar = makeRichScene(Eigen::Isometry3d::Identity());
+    EXPECT_FALSE(backend.enqueueKeyframe(blocked_kf));
+    backend.acknowledgeFrontendReset(cmd.session_id);
+
+    // Next keyframe in Session B revisits near origin (moved -2.0m in X in W_B) -> auto ScanContext stitch!
+    KeyFrameData revisit_kf;
+    revisit_kf.stamp = 2.0;
+    revisit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(-2.0, 0.0, 0.0);
+    revisit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    revisit_kf.cloud_lidar = makeRichScene(Eigen::Isometry3d::Identity());
+    ASSERT_TRUE(backend.enqueueKeyframe(revisit_kf));
+
+    for(int iter = 0; iter < 150 && backend.archivedSessionCount() > 0; ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    backend.stop();
+
+    EXPECT_EQ(backend.archivedSessionCount(), 0u);
+    EXPECT_EQ(backend.currentSessionId(), 0u);
+    const auto poses = backend.getOptimizedPoses();
+    ASSERT_EQ(poses.size(), 4u);
+    EXPECT_NEAR(poses[2].translation().x(), 2.0, 0.10);
+    EXPECT_NEAR(poses[3].translation().x(), 0.0, 0.10);
+    EXPECT_NEAR(poses[3].translation().y(), 0.0, 0.10);
+}
+
+TEST(RecoveryHotResetTest, RecoveryRequiresConsecutiveHealthyImuNodes)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 3;
+    cfg.takeover.convergence_radius_m = 5.0;
+    cfg.icp_min_inliers = 30;
+    cfg.keyframe_voxel_leaf = 0.0;
+    PgoBackend backend(cfg);
+    backend.start();
+    KeyFrameData frame;
+    frame.stamp = 1.0;
+    frame.frontend_frame_id = 1;
+    frame.cloud_lidar = make3DRoomCloud();
+    ASSERT_TRUE(backend.enqueueKeyframe(frame));
+    for(int k = 1; k <= 3; ++k)
+    {
+        frame.stamp = 1.0 + k * 0.2;
+        frame.frontend_frame_id = k + 1;
+        frame.quarantined = true;
+        frame.raw_imu_interval.clear();
+        for(int i = 0; i <= 20; ++i)
+        {
+            frame.raw_imu_interval.push_back({1.0 + (k - 1) * 0.2 + i * 0.01,
+                                              Eigen::Vector3d(0, 0, G_m_s2), Eigen::Vector3d::Zero()});
+        }
+        ASSERT_TRUE(backend.enqueueKeyframe(frame));
+        bool accepted = false;
+        bool completed = false;
+        for(int i = 0; i < 200 && !completed; ++i)
+        {
+            completed = backend.getFrameResult(frame.frontend_frame_id, accepted);
+            if(!completed) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(completed);
+        ASSERT_TRUE(accepted);
+        pgo::FrontendResetCommand reset;
+        EXPECT_EQ(backend.popPendingReset(reset), k == 3);
+    }
+    backend.stop();
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

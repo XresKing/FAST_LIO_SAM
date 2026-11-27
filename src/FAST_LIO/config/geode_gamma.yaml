@@ -71,3 +71,18 @@ pgo_backend:
     gravity_max_acc_norm_error: 0.35
     gravity_max_acc_std: 0.25
     gravity_max_gyr_norm: 0.15
+
+    # M2-M5 parameters (see slam.md)
+    dynamic_keyframe_en: false
+    info_distance_thresh: 0.45
+    reference_point_count: 300.0
+    entropy_low_thresh: 0.15
+    entropy_high_thresh: 3.50
+    grad_enter_thresh: 0.15
+    grad_exit_thresh: 0.15
+    inertial_takeover_en: false
+    takeover_min_healthy_matches: 15
+    takeover_convergence_radius_m: 2.5
+    takeover_exit_lambda_thresh: 0.03
+    takeover_cauchy_kernel_c: 0.5
+    takeover_recovery_submap_keyframes: 12

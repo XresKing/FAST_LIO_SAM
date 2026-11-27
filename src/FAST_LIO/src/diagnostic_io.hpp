@@ -1,5 +1,6 @@
 #ifndef FAST_LIO_DIAGNOSTIC_IO_HPP
 #define FAST_LIO_DIAGNOSTIC_IO_HPP
+#include "console_log.hpp"
 
 #include <Eigen/Geometry>
 #include <fstream>
@@ -30,7 +31,7 @@ inline bool open(std::ofstream& out, const std::string& path)
     out.open(path, std::ios::out | std::ios::trunc);
     if(!out)
     {
-        ROS_ERROR_STREAM("[diagnostics] Cannot open " << path);
+        FL_ERROR("DIAGNOSTICS", "open_failed", "file=" << path);
         return false;
     }
     out << std::setprecision(17);
@@ -43,7 +44,7 @@ inline void check(std::ofstream& out, const char* name, bool flush = false)
     if(flush) out.flush();
     if(!out)
     {
-        ROS_ERROR_STREAM("[diagnostics] Write failed; disabling " << name);
+        FL_ERROR("DIAGNOSTICS", "write_failed", "file=" << name << " action=disable");
         out.close();
     }
 }

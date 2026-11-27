@@ -1,4 +1,5 @@
 #include <cmath>
+#include "console_log.hpp"
 #include <math.h>
 #include <deque>
 #include <mutex>
@@ -71,6 +72,16 @@ const V3D& get_mean_acc() const
   return mean_acc;
 }
 
+bool initialized() const
+{
+  return !imu_need_init_;
+}
+
+void set_last_lidar_end_time(double t)
+{
+  last_lidar_end_time_ = t;
+}
+
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware project]
  */
@@ -89,9 +100,9 @@ const V3D& get_mean_acc() const
   V3D mean_acc;
   V3D mean_gyr;
   V3D angvel_last;
-  V3D acc_s_last;
+  V3D acc_s_last = V3D::Zero();
   double start_timestamp_;
-  double last_lidar_end_time_;
+  double last_lidar_end_time_ = -1.0;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -112,6 +123,7 @@ ImuProcess::ImuProcess()
   Lidar_T_wrt_IMU = Zero3d;
   Lidar_R_wrt_IMU = Eye3d;
   last_imu_.reset(new sensor_msgs::Imu());
+  last_lidar_end_time_ = -1.0;
 }
 
 ImuProcess::~ImuProcess() {}
@@ -128,6 +140,7 @@ void ImuProcess::Reset()
   v_imu_.clear();
   IMUpose.clear();
   last_imu_.reset(new sensor_msgs::Imu());
+  last_lidar_end_time_ = -1.0;
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
 
@@ -311,8 +324,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
   }
 
   /*** calculated the pos and attitude prediction at the frame-end ***/
-  double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-  dt = note * (pcl_end_time - imu_end_time);
+  dt = pcl_end_time - imu_end_time;
   kf_state.predict(dt, Q, in);
   
   imu_state = kf_state.get_x();
@@ -324,7 +336,8 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
 
   if(lidar_type != MARSIM){
       auto it_pcl = pcl_out.points.end() - 1;
-      for (auto it_kp = IMUpose.end() - 1; it_kp != IMUpose.begin(); it_kp--)
+      bool reached_begin = false;
+      for (auto it_kp = IMUpose.end() - 1; it_kp != IMUpose.begin() && !reached_begin; it_kp--)
       {
           auto head = it_kp - 1;
           auto tail = it_kp;
@@ -354,7 +367,11 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
               it_pcl->y = P_compensate(1);
               it_pcl->z = P_compensate(2);
 
-              if (it_pcl == pcl_out.points.begin()) break;
+              if (it_pcl == pcl_out.points.begin())
+              {
+                  reached_begin = true;
+                  break;
+              }
           }
       }
   }
@@ -385,11 +402,13 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
 
       cov_acc = cov_acc_scale;
       cov_gyr = cov_gyr_scale;
-      ROS_INFO("IMU Initial Done");
+      FL_INFO("IMU", "initialized", "ready=1");
       // ROS_INFO("IMU Initial Done: Gravity: %.4f %.4f %.4f %.4f; state.bias_g: %.4f %.4f %.4f; acc covarience: %.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f",\
       //          imu_state.grav[0], imu_state.grav[1], imu_state.grav[2], mean_acc.norm(), cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2], cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1], cov_gyr[2]);
       fout_imu.open(DEBUG_FILE_DIR("imu.txt"),ios::out);
     }
+
+    last_lidar_end_time_ = meas.lidar_end_time;
 
     return;
   }

@@ -64,6 +64,8 @@ struct MeasureGroup     // Lidar data and imu dates for the curent process
     double lidar_end_time;
     PointCloudXYZI::Ptr lidar;
     deque<sensor_msgs::Imu::ConstPtr> imu;
+    // Right bracket for independent preintegration; not consumed by FAST-LIO deskew.
+    sensor_msgs::Imu::ConstPtr imu_after_end;
 };
 
 struct StatesGroup

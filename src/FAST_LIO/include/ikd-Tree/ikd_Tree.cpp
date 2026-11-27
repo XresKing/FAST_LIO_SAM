@@ -1,4 +1,5 @@
 #include "ikd_Tree.h"
+#include "console_log.hpp"
 
 /*
 Description: ikd-Tree: an incremental k-d tree for robotic applications 
@@ -199,7 +200,7 @@ void KD_TREE<PointType>::start_thread()
     pthread_mutex_init(&working_flag_mutex, NULL);
     pthread_mutex_init(&search_flag_mutex, NULL);
     pthread_create(&rebuild_thread, NULL, multi_thread_ptr, (void *)this);
-    printf("Multi thread started \n");
+    FL_DETAIL("IKDTREE", "worker_started", "ready=1");
 }
 
 template <typename PointType>
@@ -243,7 +244,7 @@ void KD_TREE<PointType>::multi_thread_rebuild()
             /* Traverse and copy */
             if (!Rebuild_Logger.empty())
             {
-                printf("\n\n\n\n\n\n\n\n\n\n\n ERROR!!! \n\n\n\n\n\n\n\n\n");
+                FL_ERROR("IKDTREE", "rebuild_conflict", "reason=nonempty_rebuild_logger");
             }
             rebuild_flag = true;
             if (*Rebuild_Ptr == Root_Node)
@@ -363,7 +364,7 @@ void KD_TREE<PointType>::multi_thread_rebuild()
         pthread_mutex_unlock(&termination_flag_mutex_lock);
         usleep(100);
     }
-    printf("Rebuild thread terminated normally\n");
+    FL_DETAIL("IKDTREE", "worker_stopped", "normal=1");
 }
 
 template <typename PointType>
@@ -420,6 +421,44 @@ void KD_TREE<PointType>::Build(PointVector point_cloud)
     Update(STATIC_ROOT_NODE);
     STATIC_ROOT_NODE->TreeSize = 0;
     Root_Node = STATIC_ROOT_NODE->left_son_ptr;
+}
+
+template <typename PointType>
+void KD_TREE<PointType>::ResetTree(PointVector point_cloud)
+{
+    stop_thread();
+    Rebuild_Ptr = nullptr;
+    rebuild_flag = false;
+    search_mutex_counter = 0;
+    Rebuild_Logger.clear();
+    PointVector().swap(Rebuild_PCL_Storage);
+    PointVector().swap(Points_deleted);
+    PointVector().swap(Downsample_Storage);
+    PointVector().swap(Multithread_Points_deleted);
+
+    if (Root_Node != nullptr)
+    {
+        delete_tree_nodes(&Root_Node);
+    }
+    if (STATIC_ROOT_NODE != nullptr)
+    {
+        pthread_mutex_destroy(&STATIC_ROOT_NODE->push_down_mutex_lock);
+        delete STATIC_ROOT_NODE;
+        STATIC_ROOT_NODE = nullptr;
+    }
+
+    if (!point_cloud.empty())
+    {
+        STATIC_ROOT_NODE = new KD_TREE_NODE;
+        InitTreeNode(STATIC_ROOT_NODE);
+        BuildTree(&STATIC_ROOT_NODE->left_son_ptr, 0, point_cloud.size() - 1, point_cloud);
+        Update(STATIC_ROOT_NODE);
+        STATIC_ROOT_NODE->TreeSize = 0;
+        Root_Node = STATIC_ROOT_NODE->left_son_ptr;
+    }
+
+    termination_flag = false;
+    start_thread();
 }
 
 template <typename PointType>

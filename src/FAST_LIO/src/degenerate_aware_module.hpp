@@ -131,6 +131,8 @@ namespace degen {
         double grav_tilt_dir    = 0.0;
 
         Eigen::Vector3d grav_w  = Eigen::Vector3d::Zero();
+        Eigen::Vector3d g_ref   = Eigen::Vector3d::Zero();
+        bool g_ref_init         = false;
         Eigen::Vector3d ba      = Eigen::Vector3d::Zero();
         Eigen::Vector3d bg      = Eigen::Vector3d::Zero();
 

@@ -36,7 +36,9 @@
 #include <pcl/point_types.h>
 
 #include <common_lib.h>
+#include "inertial_takeover.hpp"
 #include "pgo_measurements.hpp"
+#include "scan_context.hpp"
 
 #include <condition_variable>
 #include<atomic>
@@ -44,6 +46,7 @@
 #include <limits>
 #include <mutex>
 #include <queue>
+#include <set>
 #include <thread>
 #include <vector>
 #include <fstream>
@@ -59,6 +62,7 @@
 
 struct KeyFrameData {
     std::size_t id = 0;
+    std::size_t session_generation = 0;
     double stamp = 0.0;
 
     Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
@@ -80,6 +84,18 @@ struct KeyFrameData {
 
     Eigen::Vector3d acc_filtered_lidar = Eigen::Vector3d(0.0, 0.0, 9.81);
     bool acc_steady = false;
+    bool merge_into_latest = false;
+    bool request_multi_frame_links = false;
+    pgo::KeyframeAction action = pgo::KeyframeAction::InsertNormal;
+    bool in_degenerate_regime = false;
+    bool quarantined = false;
+    Eigen::Vector3d vel_odom = Eigen::Vector3d::Zero();
+    Eigen::Vector3d safe_bg = Eigen::Vector3d::Zero();
+    Eigen::Vector3d safe_ba = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gravity_odom = Eigen::Vector3d(0.0, 0.0, -9.81);
+    std::vector<pgo::RawImuSample> raw_imu_interval;
+    pgo::RawScanEntry raw_scan;
+    pgo::ScanContextDescriptor scan_context;
 
     void reset(void)
     {
@@ -101,6 +117,18 @@ struct KeyFrameData {
         e_z_lidar = Eigen::Vector3d::UnitZ();
         acc_filtered_lidar = Eigen::Vector3d(0.0, 0.0, 9.81);
         acc_steady = false;
+        merge_into_latest = false;
+        request_multi_frame_links = false;
+        action = pgo::KeyframeAction::InsertNormal;
+        in_degenerate_regime = false;
+        quarantined = false;
+        vel_odom.setZero();
+        safe_bg.setZero();
+        safe_ba.setZero();
+        gravity_odom = Eigen::Vector3d(0.0, 0.0, -9.81);
+        raw_imu_interval.clear();
+        raw_scan = pgo::RawScanEntry();
+        scan_context = pgo::ScanContextDescriptor();
     }
 };
 
@@ -127,16 +155,22 @@ struct PgoConfig {
     double icp_max_correspondence= 1.5;
     double icp_fitness_threshold = 0.25;
     double gicp_voxel_leaf       = 0.3;
+    bool enable_covisibility_factors = false;
+    double covisibility_min_interval = 2.0;
+    int covisibility_max_registrations = 1;
+    int diagnostic_full_graph_interval = 50;
 
     bool publish_global_map      = true;
     double global_map_voxel_lear = 0.1;
     bool enable_gravity_factors = false;
+    bool enable_robust_odom = false;
     double gravity_factor_sigma_deg = 3.0;
     pgo::CovarianceConfig odom_covariance;
     double gravity_max_imu_age = 0.05;
     double gravity_max_acc_norm_error = 0.35;
     double gravity_max_acc_std = 0.25;
     double gravity_max_gyr_norm = 0.15;
+    pgo::TakeoverConfig takeover;
 };
 
 struct LoopConstraint {
@@ -153,6 +187,24 @@ struct LoopConstraint {
     std::size_t source_points = 0;
     std::size_t target_points = 0;
     double registration_ms = 0.0;
+};
+
+struct FrozenSession
+{
+    std::size_t session_id = 0;
+    std::vector<KeyFrameData> keyframes;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values estimates;
+};
+
+struct CrossSessionStitch
+{
+    std::size_t session_a_id = 0;
+    std::size_t kf_a_id = 0;
+    std::size_t session_b_id = 0;
+    std::size_t kf_b_id = 0;
+    Eigen::Isometry3d relative_pose_a_from_b = Eigen::Isometry3d::Identity();
+    double fitness_score = 0.0;
 };
 
 struct PgoSnapshot {
@@ -172,6 +224,7 @@ public:
     void start();
     void stop();
     bool enqueueKeyframe(KeyFrameData keyframe);
+    bool getFrameResult(std::uint64_t frame_id, bool& accepted) const;
 
     bool getMapToOdom(Eigen::Isometry3d& map_to_odom) const;
     bool getSnapShot(PgoSnapshot& snapshot) const;
@@ -181,20 +234,52 @@ public:
     bool isKeyframe() const;
     void setKeyframe(bool flg);
     std::size_t getGraphVersion() const {return graph_version_.load(std::memory_order_acquire);};
+    bool getLatestMarginalCovariance(pgo::Matrix6& covariance_out) const;
+    bool getBlindFlightState(Eigen::Isometry3d& map_T_lidar_out,
+                             Eigen::Vector3d& vel_map_out,
+                             Eigen::Matrix3d& pos_cov_map_out) const;
+    bool popPendingReset(pgo::FrontendResetCommand& command_out);
+    void acknowledgeFrontendReset(std::size_t session_id);
+    std::size_t currentSessionId() const;
+    std::size_t archivedSessionCount() const;
+    bool tryCrossSessionStitch(std::size_t archived_idx,
+                               std::size_t kf_a_idx,
+                               std::size_t kf_b_idx,
+                               const Eigen::Isometry3d& initial_a_from_b,
+                               std::vector<Eigen::Isometry3d>* stitched_session_b_poses = nullptr,
+                               bool merge_into_active_session = false);
 
 private:
     void workerLoop();
-    void processKeyframe(const KeyFrameData& keyframe);
+    bool processKeyframe(KeyFrameData keyframe);
     void addOdomFactor(const KeyFrameData& previous, const KeyFrameData& current);
     void addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData& previous, const KeyFrameData& current);
     std::vector<std::size_t> detectLoopCandidates(const KeyFrameData& current) const;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmap(std::size_t candidate_index) const;
-    bool verifyLoopByRegistration(const KeyFrameData& current, std::size_t candidate_index, LoopConstraint& constraint) const;
+    bool verifyLoopByRegistration(const KeyFrameData& current, std::size_t candidate_index, LoopConstraint& constraint, bool frontend_seed = false) const;
     // gtsam::noiseModel::Diagonal::shared_ptr calculateDynamicNoiseModel(const LoopConstraint& constraint) const;
     void updateIsam();
     void updateMapToOdomCorrection();
+    void publishReadState();
+    void attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsam::Symbol& exit_symbol);
+    bool tryCrossSessionStitchLocked(std::size_t archived_idx,
+                                     std::size_t kf_a_idx,
+                                     std::size_t kf_b_idx,
+                                     const Eigen::Isometry3d& initial_a_from_b,
+                                     std::vector<Eigen::Isometry3d>* stitched_session_b_poses,
+                                     bool merge_into_active_session);
+    bool tryAutoCrossSessionLoop(std::size_t current_kf_idx);
+    bool verifyRobustSubmapRegistration(const pcl::PointCloud<PointType>::ConstPtr& source_cloud,
+                                        const pcl::PointCloud<PointType>::ConstPtr& target_submap,
+                                        const Eigen::Isometry3d& initial_target_from_source,
+                                        Eigen::Isometry3d& out_target_from_source,
+                                        double& out_fitness) const;
+    pcl::PointCloud<PointType>::Ptr buildCleanRecoverySubmap(std::size_t max_frames,
+                                                             Eigen::Isometry3d* out_anchor_pose = nullptr,
+                                                             std::size_t* out_anchor_id = nullptr) const;
     void initializeDiagnostics();
     void writeOptimizationDiagnostics(std::size_t candidate_count);
+    void writePoseHistory();
     void writeLoopDiagnostic(const KeyFrameData& current, const LoopConstraint& loop,
                              bool selected);
     void writeFactorDiagnostic(const char* type, std::size_t from, std::size_t to,
@@ -209,10 +294,24 @@ private:
     std::thread worker_thread_;
     std::atomic<bool> running_{false};
     std::atomic<std::size_t> next_keyframe_id_{0};
+    std::atomic<std::size_t> session_generation_{0};
+    std::atomic<bool> frontend_reset_pending_{false};
 
     std::queue<KeyFrameData> keyframe_queue_;
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
+    mutable std::mutex result_mutex_;
+    std::uint64_t completed_frame_id_ = 0;
+    bool completed_frame_accepted_ = false;
+    bool has_frame_result_ = false;
+    std::shared_ptr<const PgoSnapshot> published_snapshot_;
+    bool published_has_covariance_ = false;
+    pgo::Matrix6 published_covariance_ = pgo::Matrix6::Zero();
+    bool published_blind_ = false;
+    Eigen::Isometry3d published_blind_pose_ = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d published_blind_velocity_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d published_blind_covariance_ = Eigen::Matrix3d::Zero();
+    double last_covisibility_stamp_ = -1e9;
 
     mutable std::mutex graph_mutex_;
     std::vector<KeyFrameData> keyframes_;
@@ -228,8 +327,24 @@ private:
     gtsam::Values optimized_estimates_;
     bool gravity_reference_initialized_ = false;
     gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
+    bool has_latest_marginal_cov_ = false;
+    pgo::Matrix6 latest_marginal_cov_ = pgo::Matrix6::Zero();
+    bool has_active_entry_anchor_ = false;
+    std::size_t active_entry_anchor_id_ = 0;
+    bool in_blind_flight_ = false;
+    std::set<std::size_t> nav_augmented_ids_;
+    Eigen::Isometry3d latest_blind_pose_map_ = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d latest_blind_vel_map_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d blind_pos_cov_map_ = Eigen::Matrix3d::Zero();
+    std::size_t current_session_id_ = 0;
+    std::vector<FrozenSession> archived_sessions_;
+    std::vector<CrossSessionStitch> cross_session_stitches_;
+    bool has_pending_reset_ = false;
+    pgo::FrontendResetCommand pending_reset_;
+    int recovery_healthy_count_ = 0;
     std::ofstream keyframe_log_, pose_history_log_, batch_log_, factor_log_;
     std::ofstream loop_log_, gravity_log_, residual_log_;
+    std::size_t last_pose_history_batch_ = 0;
 };
 
 
