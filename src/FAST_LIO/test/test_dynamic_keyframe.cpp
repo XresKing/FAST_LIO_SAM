@@ -309,6 +309,73 @@ TEST(DynamicKeyframeTest, GeometricDistanceDoesNotDependOnLaserNoiseAndRateIsBou
     EXPECT_NEAR(distances[0], distances[1], 1e-12);
 }
 
+TEST(DynamicKeyframeTest, EffectiveMetricIsPointDensityInvariantWhenNormalized)
+{
+    pgo::DynamicKeyframeConfig cfg;
+    cfg.enabled = true;
+    cfg.normalize_by_effective_points = true;
+
+    const auto g300 = makeCorridorGeometry(1.0, 10, 0.5, 0.5, 300);
+    const auto g3000 = makeCorridorGeometry(1.0, 10, 0.5, 0.5, 3000);
+    const pgo::Matrix6 h300 = pgo::computeEffectiveLidarMetric(g300, cfg);
+    const pgo::Matrix6 h3000 = pgo::computeEffectiveLidarMetric(g3000, cfg);
+    EXPECT_TRUE(h300.isApprox(h3000, 1e-10));
+}
+
+TEST(DynamicKeyframeTest, MuRegimeDrivesAnchorsAndSafeBiasFreeze)
+{
+    pgo::DynamicKeyframeGate gate;
+    gate.config.enabled = true;
+    gate.config.use_mu_regime = true;
+    gate.config.normalize_by_effective_points = true;
+    gate.config.mu_degen_thresh = 0.30;
+    gate.config.mu_grad_enter_thresh = 1.0;
+    gate.config.mu_grad_exit_thresh = 1.0;
+    gate.config.min_time_interval = 0.0;
+
+    auto makeMuGeom = [&](double stamp, std::uint64_t fid, double mu0)
+    {
+        auto g = makeCorridorGeometry(stamp, fid, 0.5, 0.5, 300);
+        g.mu_valid = true;
+        g.A_prior_imu = pgo::Matrix6::Identity();
+        g.mu << mu0, 2.0, 2.0, 2.0, 2.0, 2.0;
+        return g;
+    };
+
+    const Eigen::Isometry3d origin = Eigen::Isometry3d::Identity();
+    const Eigen::Vector3d healthy_bg(0.01, -0.01, 0.005);
+    const Eigen::Vector3d healthy_ba(0.02, 0.01, -0.02);
+
+    const auto d0 = gate.evaluate(
+        false, origin, 0.0, origin, 1.0, makeMuGeom(1.0, 1, 1.5),
+        pgo::Matrix6::Zero(), false, pgo::Matrix6::Zero(), healthy_bg, healthy_ba);
+    EXPECT_EQ(d0.action, pgo::KeyframeAction::InsertNormal);
+    EXPECT_TRUE(gate.safeBias().valid);
+
+    // Rapid mu_min drop triggers entry anchor
+    const auto d1 = gate.evaluate(
+        true, origin, 1.0, origin, 1.1, makeMuGeom(1.1, 2, 0.4),
+        pgo::Matrix6::Identity() * 1e-3, true, pgo::Matrix6::Identity() * 1e-4,
+        healthy_bg, healthy_ba);
+    EXPECT_EQ(d1.action, pgo::KeyframeAction::InsertEntryAnchor);
+    gate.notifyAcceptedNode(1.1, d1.action);
+
+    // Inside degenerate regime, safe bias remains frozen at healthy value
+    (void)gate.evaluate(
+        true, origin, 1.1, origin, 1.5, makeMuGeom(1.5, 3, 0.1),
+        pgo::Matrix6::Identity() * 1e-3, true, pgo::Matrix6::Identity() * 1e-4,
+        Eigen::Vector3d::Constant(9.0), Eigen::Vector3d::Constant(9.0));
+    EXPECT_TRUE(gate.inDegenerateRegime());
+    EXPECT_TRUE(gate.safeBias().bg.isApprox(healthy_bg));
+
+    // Rebound triggers exit anchor
+    const auto d3 = gate.evaluate(
+        true, origin, 1.1, origin, 1.6, makeMuGeom(1.6, 4, 1.2),
+        pgo::Matrix6::Identity() * 1e-3, true, pgo::Matrix6::Identity() * 1e-4,
+        healthy_bg, healthy_ba);
+    EXPECT_EQ(d3.action, pgo::KeyframeAction::InsertExitAnchor);
+}
+
 } // namespace
 
 int main(int argc, char** argv)

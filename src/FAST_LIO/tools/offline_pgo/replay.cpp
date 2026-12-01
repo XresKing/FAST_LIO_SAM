@@ -128,9 +128,15 @@ int main(int argc, char** argv)
                 throw std::runtime_error("History join mismatch");
             history[batch].insert(symbol(node), pose(row, "map_lidar_"));
         }
-        if(history.size() != frames.size()) throw std::runtime_error("Incomplete history");
-        for(std::size_t b = 1; b <= frames.size(); ++b)
-            if(history.at(b).size() != b) throw std::runtime_error("Incomplete history batch");
+        if(history.find(frames.size()) == history.end() ||
+           history.at(frames.size()).size() != frames.size())
+            throw std::runtime_error("Incomplete final history");
+        bool strict_history = (history.size() == frames.size());
+        for(const auto& item : history)
+        {
+            if(item.second.size() != item.first)
+                throw std::runtime_error("Incomplete history batch");
+        }
         std::vector<std::string> variants = {"current", "gravity_off", "gravity_1p5deg", "gravity_1deg"};
         if(!recovery_mode.empty()) variants = {"current"};
         const auto edges = measurements.empty() ? gtsam::NonlinearFactorGraph{} :
@@ -182,7 +188,8 @@ int main(int argc, char** argv)
                  << "\nbatch solver=LevenbergMarquardt; seeds=each variant replay, plus logged final for current graph"
                  << "\ncosts=0.5*sum(whitened_squared_norm); cross-weight costs are not directly comparable\n";
         manifest << "recovery_edges=" << (recovery_mode.empty() ? "off" : recovery_mode)
-                 << "\nrecovery_factor_count=" << edges.size() << '\n';
+                 << "\nrecovery_factor_count=" << edges.size()
+                 << "\nhistory_mode=" << (strict_history ? "dense" : "sparse") << '\n';
         auto comparison = output(destination / "baseline_comparison.csv");
         comparison << "batch,nodes,max_translation_m,max_rotation_deg,rms_translation_m\n";
         auto summary = output(destination / "solver_summary.csv");
@@ -245,7 +252,7 @@ int main(int argc, char** argv)
                 new_value.insert(symbol(i), initial);
                 isam.update(delta, new_value);
                 estimate = isam.calculateEstimate();
-                if(baseline)
+                if(baseline && history.count(batch))
                 {
                     double mt = 0, mr = 0, sum = 0;
                     for(std::size_t j = 0; j <= i; ++j)

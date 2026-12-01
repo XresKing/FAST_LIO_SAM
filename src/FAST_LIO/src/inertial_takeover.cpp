@@ -199,6 +199,15 @@ SubspaceNisResult evaluateSubspaceNis(
     {
         result.match_collapsed = true;
     }
+    if(config.enable_mu_starvation_guard && geometry.mu_valid && geometry.mu.allFinite())
+    {
+        result.mu_min = std::max(0.0, geometry.mu(0));
+        if(result.mu_min < config.mu_starvation_thresh &&
+           effective_matches <= config.mu_starvation_max_matches)
+        {
+            result.mu_starved = true;
+        }
+    }
 
     const Eigen::Isometry3d diff = delta_imu_lidar.inverse() * delta_frontend_lidar;
     const Eigen::Matrix<double, 6, 1> e = se3Log(diff);
@@ -214,7 +223,26 @@ SubspaceNisResult evaluateSubspaceNis(
     }
 
     std::vector<Eigen::Matrix<double, 6, 1>> basis_cols;
-    if(geometry.valid && isRotation(geometry.imu_T_lidar.linear()))
+    bool used_mu_basis = false;
+    if(config.use_mu_subspace && geometry.valid && geometry.mu_valid &&
+       geometry.mu.allFinite() && geometry.V_mu.allFinite() &&
+       isRotation(geometry.imu_T_lidar.linear()) && geometry.imu_T_lidar.translation().allFinite())
+    {
+        used_mu_basis = true;
+        const Matrix6 J_il = imuToLidarJacobian(geometry.imu_T_lidar);
+        for(int k = 0; k < 6; ++k)
+        {
+            if(geometry.mu(k) < config.mu_thresh)
+            {
+                const Eigen::Matrix<double, 6, 1> col = J_il * geometry.V_mu.col(k);
+                if(col.allFinite() && col.norm() > 1e-9)
+                {
+                    basis_cols.push_back(col.normalized());
+                }
+            }
+        }
+    }
+    else if(geometry.valid && isRotation(geometry.imu_T_lidar.linear()))
     {
         const Eigen::Matrix3d R_li = geometry.imu_T_lidar.linear().transpose();
         const Eigen::Matrix3d V_r_lidar = R_li * geometry.V_r_imu;
@@ -241,12 +269,19 @@ SubspaceNisResult evaluateSubspaceNis(
 
     if(!basis_cols.empty())
     {
-        const int m = static_cast<int>(basis_cols.size());
-        Eigen::MatrixXd V_d(6, m);
-        for(int j = 0; j < m; ++j)
+        const int raw_m = static_cast<int>(basis_cols.size());
+        Eigen::MatrixXd V_raw(6, raw_m);
+        for(int j = 0; j < raw_m; ++j)
         {
-            V_d.col(j) = basis_cols[j];
+            V_raw.col(j) = basis_cols[j];
         }
+        Eigen::MatrixXd V_d = V_raw;
+        if(used_mu_basis)
+        {
+            Eigen::HouseholderQR<Eigen::MatrixXd> qr(V_raw);
+            V_d = qr.householderQ() * Eigen::MatrixXd::Identity(6, raw_m);
+        }
+        const int m = static_cast<int>(V_d.cols());
         const Eigen::VectorXd e_sub = V_d.transpose() * e;
         Eigen::MatrixXd cov_sub = V_d.transpose() * cov * V_d;
         cov_sub = 0.5 * (cov_sub + cov_sub.transpose());
@@ -264,8 +299,8 @@ SubspaceNisResult evaluateSubspaceNis(
         }
     }
 
-    // Full-6D burst jump or match collapse guard
-    if(result.match_collapsed || result.gamma_full6 > chiSquare99Threshold(6))
+    // Full-6D burst jump, match collapse, or sustained mu starvation guard
+    if(result.match_collapsed || result.mu_starved || result.gamma_full6 > chiSquare99Threshold(6))
     {
         if(result.dof == 0)
         {

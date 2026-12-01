@@ -9,3 +9,4 @@ PCD/*.pcd
 Log/*
 tools/*
 test/*
+!test/test_offline_recovery_factor.cpp

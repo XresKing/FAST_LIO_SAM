@@ -19,13 +19,16 @@ struct CovarianceConfig
     double translation_sigma = 0.05;
     double lambda_floor = 0.04;
     double max_inflation = 25.0; // Variance multiplier, not standard deviation.
+    bool use_mu_coupled_covariance = false;
+    double mu_cov_floor = 0.5;
 
     bool valid() const
     {
         return std::isfinite(rotation_sigma) && rotation_sigma > 0.0 &&
                std::isfinite(translation_sigma) && translation_sigma > 0.0 &&
                std::isfinite(lambda_floor) && lambda_floor > 0.0 &&
-               std::isfinite(max_inflation) && max_inflation >= 1.0;
+               std::isfinite(max_inflation) && max_inflation >= 1.0 &&
+               std::isfinite(mu_cov_floor) && mu_cov_floor > 0.0;
     }
 };
 
@@ -44,6 +47,11 @@ struct GeometrySnapshot
     Eigen::Vector3d lambda_r = Eigen::Vector3d::Ones();
     Eigen::Matrix3d V_t_imu = Eigen::Matrix3d::Identity();
     Eigen::Matrix3d V_r_imu = Eigen::Matrix3d::Identity();
+    // Generalized eigenpairs of A_meas * v = mu * A_prior * v in [translation_IMU, rotation_IMU].
+    bool mu_valid = false;
+    Eigen::Matrix<double, 6, 1> mu = Eigen::Matrix<double, 6, 1>::Ones();
+    Matrix6 V_mu = Matrix6::Identity();
+    Matrix6 A_prior_imu = Matrix6::Identity();
 };
 
 inline bool isRotation(const Eigen::Matrix3d& rotation)
@@ -51,6 +59,57 @@ inline bool isRotation(const Eigen::Matrix3d& rotation)
     return rotation.allFinite() &&
            (rotation.transpose() * rotation).isApprox(Eigen::Matrix3d::Identity(), 1e-6) &&
            std::abs(rotation.determinant() - 1.0) < 1e-6;
+}
+
+inline double computeDirectionalMu(const GeometrySnapshot& geometry,
+                                   const Eigen::Matrix<double, 6, 1>& direction_imu)
+{
+    if(!geometry.mu_valid || !geometry.information_imu.allFinite() ||
+       !geometry.A_prior_imu.allFinite() || !direction_imu.allFinite())
+    {
+        return -1.0;
+    }
+    const double den = (direction_imu.transpose() * geometry.A_prior_imu * direction_imu)(0, 0);
+    if(!std::isfinite(den) || den <= 1e-12)
+    {
+        return -1.0;
+    }
+    const double num = (direction_imu.transpose() * geometry.information_imu * direction_imu)(0, 0);
+    if(!std::isfinite(num))
+    {
+        return -1.0;
+    }
+    return std::max(0.0, num / den);
+}
+
+// Minimum generalized eigenvalue of (A_meas, A_prior) restricted to the 2D roll/pitch
+// attitude subspace orthogonal to gravity_dir_imu in [translation_IMU, rotation_IMU].
+inline double computeAttitudeSubspaceMinMu(const GeometrySnapshot& geometry,
+                                           const Eigen::Vector3d& gravity_dir_imu)
+{
+    if(!geometry.mu_valid || !geometry.information_imu.allFinite() ||
+       !geometry.A_prior_imu.allFinite() || !gravity_dir_imu.allFinite() ||
+       gravity_dir_imu.norm() < 1e-6)
+    {
+        return -1.0;
+    }
+    const Eigen::Vector3d g = gravity_dir_imu.normalized();
+    const Eigen::Vector3d seed = std::abs(g.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
+    const Eigen::Vector3d e1 = g.cross(seed).normalized();
+    const Eigen::Vector3d e2 = g.cross(e1).normalized();
+    Eigen::Matrix<double, 6, 2> U_rp = Eigen::Matrix<double, 6, 2>::Zero();
+    U_rp.block<3, 1>(3, 0) = e1;
+    U_rp.block<3, 1>(3, 1) = e2;
+    Eigen::Matrix2d M2 = U_rp.transpose() * geometry.information_imu * U_rp;
+    Eigen::Matrix2d P2 = U_rp.transpose() * geometry.A_prior_imu * U_rp;
+    M2 = 0.5 * (M2 + M2.transpose());
+    P2 = 0.5 * (P2 + P2.transpose());
+    Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::Matrix2d> gsae(M2, P2);
+    if(gsae.info() != Eigen::Success || !gsae.eigenvalues().allFinite())
+    {
+        return -1.0;
+    }
+    return std::max(0.0, gsae.eigenvalues().minCoeff());
 }
 
 inline Matrix6 baselineCovariance(const CovarianceConfig& config)
@@ -100,7 +159,46 @@ struct IntervalCovariance
                             (geometry.V_t_imu.transpose() * geometry.V_t_imu).isApprox(Eigen::Matrix3d::Identity(), 1e-6) &&
                             (geometry.V_r_imu.transpose() * geometry.V_r_imu).isApprox(Eigen::Matrix3d::Identity(), 1e-6) &&
                             isRotation(geometry.world_T_imu.linear());
-        if(usable)
+        const bool use_mu_coupled =
+            config.use_mu_coupled_covariance && geometry.valid && geometry.mu_valid &&
+            std::isfinite(geometry.stamp) && geometry.frame_id == frame_id &&
+            std::abs(geometry.stamp - stamp) < 1e-6 &&
+            geometry.mu.allFinite() && geometry.V_mu.allFinite() &&
+            isRotation(geometry.world_T_imu.linear());
+        if(use_mu_coupled)
+        {
+            Matrix6 world_rot = Matrix6::Zero();
+            world_rot.topLeftCorner<3, 3>() = geometry.world_T_imu.linear();
+            world_rot.bottomRightCorner<3, 3>() = geometry.world_T_imu.linear();
+            const Matrix6 inverse_scale_cand = sigmas.cwiseInverse().asDiagonal();
+            Matrix6 coupled_norm = Matrix6::Zero();
+            for(int k = 0; k < 6; ++k)
+            {
+                const double alpha_k = std::min(config.max_inflation,
+                                                std::max(1.0, config.mu_cov_floor /
+                                                              std::max(geometry.mu(k), 1e-12))) - 1.0;
+                if(alpha_k <= 0.0)
+                {
+                    continue;
+                }
+                const Eigen::Matrix<double, 6, 1> u_world_norm =
+                    inverse_scale_cand * (world_rot * geometry.V_mu.col(k));
+                const double u_norm = u_world_norm.norm();
+                if(u_norm > 1e-12)
+                {
+                    const Eigen::Matrix<double, 6, 1> u_hat = u_world_norm / u_norm;
+                    coupled_norm += alpha_k * (u_hat * u_hat.transpose());
+                }
+            }
+            Eigen::SelfAdjointEigenSolver<Matrix6> es_cand(0.5 * (coupled_norm + coupled_norm.transpose()));
+            if(es_cand.info() == Eigen::Success && es_cand.eigenvalues().allFinite())
+            {
+                candidate = es_cand.eigenvectors() *
+                            es_cand.eigenvalues().cwiseMax(0.0).cwiseMin(config.max_inflation - 1.0).asDiagonal() *
+                            es_cand.eigenvectors().transpose();
+            }
+        }
+        else if(usable)
         {
             Eigen::Vector3d t;
             Eigen::Vector3d r;
@@ -155,8 +253,9 @@ inline Eigen::Matrix3d skew(const Eigen::Vector3d& v)
     return result;
 }
 
-// Right-local Pose3 tangent at the CURRENT endpoint, in [rotation, translation]
-// order. dp_L = R_IL^T (dp_I - [t_IL]x dtheta_I).
+// Maps IMU-frame tangent [translation_IMU, rotation_IMU] to right-local Pose3 tangent at the
+// CURRENT LiDAR endpoint in [rotation_LiDAR, translation_LiDAR] order.
+// dp_L = R_IL^T (dp_I - [t_IL]x dtheta_I), dtheta_L = R_IL^T dtheta_I.
 inline Matrix6 imuToLidarJacobian(const Eigen::Isometry3d& imu_T_lidar)
 {
     Matrix6 result = Matrix6::Zero();

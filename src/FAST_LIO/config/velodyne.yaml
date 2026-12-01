@@ -31,9 +31,17 @@ publish:
     dense_publish_en: true       # false: low down the points number in a global-frame point clouds scan.
     scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
 
+logging:
+    color_en: true
+    verbose_en: false
+    keyframe_en: true
+    status_interval_sec: 1.0
+
 pcd_save:
     pcd_save_en: false
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
+    pgo_pcd_save_en: true       # Save final optimized PGO map on normal mapper exit
+    pgo_pcd_save_path: "/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/PCD/pgo_map.pcd"
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 degeneracy_aware_feature:
     # 注意： 在标定了lambda_safe_norm之前，不要开degeneracy_aware_subspace_projection，否则会发生雷霆大漂移
@@ -87,3 +95,59 @@ pgo_backend:
     gravity_max_acc_norm_error: 0.35 # m/s^2
     gravity_max_acc_std: 0.25       # m/s^2
     gravity_max_gyr_norm: 0.15      # rad/s
+    dynamic_keyframe_en: true
+    keyframe_min_interval: 0.3
+    enable_covisibility_factors: false # Opt in only after validating independent cross-frame constraints
+    enable_robust_odom: false # Dynamic keyframes must not silently replace the odometry loss
+    covisibility_min_interval: 2.0
+    covisibility_max_registrations: 1
+    map_publish_interval: 1.0
+    diagnostic_full_graph_interval: 50
+    info_distance_thresh: 0.45
+    reference_point_count: 300.0
+    entropy_low_thresh: 0.15
+    entropy_high_thresh: 3.50
+    grad_enter_thresh: 0.15
+    grad_exit_thresh: 0.15
+    max_euclid_distance: 5.0
+    max_odom_cov_trace: 0.50
+    high_leverage_aux_info_thresh: 0.15
+    inertial_takeover_en: false
+    takeover_min_healthy_matches: 15
+    takeover_recovery_healthy_streak: 3
+    takeover_convergence_radius_m: 2.5
+    takeover_exit_lambda_thresh: 0.03
+    takeover_cauchy_kernel_c: 0.5
+    takeover_recovery_submap_keyframes: 12
+
+    # v0.3.0 mu-Unified Supervision
+    enable_mu_coupled_covariance: true
+    odom_degeneracy_mu_floor: 0.5
+    enable_mu_gravity_gating: true
+    gravity_mu_thresh: 1.0
+    gravity_mu_hard_cutoff: 0.0
+    gravity_consensus_frames: 3
+    gravity_consensus_max_spread_deg: 1.5
+    gravity_max_att_res_deg: 5.0
+    enable_mu_loop_covariance: true
+    loop_mu_min_thresh: 0.02
+    loop_cauchy_kernel_c: 0.5
+    loop_sigma_min: 0.05
+    loop_sigma_max: 1.0
+    enable_scan_context_loop: false
+    scan_context_dist_thresh: 0.35
+    cross_session_stitch_cooldown_sec: 2.0
+    cross_session_max_attempts: 20
+    normalize_by_effective_points: true
+    use_mu_dynamic_keyframe: true
+    mu_degen_thresh: 0.3
+    mu_grad_enter_thresh: 1.0
+    mu_grad_exit_thresh: 1.0
+    takeover_use_mu_subspace: true
+    takeover_mu_thresh: 0.3
+    takeover_enable_mu_starvation_guard: true
+    takeover_mu_starvation_thresh: 0.02
+    takeover_mu_starvation_max_matches: 22
+    takeover_exit_min_points: 30
+    takeover_max_reset_defer_sec: 0.5
+    takeover_post_reset_warmup_scans: 5

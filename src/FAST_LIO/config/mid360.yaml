@@ -11,28 +11,28 @@ preprocess:
     blind: 0.5
 
 mapping:
-    #acc_cov: 0.5
-    #gyr_cov: 0.1
-    #b_acc_cov: 0.0001
-    #b_gyr_cov: 0.0001
-    #fov_degree:    360
-    #det_range:     100.0
-    #extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
-    #extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
-    #extrinsic_R: [ 1, 0, 0,
-    #               0, 1, 0,
-    #               0, 0, 1]
-    acc_cov: 5.5741025513357766e-03
-    gyr_cov: 5.1441059541810427e-03
-    b_acc_cov: 1.2078671772058479e-04
-    b_gyr_cov: 1.0881627554710405e-04
+    acc_cov: 0.5
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
     fov_degree:    360
     det_range:     100.0
     extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
-    extrinsic_T: [ 0.049258, -0.012500, 0.026946 ]
-    extrinsic_R: [ 0.999620, 0.027463, 0.002445,
-                   -0.027517, 0.999299, 0.025398,
-                   -0.001746, -0.025456, 0.999674]
+    extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
+    extrinsic_R: [ 1, 0, 0,
+                   0, 1, 0,
+                   0, 0, 1]
+    #acc_cov: 5.5741025513357766e-03
+    #gyr_cov: 5.1441059541810427e-03
+    #b_acc_cov: 1.2078671772058479e-04
+    #b_gyr_cov: 1.0881627554710405e-04
+    #fov_degree:    360
+    #det_range:     100.0
+    #extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
+    #extrinsic_T: [ 0.049258, -0.012500, 0.026946 ]
+    #extrinsic_R: [ 0.999620, 0.027463, 0.002445,
+    #               -0.027517, 0.999299, 0.025398,
+    #               -0.001746, -0.025456, 0.999674]
 
 publish:
     path_en:  true
@@ -48,13 +48,13 @@ logging:
 
 pcd_save:
     pcd_save_en: false
-    pgo_pcd_save_en: false       # Save final optimized PGO map on normal mapper exit
+    pgo_pcd_save_en: true       # Save final optimized PGO map on normal mapper exit
     pgo_pcd_save_path: "/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/PCD/pgo_map.pcd"
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 
 degeneracy_aware_feature:
-    degeneracy_aware_subspace_projection: false  # Diagnostic compatibility only; no Jacobian attenuation
+    degeneracy_aware_subspace_projection: true  # Diagnostic compatibility only; no Jacobian attenuation
     diagnostics_en: true
     lambda_thresh: 0.015       # 两个分项未配置时的回退值
     lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
@@ -106,7 +106,7 @@ pgo_backend:
     gravity_max_gyr_norm: 0.15      # rad/s
 
     # M2: Information-Theoretic Dynamic Keyframe Gate
-    dynamic_keyframe_en: false
+    dynamic_keyframe_en: true
     keyframe_min_interval: 0.3
     enable_covisibility_factors: false # Opt in only after validating independent cross-frame constraints
     enable_robust_odom: false # Dynamic keyframes must not silently replace the odometry loss
@@ -132,3 +132,35 @@ pgo_backend:
     takeover_exit_lambda_thresh: 0.03
     takeover_cauchy_kernel_c: 0.5
     takeover_recovery_submap_keyframes: 12
+
+    # v0.3.0 mu-Unified Supervision
+    enable_mu_coupled_covariance: true
+    odom_degeneracy_mu_floor: 0.5
+    enable_mu_gravity_gating: true
+    gravity_mu_thresh: 1.0
+    gravity_mu_hard_cutoff: 0.0
+    gravity_consensus_frames: 3
+    gravity_consensus_max_spread_deg: 1.5
+    gravity_max_att_res_deg: 5.0
+    enable_mu_loop_covariance: true
+    loop_mu_min_thresh: 0.02
+    loop_cauchy_kernel_c: 0.5
+    loop_sigma_min: 0.05
+    loop_sigma_max: 1.0
+    enable_scan_context_loop: false
+    scan_context_dist_thresh: 0.35
+    cross_session_stitch_cooldown_sec: 2.0
+    cross_session_max_attempts: 20
+    normalize_by_effective_points: true
+    use_mu_dynamic_keyframe: true
+    mu_degen_thresh: 0.3
+    mu_grad_enter_thresh: 1.0
+    mu_grad_exit_thresh: 1.0
+    takeover_use_mu_subspace: true
+    takeover_mu_thresh: 0.3
+    takeover_enable_mu_starvation_guard: true
+    takeover_mu_starvation_thresh: 0.02
+    takeover_mu_starvation_max_matches: 22
+    takeover_exit_min_points: 30
+    takeover_max_reset_defer_sec: 0.5
+    takeover_post_reset_warmup_scans: 5

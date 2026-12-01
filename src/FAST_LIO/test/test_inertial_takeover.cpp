@@ -264,6 +264,46 @@ TEST(InertialTakeoverTest, BackendQuarantineRejectsPoisonedOdomAndGrowsBlindCova
     backend.stop();
 }
 
+TEST(InertialTakeoverTest, MuSubspaceNisAndStarvationGuard)
+{
+    pgo::TakeoverConfig cfg;
+    cfg.enabled = true;
+    cfg.use_mu_subspace = true;
+    cfg.mu_thresh = 0.30;
+    cfg.enable_mu_starvation_guard = true;
+    cfg.mu_starvation_thresh = 0.25;
+    cfg.mu_starvation_max_matches = 60;
+    cfg.min_healthy_matches = 15;
+
+    auto geom = makeDegenerateX(1.0, 10);
+    geom.mu_valid = true;
+    geom.A_prior_imu = pgo::Matrix6::Identity();
+    // Mode 0 is pure translation along x (index 0 in [t_imu, r_imu]); other modes healthy (>= 1.0)
+    geom.V_mu = pgo::Matrix6::Identity();
+    geom.mu << 0.10, 1.5, 1.5, 1.5, 1.5, 1.5;
+
+    const Eigen::Isometry3d delta_imu = Eigen::Isometry3d::Identity();
+    const pgo::Matrix6 sigma_imu = pgo::Matrix6::Identity() * 1e-4;
+
+    Eigen::Isometry3d delta_jump_x = Eigen::Isometry3d::Identity();
+    delta_jump_x.translation() = Eigen::Vector3d(0.30, 0.0, 0.0);
+    const auto res_jump = pgo::evaluateSubspaceNis(delta_imu, sigma_imu, delta_jump_x, geom, 120, cfg);
+    EXPECT_TRUE(res_jump.triggered);
+    EXPECT_EQ(res_jump.dof, 1);
+    EXPECT_FALSE(res_jump.mu_starved);
+
+    // Feature starvation (45 matches <= 60 and mu_min = 0.10 < 0.25) triggers starvation evidence (debounced, not instant collapse)
+    const auto res_starved = pgo::evaluateSubspaceNis(delta_imu, sigma_imu, delta_imu, geom, 45, cfg);
+    EXPECT_TRUE(res_starved.triggered);
+    EXPECT_TRUE(res_starved.mu_starved);
+    EXPECT_FALSE(res_starved.match_collapsed);
+
+    // Healthy match count (120 > 60) with no pose jump does NOT false-trigger starvation guard
+    const auto res_ok = pgo::evaluateSubspaceNis(delta_imu, sigma_imu, delta_imu, geom, 120, cfg);
+    EXPECT_FALSE(res_ok.triggered);
+    EXPECT_FALSE(res_ok.mu_starved);
+}
+
 } // namespace
 
 int main(int argc, char** argv)

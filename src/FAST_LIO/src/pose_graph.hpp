@@ -62,6 +62,8 @@
 
 struct KeyFrameData {
     std::size_t id = 0;
+    std::size_t session_id = 0;
+    std::size_t export_id = 0;
     std::size_t session_generation = 0;
     double stamp = 0.0;
 
@@ -100,6 +102,8 @@ struct KeyFrameData {
     void reset(void)
     {
         id    = 0;
+        session_id = 0;
+        export_id = 0;
         stamp = 0.0;
         odom_pose_lidar = Eigen::Isometry3d::Identity();
         cloud_lidar.reset();
@@ -170,6 +174,23 @@ struct PgoConfig {
     double gravity_max_acc_norm_error = 0.35;
     double gravity_max_acc_std = 0.25;
     double gravity_max_gyr_norm = 0.15;
+    bool enable_mu_gravity_gating = false;
+    double gravity_mu_thresh = 1.0;
+    double gravity_mu_hard_cutoff = 0.0;
+    int gravity_consensus_frames = 1;
+    double gravity_consensus_max_spread_deg = 1.5;
+    double gravity_max_att_res_deg = 0.0;
+
+    bool enable_mu_loop_covariance = false;
+    double loop_mu_min_thresh = 0.02;
+    double loop_cauchy_kernel_c = 0.5;
+    double loop_sigma_min = 0.05;
+    double loop_sigma_max = 1.0;
+    bool enable_scan_context_loop = false;
+    double scan_context_dist_thresh = 0.35;
+
+    double cross_session_stitch_cooldown_sec = 0.0;
+    int cross_session_max_attempts = 0;
     pgo::TakeoverConfig takeover;
 };
 
@@ -187,11 +208,17 @@ struct LoopConstraint {
     std::size_t source_points = 0;
     std::size_t target_points = 0;
     double registration_ms = 0.0;
+    pgo::Matrix6 hessian = pgo::Matrix6::Zero();
+    bool hessian_valid = false;
+    double mu_loop_min = 0.0;
 };
 
 struct FrozenSession
 {
     std::size_t session_id = 0;
+    Eigen::Isometry3d world_from_session = Eigen::Isometry3d::Identity();
+    bool gravity_reference_initialized = false;
+    gtsam::Unit3 gravity_reference_map = gtsam::Unit3(0.0, 0.0, -1.0);
     std::vector<KeyFrameData> keyframes;
     gtsam::NonlinearFactorGraph graph;
     gtsam::Values estimates;
@@ -294,6 +321,7 @@ private:
     std::thread worker_thread_;
     std::atomic<bool> running_{false};
     std::atomic<std::size_t> next_keyframe_id_{0};
+    std::atomic<std::size_t> next_export_id_{0};
     std::atomic<std::size_t> session_generation_{0};
     std::atomic<bool> frontend_reset_pending_{false};
 
@@ -319,7 +347,7 @@ private:
     Eigen::Isometry3d map_to_odom_ = Eigen::Isometry3d::Identity();
     
     std::atomic<std::size_t> graph_version_{0};
-    bool is_keyframe_ = false;
+    std::atomic<bool> is_keyframe_{false};
 
     gtsam::ISAM2 isam_;
     gtsam::NonlinearFactorGraph graph_;
@@ -327,6 +355,7 @@ private:
     gtsam::Values optimized_estimates_;
     bool gravity_reference_initialized_ = false;
     gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
+    std::vector<Eigen::Vector3d> gravity_consensus_buffer_;
     bool has_latest_marginal_cov_ = false;
     pgo::Matrix6 latest_marginal_cov_ = pgo::Matrix6::Zero();
     bool has_active_entry_anchor_ = false;
@@ -337,6 +366,10 @@ private:
     Eigen::Vector3d latest_blind_vel_map_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d blind_pos_cov_map_ = Eigen::Matrix3d::Zero();
     std::size_t current_session_id_ = 0;
+    std::size_t next_session_id_ = 1;
+    Eigen::Isometry3d current_world_from_session_ = Eigen::Isometry3d::Identity();
+    double last_cross_stitch_attempt_stamp_ = -1e9;
+    int cross_stitch_attempts_ = 0;
     std::vector<FrozenSession> archived_sessions_;
     std::vector<CrossSessionStitch> cross_session_stitches_;
     bool has_pending_reset_ = false;

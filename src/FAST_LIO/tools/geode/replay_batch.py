@@ -108,6 +108,25 @@ def parameters(platform):
     params["pgo_backend"].update(enable=True, enable_loop_factors=False, loop_candidate_num=0,
                                  enable_adaptive_covariance=True, enable_gravity_factors=True,
                                  publish_global_map=False)
+    env_bools = {
+        "PGO_LOOPS": ("enable_loop_factors", lambda v: (
+            params["pgo_backend"].update(loop_candidate_num=5 if v else 0))),
+        "PGO_GRAVITY": ("enable_gravity_factors", None),
+        "PGO_ADAPTIVE": ("enable_adaptive_covariance", None),
+        "PGO_TAKEOVER": ("inertial_takeover_en", None),
+        "PGO_DYNAMIC": ("dynamic_keyframe_en", None),
+        "PGO_MU_GRAVITY": ("enable_mu_gravity_gating", None),
+        "PGO_MU_COV": ("enable_mu_coupled_covariance", None),
+        "PGO_MU_LOOP": ("enable_mu_loop_covariance", None),
+        "PGO_MU_DYNAMIC": ("enable_mu_dynamic_keyframe", None),
+    }
+    for env_key, (param_key, hook) in env_bools.items():
+        raw = os.environ.get(env_key)
+        if raw is not None:
+            enabled = raw.strip().lower() in ("1", "true", "yes", "on")
+            params["pgo_backend"][param_key] = enabled
+            if hook is not None:
+                hook(enabled)
     return params
 
 
@@ -163,7 +182,10 @@ def run_sequence(item, args, out, state):
         def run_directory():
             if mapper.poll() is not None:
                 raise RuntimeError(f"mapper exited at startup: {mapper.returncode}")
-            match = re.search(r"Run directory: ([^\s\x1b]+)", (out / "mapper.log").read_text(errors="replace"))
+            text = re.sub(r"\x1b\[[0-9;]*m", "", (out / "mapper.log").read_text(errors="replace"))
+            match = re.search(r"event=run_created\s+directory=([^\s]+)", text)
+            if not match:
+                match = re.search(r"Run directory: ([^\s]+)", text)
             return Path(match[1]) if match else None
 
         run = wait_for(run_directory, 20, "mapper did not report a diagnostics directory")

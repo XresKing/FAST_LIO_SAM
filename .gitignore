@@ -2,10 +2,13 @@ build/
 devel/
 .cache/
 bags/
+docs/
 logs/
+slam_keynote_assets/
 
 .cache/
 .vscode/
+.claude/
 .catkin_tools/
 .catkin_workspace
 

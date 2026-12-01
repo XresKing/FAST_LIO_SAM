@@ -378,6 +378,7 @@ private:
     ros::Publisher pubPath_;
     ros::Publisher pub_degeneracy_marker_;
     ros::Publisher pub_eigen_values_;
+    ros::Publisher pub_health_status_;
 
     // PGO 全局发布器与 TF 广播器
     ros::Publisher pubPgoOdom_;
@@ -543,6 +544,7 @@ private:
     pgo::IntervalCovariance interval_covariance_;
     std::uint64_t frontend_frame_id_ = 0;
     Eigen::Matrix<double, 6, 6> P_pose_honest_ = Eigen::Matrix<double, 6, 6>::Identity();
+    Eigen::Matrix<double, 6, 6> P_pose_post_ = Eigen::Matrix<double, 6, 6>::Identity();
     degen::GravityMetrics gravity_metrics_;
     degen::TrajMetrics traj_metrics_;
     degen::Logger degeneracy_logger_;
@@ -566,12 +568,16 @@ private:
     double prev_scan_nis_stamp_ = 0.0;
     Eigen::Isometry3d prev_scan_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
     Eigen::Vector3d prev_scan_vel_odom_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d prev_scan_vel_cov_ = Eigen::Matrix3d::Zero();
     bool has_anchor_nis_ref_ = false;
     double anchor_nis_stamp_ = 0.0;
     Eigen::Isometry3d anchor_nis_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
     Eigen::Vector3d anchor_nis_vel_odom_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d anchor_vel_cov_ = Eigen::Matrix3d::Zero();
+    int post_reset_warmup_remaining_ = 0;
     void evaluateNisAndUpdateQuarantine(double stamp);
     void applyPendingBackendReset();
+    double pending_reset_first_seen_stamp_ = -1.0;
     bool has_last_keyframe_ = false;
     bool keyframe_in_flight_ = false;
     std::uint64_t pending_frame_id_ = 0;

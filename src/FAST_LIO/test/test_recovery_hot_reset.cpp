@@ -4,6 +4,8 @@
 #include <pcl/common/transforms.h>
 #include <gtest/gtest.h>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace
@@ -376,6 +378,223 @@ TEST(RecoveryHotResetTest, RecoveryRequiresConsecutiveHealthyImuNodes)
         pgo::FrontendResetCommand reset;
         EXPECT_EQ(backend.popPendingReset(reset), k == 3);
     }
+    backend.stop();
+}
+
+TEST(RecoveryHotResetTest, BranchBMultiSessionExportIdsRemainMonotonicAndUnique)
+{
+    char pattern[] = "/tmp/fastlio_branchb_export_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.diagnostics_directory = directory;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1;
+    cfg.takeover.convergence_radius_m = 0.001; // Force Branch B
+    cfg.takeover.exit_lambda_thresh = 0.03;
+    cfg.takeover.exit_min_points = 30;
+
+    {
+        PgoBackend backend(cfg);
+        backend.start();
+
+        KeyFrameData kf0;
+        kf0.stamp = 1.0;
+        kf0.frontend_frame_id = 1;
+        kf0.vel_odom = Eigen::Vector3d(1.0, 0.0, 0.0);
+        kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+        kf0.cloud_lidar = make3DRoomCloud(Eigen::Vector3d::Zero());
+        ASSERT_TRUE(backend.enqueueKeyframe(kf0));
+
+        KeyFrameData exit_kf;
+        exit_kf.stamp = 1.5;
+        exit_kf.frontend_frame_id = 2;
+        exit_kf.quarantined = true;
+        exit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(500.0, 0.0, 0.0);
+        exit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+        exit_kf.cloud_lidar = make3DRoomCloud(Eigen::Vector3d(-2.0, 0.0, 0.0));
+        for(int i = 0; i <= 50; ++i)
+        {
+            exit_kf.raw_imu_interval.push_back(
+                {1.0 + 0.01 * i, Eigen::Vector3d(0.0, 0.0, G_m_s2), Eigen::Vector3d::Zero()});
+        }
+        ASSERT_TRUE(backend.enqueueKeyframe(exit_kf));
+
+        pgo::FrontendResetCommand cmd;
+        for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd); ++iter)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_EQ(cmd.branch, pgo::RecoveryBranch::BranchBNewSession);
+        backend.acknowledgeFrontendReset(cmd.session_id);
+
+        KeyFrameData kf_s1;
+        kf_s1.stamp = 2.0;
+        kf_s1.frontend_frame_id = 3;
+        kf_s1.odom_pose_lidar = cmd.map_T_lidar;
+        kf_s1.odom_pose_lidar.translation().x() += 0.5;
+        kf_s1.gravity_odom = cmd.gravity_map;
+        kf_s1.cloud_lidar = make3DRoomCloud();
+        ASSERT_TRUE(backend.enqueueKeyframe(kf_s1));
+        backend.stop();
+    }
+
+    // Verify keyframes.csv has 4 unique monotonic IDs (0, 1, 2, 3) and pgo_final.csv matches
+    std::ifstream kf_in(directory + "/keyframes.csv");
+    std::string line;
+    std::getline(kf_in, line);
+    std::vector<std::string> ids;
+    while(std::getline(kf_in, line))
+    {
+        ids.push_back(line.substr(line.find(',') + 1, line.find(',', line.find(',') + 1) - line.find(',') - 1));
+    }
+    ASSERT_EQ(ids.size(), 4u);
+    EXPECT_EQ(ids[0], "0");
+    EXPECT_EQ(ids[1], "1");
+    EXPECT_EQ(ids[2], "2");
+    EXPECT_EQ(ids[3], "3");
+
+    std::ifstream final_in(directory + "/pgo_final.csv");
+    std::getline(final_in, line);
+    std::getline(final_in, line);
+    EXPECT_NE(line.find(",4,4,"), std::string::npos);
+    std::filesystem::remove_all(directory);
+}
+
+TEST(RecoveryHotResetTest, InvertedGravityStitchRestoresSessionGravityForSubsequentBranchB)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.gicp_voxel_leaf = 0.25;
+    cfg.icp_min_inliers = 30;
+    cfg.icp_min_inlier_ratio = 0.3;
+    cfg.icp_max_correspondence = 1.5;
+    cfg.icp_fitness_threshold = 0.25;
+    cfg.enable_gravity_factors = true;
+    cfg.gravity_consensus_frames = 1;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1;
+    cfg.takeover.convergence_radius_m = 0.001;
+    cfg.takeover.exit_lambda_thresh = 0.03;
+    cfg.takeover.vel_prior_sigma = 0.05;
+    PgoBackend backend(cfg);
+    backend.start();
+
+    // Session 0 uses +Z-down map coordinates (e.g., inverted IMU mount).
+    const Eigen::Matrix3d R_flip_x =
+        Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitX()).toRotationMatrix();
+
+    KeyFrameData s0_kf0;
+    s0_kf0.stamp = 0.0;
+    s0_kf0.frontend_frame_id = 0;
+    s0_kf0.odom_pose_lidar.linear() = R_flip_x;
+    s0_kf0.imu_T_lidar.linear() = R_flip_x;
+    s0_kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+    s0_kf0.gravity.valid = true;
+    s0_kf0.gravity.frame_id = 0;
+    s0_kf0.gravity.stamp = 0.0;
+    s0_kf0.gravity.samples = 10;
+    s0_kf0.gravity.first_imu_stamp = -0.05;
+    s0_kf0.gravity.last_imu_stamp = -0.005;
+    s0_kf0.gravity.acc_norm_mean = G_m_s2;
+    s0_kf0.gravity.acc_norm_std = 0.01;
+    s0_kf0.gravity.gyr_norm_max = 0.01;
+    // Specific force up in Session-0 LiDAR frame is (0, 0, +g) because LiDAR Z is +Z-up while map Z is down.
+    s0_kf0.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+    s0_kf0.cloud_lidar = make3DRoomCloud();
+    ASSERT_TRUE(backend.enqueueKeyframe(s0_kf0));
+
+    // Trigger Branch B -> Session 1 (aligned to +Z-up with gravity_reference = (0,0,-1)).
+    KeyFrameData q1;
+    q1.stamp = 1.0;
+    q1.frontend_frame_id = 1;
+    q1.quarantined = true;
+    q1.odom_pose_lidar = s0_kf0.odom_pose_lidar;
+    q1.imu_T_lidar.linear() = R_flip_x;
+    q1.vel_odom = Eigen::Vector3d(6.0, 0.0, 0.0);
+    q1.gravity_odom = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+    q1.cloud_lidar = make3DRoomCloud();
+    for(int i = 0; i <= 100; ++i)
+    {
+        q1.raw_imu_interval.push_back(
+            {0.01 * i, Eigen::Vector3d(0.0, 0.0, -G_m_s2), Eigen::Vector3d::Zero()});
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(q1));
+
+    pgo::FrontendResetCommand cmd1;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd1); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(cmd1.branch, pgo::RecoveryBranch::BranchBNewSession);
+    EXPECT_GT(cmd1.map_T_lidar.linear()(2, 2), 0.9);
+    backend.acknowledgeFrontendReset(cmd1.session_id);
+
+    // Add one healthy keyframe in Session 1, then wait for automatic stitch & merge back into Session 0.
+    KeyFrameData s1_kf1;
+    s1_kf1.stamp = 2.0;
+    s1_kf1.frontend_frame_id = 3;
+    s1_kf1.odom_pose_lidar = cmd1.map_T_lidar;
+    s1_kf1.imu_T_lidar.linear() = R_flip_x;
+    s1_kf1.odom_pose_lidar.translation().x() += 1.0;
+    s1_kf1.gravity_odom = cmd1.gravity_map;
+    s1_kf1.gravity.valid = true;
+    s1_kf1.gravity.frame_id = 3;
+    s1_kf1.gravity.stamp = 2.0;
+    s1_kf1.gravity.samples = 10;
+    s1_kf1.gravity.first_imu_stamp = 1.95;
+    s1_kf1.gravity.last_imu_stamp = 1.995;
+    s1_kf1.gravity.acc_norm_mean = G_m_s2;
+    s1_kf1.gravity.acc_norm_std = 0.01;
+    s1_kf1.gravity.gyr_norm_max = 0.01;
+    s1_kf1.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+    s1_kf1.cloud_lidar = make3DRoomCloud();
+    ASSERT_TRUE(backend.enqueueKeyframe(s1_kf1));
+    for(int iter = 0; iter < 100 && backend.archivedSessionCount() > 0; ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if(backend.archivedSessionCount() > 0)
+    {
+        Eigen::Isometry3d init_a_from_b = Eigen::Isometry3d::Identity();
+        init_a_from_b.linear() = R_flip_x;
+        std::vector<Eigen::Isometry3d> stitched;
+        ASSERT_TRUE(backend.tryCrossSessionStitch(0, 0, 1, init_a_from_b, &stitched, true));
+    }
+    EXPECT_EQ(backend.currentSessionId(), 0u);
+    EXPECT_EQ(backend.archivedSessionCount(), 0u);
+
+    // Now trigger a SECOND Branch B reset from stitched Session 0; LiDAR orientation in Session 2
+    // must remain upright (+Z_L up -> R(2,2) > 0.9), not inverted by stale Session 1 gravity.
+    KeyFrameData q2;
+    q2.stamp = 3.0;
+    q2.frontend_frame_id = 4;
+    q2.quarantined = true;
+    q2.odom_pose_lidar = s1_kf1.odom_pose_lidar;
+    q2.imu_T_lidar.linear() = R_flip_x;
+    q2.vel_odom = Eigen::Vector3d(6.0, 0.0, 0.0);
+    q2.gravity_odom = cmd1.gravity_map;
+    q2.cloud_lidar = make3DRoomCloud();
+    for(int i = 0; i <= 100; ++i)
+    {
+        q2.raw_imu_interval.push_back(
+            {2.0 + 0.01 * i, Eigen::Vector3d(0.0, 0.0, -G_m_s2), Eigen::Vector3d::Zero()});
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(q2));
+
+    pgo::FrontendResetCommand cmd2;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd2); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(cmd2.branch, pgo::RecoveryBranch::BranchBNewSession);
+    EXPECT_GT(cmd2.map_T_lidar.linear()(2, 2), 0.9);
+    EXPECT_NEAR(cmd2.gravity_map.z(), -G_m_s2, 1e-9);
     backend.stop();
 }
 

@@ -76,6 +76,15 @@ struct TakeoverConfig
     double exit_lambda_thresh = 0.03;  // Normal-matrix min eigenvalue for clean exit scan
     double cauchy_kernel_c = 0.5;      // Cauchy robust kernel width for Branch A
     int recovery_submap_keyframes = 12;
+    // M3/M4 mu-driven subspace & starvation early warning
+    bool use_mu_subspace = false;
+    double mu_thresh = 0.30;
+    bool enable_mu_starvation_guard = false;
+    double mu_starvation_thresh = 0.25;
+    int mu_starvation_max_matches = 60;
+    int exit_min_points = 30;
+    double max_reset_defer_sec = 0.5;
+    int post_reset_warmup_scans = 0;
 };
 
 enum class RecoveryBranch
@@ -106,6 +115,8 @@ struct SubspaceNisResult
     double chi2_threshold = 0.0;
     double gamma_full6 = 0.0;
     bool match_collapsed = false;
+    bool mu_starved = false;
+    double mu_min = 1.0;
 };
 
 // Debounce statistical alarms; actual loss of matches remains immediate.

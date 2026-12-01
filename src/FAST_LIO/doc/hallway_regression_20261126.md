@@ -66,7 +66,7 @@ cb fast_lio -j1 --no-status --catkin-make-args tests
 python3 -m unittest discover -s /home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/test -p 'test_*.py'
 ```
 
-All **48 C++ GTest cases** and **36 Python tests** passed on the final sources.
+All **48 C++ GTest cases** (at the time of that regression; expanded to **64 C++ GTest cases** in v0.3.0) and **36 Python tests** passed on the final sources.
 The relevant regressions cover bracketed scan-end integration, rejected-frame retry
 without graph pollution, consecutive recovery observations, anchor expiry/debounce,
 noise-independent geometric distance, minimum node interval, nonzero loop seeds,

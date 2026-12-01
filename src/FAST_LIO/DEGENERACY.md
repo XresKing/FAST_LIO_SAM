@@ -237,7 +237,70 @@ cd src/FAST_LIO/tools
 
 ---
 
+## 单次运行诊断日志（前端与 PGO）
+
+`degeneracy_aware_feature/diagnostics_en: true` 同时开启前端和 PGO 日志，不创建新日志类。
+默认每次启动创建独立目录：
+`/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/Log/run_<wall_us>_<pid>_<suffix>/`。
+启动终端会打印 `[diagnostics] Run directory:`。旧的顶层 `degeneracy_log.csv` 不会被默认覆盖。
+如显式设置 `path_to_logs`，前端 CSV 仍写入指定路径并覆盖该文件，PGO 日志仍在独立目录；
+`run_info.txt` 会记录前端 CSV 的实际路径。诊断关闭时不创建这些新文件。
+
+| 文件 | 内容与关联方式 |
+|---|---|
+| `run_info.txt` | 单次运行标识、加载参数（含 launch 覆盖）、实际生效的关键参数及坐标/单位约定 |
+| `degeneracy_log.csv` | 原列顺序保留，末尾追加 `frame_id`、有效标记、`odom_imu_*`、`odom_lidar_*`、`imu_T_lidar_*` 完整位姿 |
+| `keyframes.csv` | 后端接受处理的关键帧 ID、前端 frame ID、扫描结束时间、原始 LiDAR 位姿、外参、区间协方差采样信息 |
+| `pose_factors.csv` | 实际添加的先验、里程计、回环因子；批次、全局因子序号、相对测量、完整 6×6 协方差及噪声状态 |
+| `loop_candidates.csv` | 每个实际尝试配准的候选，初值、结果、质量、首个失败门限、verified/selected/inserted 分开记录 |
+| `gravity.csv` | 每关键帧重力门控结果、有效性和采样时间、统计量、校正后 LiDAR 加速度、观测/参考方向、sigma |
+| `factor_residuals.csv` | 每批优化前后所有有效因子的原始残差和白化残差平方范数；以因子序号或重力因子的关键帧 ID 关联 |
+| `optimization_batches.csv` | 每个成功批次的节点数、因子数、候选数、已验证回环数，以及 `map_T_odom` |
+| `optimized_poses.csv` | 每个成功批次的**全部历史节点**优化位姿，按 batch/id/frame_id/t 关联 |
+| `pgo_publications.csv` | 实际发布的历史路径/地图对应批次、ROS 时间戳、地图开关和点数；前端可能跳过中间批次发布 |
+| `pgo_final.csv` | 正常 stop 排空队列后的最后成功批次和计数，最后历史轨迹取该批次 |
+| `pgo_errors.txt` | 仅后端处理异常时生成；存在时先检查批次是否完整，不能只看最后节点计数 |
+
+位姿一律为 `T_parent_child`，平移单位 m，四元数顺序 `qx,qy,qz,qw`。
+`odom=camera_init`，前端 body 是 IMU，PGO 节点是 LiDAR，PGO 全局系为 map。
+相对测量是 `T_from_to`；回环是 `T_target_source`，即把当前 source 点变换到历史 target 系。
+因子协方差按行保存，切空间顺序 `[rx,ry,rz,tx,ty,tz]`，旋转 rad、平移 m。
+`noise_status=adaptive` 表示自适应协方差路径成功，可能恰好等于基线；其他值说明关闭或回退。
+重力因子为二维 Unit3 残差，未使用的 `e2..e5` 写 NaN；白化残差平方范数是 GTSAM 因子代价的两倍。
+优化前残差使用上一批历史估计和本批新节点初值，优化后使用本批完整估计。
+`verified` 仅表示通过配准门限，`selected` 表示本帧最佳候选，只有 `inserted=1` 才实际添加回环边。
+候选日志不枚举被距离、时间或 ID 间隔预筛掉的全部历史节点；预筛门限保存于运行配置。
+
+`att_res_valid=quiet`，非 quiet 帧的旧 `att_res_*` 不作为新观测。
+`z_grav` 与前端位置/重力估计同源，仅用于相关诊断。弱旋转轴需结合记录的姿态转换后判断，
+不能把 IMU x 轴最弱直接称为 pitch 退化。已知场景地面水平可作为离线判据，但本次日志不增加平地约束。
+
+逐帧日志每 20 行 flush；PGO 每批 flush，关闭时补 flush。打开或写入失败会报错并停用对应输出，
+不把日志 I/O 失败当作估计失败。历史位姿和因子残差的数据量随关键帧数平方增长，
+它们用于这次诊断；仅在关键帧优化时处理，不额外保存点云，也不逐帧构建另一份地图。
+实际实时开销仍需由手动跑包确认。强制 kill/断电可能缺少完成标记或最后一段缓冲数据。
+
+跑包后保留整个运行目录。结束 bag 播放后，等 PGO 处理完，再正常停止 mapper，确认有 `pgo_final.csv`。
+已有的前端地图输出为 `/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/PCD/scans.pcd`，
+它在 camera_init 系，下一次运行可能覆盖，需与本次日志一起归档。
+优化地图继续复用 `/pgo/map`：如需分析墙面/顶面形变，在 mapper 还存活且最后地图已发布时保存该话题的最后一条消息，
+或自行录制 `/pgo/map` 与 `/pgo/path`；不要为这次诊断在代码里重复保存所有地图快照。
+用 `pgo_publications.csv` 的时间戳关联地图与批次；`/pgo/odometry` 是当前前端乘最新变换，不能替代历史优化结果。
+
+离线读前端 CSV 的例子（将运行目录替换为实际输出）：
+
+```bash
+python3 /home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/tools/analyze_degeneracy.py \
+  /home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/Log/run_<wall_us>_<pid>_<suffix>/degeneracy_log.csv --no-plot
+```
+
 ## 五、跑法
+
+离线因子图对照单独放在 `tools/offline_pgo/`，使用方法见
+[offline_pgo/README.md](tools/offline_pgo/README.md)。它只读取诊断 CSV，
+先逐批复现，再比较继续优化、关闭重力和调整已有重力权重；
+测试在 `test/test_offline_pgo_analysis.py`，实验结果放在对应运行目录的独立子目录。
+这些工具不进入主体算法、不运行 bag，也不读写 PCD。
 
 ```bash
 cd ~/SLAM/fastlio_ws && cb fast_lio

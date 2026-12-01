@@ -76,7 +76,7 @@ TEST(PgoCovariance, InvalidMatchesAreConservativeAndStaleIntervalsFallback)
     auto sample = geometry(1.0, 1);
     sample.valid = false;
     interval.add(sample, 1.0, 1, config);
-    auto expected = config.max_inflation * pgo::baselineCovariance(config);
+    const pgo::Matrix6 expected = (config.max_inflation * pgo::baselineCovariance(config)).eval();
     EXPECT_TRUE(pgo::odomCovariance(interval, 1.0, 1, Eigen::Matrix3d::Identity(),
                                    Eigen::Isometry3d::Identity(), config).isApprox(expected));
     EXPECT_EQ(interval.invalid_samples, 1u);
@@ -412,6 +412,164 @@ TEST(PgoDiagnostics, VerifiedLoopMeasurementAndActualNoise)
     for(int r = 0; r < 6; ++r)
         for(int c = 0; c < 6; ++c)
             EXPECT_NEAR(std::stod(factors.back()[13 + r * 6 + c]), r == c ? sigma * sigma : 0.0, 1e-12);
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoCovariance, MuCoupledCovariancePreservesCrossCouplingAndBounds)
+{
+    pgo::CovarianceConfig config;
+    config.enabled = true;
+    config.use_mu_coupled_covariance = true;
+    config.mu_cov_floor = 0.5;
+    config.max_inflation = 25.0;
+
+    pgo::GeometrySnapshot g = geometry(1.0, 1);
+    g.mu_valid = true;
+    // Construct a coupled generalized eigenmode mixing x-translation (idx 0) and pitch (idx 4)
+    Eigen::Matrix<double, 6, 1> v_coupled = Eigen::Matrix<double, 6, 1>::Zero();
+    v_coupled(0) = 0.05;
+    v_coupled(4) = 0.01;
+    pgo::Matrix6 V = pgo::Matrix6::Identity();
+    V.col(0) = v_coupled;
+    g.V_mu = V;
+    g.A_prior_imu = pgo::Matrix6::Identity();
+    g.mu << 0.05, 1.0, 1.0, 1.0, 1.0, 1.0;
+
+    pgo::IntervalCovariance interval;
+    interval.add(g, 1.0, 1, config);
+    const pgo::Matrix6 cov = pgo::odomCovariance(
+        interval, 1.0, 1, Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity(), config);
+    // Cross-covariance between translation x (row 3 in LiDAR tangent) and pitch (row 1) must be non-zero
+    EXPECT_GT(std::abs(cov(3, 1)), 1e-6);
+
+    const Eigen::Matrix<double, 6, 1> sigma = pgo::baselineCovariance(config).diagonal().cwiseSqrt();
+    const pgo::Matrix6 norm = sigma.cwiseInverse().asDiagonal() * cov * sigma.cwiseInverse().asDiagonal();
+    Eigen::SelfAdjointEigenSolver<pgo::Matrix6> es(0.5 * (norm + norm.transpose()));
+    ASSERT_EQ(es.info(), Eigen::Success);
+    EXPECT_GE(es.eigenvalues().minCoeff(), 1.0 - 1e-6);
+    EXPECT_LE(es.eigenvalues().maxCoeff(), config.max_inflation + 1e-6);
+}
+
+TEST(PgoCovariance, DirectionalMuAndAttitudeSubspaceMinMuMatchRayleighQuotient)
+{
+    pgo::GeometrySnapshot g = geometry(1.0, 1);
+    g.mu_valid = true;
+    g.A_prior_imu = pgo::Matrix6::Identity();
+    g.information_imu = pgo::Matrix6::Zero();
+    // Strong yaw (rot z, idx 5) and translation, weak pitch (rot y, idx 4)
+    g.information_imu.diagonal() << 10.0, 10.0, 10.0, 4.0, 0.2, 8.0;
+
+    Eigen::Matrix<double, 6, 1> pitch_dir = Eigen::Matrix<double, 6, 1>::Zero();
+    pitch_dir(4) = 1.0;
+    EXPECT_NEAR(pgo::computeDirectionalMu(g, pitch_dir), 0.2, 1e-12);
+
+    const double mu_rp = pgo::computeAttitudeSubspaceMinMu(g, Eigen::Vector3d::UnitZ());
+    EXPECT_NEAR(mu_rp, 0.2, 1e-12);
+}
+
+TEST(PgoDiagnostics, GravityConsensusAndDirectionalMuModulation)
+{
+    char pattern[] = "/tmp/fastlio_mu_gravity_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 2.0;
+    config.gravity_consensus_frames = 3;
+    config.gravity_consensus_max_spread_deg = 1.5;
+    config.gravity_max_att_res_deg = 5.0;
+    config.diagnostics_directory = directory;
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int i = 0; i < 4; ++i)
+        {
+            auto kf = keyframe(1.0 + i, 0.002 * i);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i == 3 ? 10.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 5u);
+    // Frames 0, 1 build consensus (not initialized yet -> inserted=0)
+    EXPECT_EQ(gravity[1][4], "0");
+    EXPECT_EQ(gravity[2][4], "0");
+    // Frame 2 completes 3-frame consensus with mu_att=0.1 <= 2.0 -> inserted=1
+    EXPECT_EQ(gravity[3][4], "1");
+    // Frame 3 has strong LiDAR attitude observability (mu_att=10.0 > 2.0) -> skipped!
+    EXPECT_EQ(gravity[4][4], "0");
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoDiagnostics, LoopHessianAnisotropicCovarianceAndMuGating)
+{
+    char pattern[] = "/tmp/fastlio_mu_loop_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_loop_factors = true;
+    config.enable_mu_loop_covariance = true;
+    config.loop_mu_min_thresh = 0.02;
+    config.loop_sigma_min = 0.05;
+    config.loop_sigma_max = 1.0;
+    config.diagnostics_directory = directory;
+    config.loop_min_index_gap = 1;
+    config.loop_min_time_gap = 0.0;
+    config.loop_submap_half_width = 0;
+    config.keyframe_voxel_leaf = 0.0;
+    config.gicp_voxel_leaf = 0.05;
+    config.icp_min_inliers = 100;
+
+    auto first = keyframe(1.0, 0.0);
+    first.odom_pose_lidar.setIdentity();
+    for(int a = -12; a <= 12; ++a)
+        for(int b = -12; b <= 12; ++b)
+            for(int plane = 0; plane < 3; ++plane)
+            {
+                PointType point{};
+                const float u = a * 0.13f + b * 0.003f;
+                const float v = b * 0.11f + a * 0.002f;
+                point.x = plane == 0 ? 2.0f : u;
+                point.y = plane == 1 ? 2.5f : v;
+                point.z = plane == 2 ? -1.5f : (plane == 0 ? u : v);
+                first.cloud_lidar->push_back(point);
+            }
+    auto second = first;
+    second.stamp = 2.0;
+    second.frontend_frame_id = 2;
+    second.odom_pose_lidar.translation() << 0.8, -0.3, 0.5;
+    {
+        PgoBackend backend(config);
+        backend.start();
+        ASSERT_TRUE(backend.enqueueKeyframe(first));
+        ASSERT_TRUE(backend.enqueueKeyframe(second));
+        backend.stop();
+        PgoSnapshot snapshot;
+        ASSERT_TRUE(backend.getSnapShot(snapshot));
+        ASSERT_EQ(snapshot.loop_constraints.size(), 1u);
+        EXPECT_TRUE(snapshot.loop_constraints.front().hessian_valid);
+        EXPECT_GT(snapshot.loop_constraints.front().mu_loop_min, 0.02);
+    }
+    const auto factors = readCsv(directory + "/pose_factors.csv");
+    ASSERT_EQ(factors.size(), 4u);
+    EXPECT_EQ(factors.back()[2], "loop");
+    EXPECT_EQ(factors.back()[5], "mu_hessian");
     std::filesystem::remove_all(directory);
 }
 }

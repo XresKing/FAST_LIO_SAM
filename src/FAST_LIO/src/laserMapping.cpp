@@ -269,6 +269,17 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       dynamic_keyframe_gate_.config.anchor_cooldown_sec, 0.50);
     nh_.param<double>("pgo_backend/merge_cooldown_sec",
                       dynamic_keyframe_gate_.config.merge_cooldown_sec, 0.50);
+    nh_.param<bool>("pgo_backend/normalize_by_effective_points",
+                    dynamic_keyframe_gate_.config.normalize_by_effective_points, false);
+    nh_.param<bool>("pgo_backend/use_mu_dynamic_keyframe",
+                    dynamic_keyframe_gate_.config.use_mu_regime, false);
+    nh_.param<double>("pgo_backend/mu_degen_thresh",
+                      dynamic_keyframe_gate_.config.mu_degen_thresh,
+                      degeneracy_params_.mu_thresh);
+    nh_.param<double>("pgo_backend/mu_grad_enter_thresh",
+                      dynamic_keyframe_gate_.config.mu_grad_enter_thresh, 1.0);
+    nh_.param<double>("pgo_backend/mu_grad_exit_thresh",
+                      dynamic_keyframe_gate_.config.mu_grad_exit_thresh, 1.0);
     dynamic_keyframe_gate_.config.max_time_interval = pgo_config_.keyframe_max_interval;
     nh_.param<double>("pgo_backend/keyframe_min_interval", dynamic_keyframe_gate_.config.min_time_interval, 0.3);
     dynamic_keyframe_gate_.config.laser_point_cov = LASER_POINT_COV;
@@ -323,6 +334,10 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.odom_covariance.max_inflation, 25.0);
     nh_.param<bool>("pgo_backend/enable_adaptive_covariance",
                     pgo_config_.odom_covariance.enabled, false);
+    nh_.param<bool>("pgo_backend/enable_mu_coupled_covariance",
+                    pgo_config_.odom_covariance.use_mu_coupled_covariance, false);
+    nh_.param<double>("pgo_backend/odom_degeneracy_mu_floor",
+                      pgo_config_.odom_covariance.mu_cov_floor, 0.5);
     nh_.param<double>("pgo_backend/odom_rotation_sigma",
                       pgo_config_.odom_covariance.rotation_sigma, 0.01);
     nh_.param<double>("pgo_backend/odom_translation_sigma",
@@ -335,6 +350,36 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.gravity_max_acc_std, 0.25);
     nh_.param<double>("pgo_backend/gravity_max_gyr_norm",
                       pgo_config_.gravity_max_gyr_norm, 0.15);
+    nh_.param<bool>("pgo_backend/enable_mu_gravity_gating",
+                    pgo_config_.enable_mu_gravity_gating, false);
+    nh_.param<double>("pgo_backend/gravity_mu_thresh",
+                      pgo_config_.gravity_mu_thresh, 1.0);
+    nh_.param<double>("pgo_backend/gravity_mu_hard_cutoff",
+                      pgo_config_.gravity_mu_hard_cutoff, 0.0);
+    nh_.param<int>("pgo_backend/gravity_consensus_frames",
+                   pgo_config_.gravity_consensus_frames, 1);
+    nh_.param<double>("pgo_backend/gravity_consensus_max_spread_deg",
+                      pgo_config_.gravity_consensus_max_spread_deg, 1.5);
+    nh_.param<double>("pgo_backend/gravity_max_att_res_deg",
+                      pgo_config_.gravity_max_att_res_deg, 0.0);
+    nh_.param<bool>("pgo_backend/enable_mu_loop_covariance",
+                    pgo_config_.enable_mu_loop_covariance, false);
+    nh_.param<double>("pgo_backend/loop_mu_min_thresh",
+                      pgo_config_.loop_mu_min_thresh, 0.02);
+    nh_.param<double>("pgo_backend/loop_cauchy_kernel_c",
+                      pgo_config_.loop_cauchy_kernel_c, 0.5);
+    nh_.param<double>("pgo_backend/loop_sigma_min",
+                      pgo_config_.loop_sigma_min, 0.05);
+    nh_.param<double>("pgo_backend/loop_sigma_max",
+                      pgo_config_.loop_sigma_max, 1.0);
+    nh_.param<bool>("pgo_backend/enable_scan_context_loop",
+                    pgo_config_.enable_scan_context_loop, false);
+    nh_.param<double>("pgo_backend/scan_context_dist_thresh",
+                      pgo_config_.scan_context_dist_thresh, 0.35);
+    nh_.param<double>("pgo_backend/cross_session_stitch_cooldown_sec",
+                      pgo_config_.cross_session_stitch_cooldown_sec, 0.0);
+    nh_.param<int>("pgo_backend/cross_session_max_attempts",
+                   pgo_config_.cross_session_max_attempts, 0);
     nh_.param<bool>("pgo_backend/inertial_takeover_en",
                     pgo_config_.takeover.enabled, false);
     nh_.param<int>("pgo_backend/takeover_min_healthy_matches",
@@ -350,6 +395,22 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                    pgo_config_.takeover.recovery_submap_keyframes, 12);
     nh_.param<double>("pgo_backend/takeover_vel_prior_sigma",
                       pgo_config_.takeover.vel_prior_sigma, 0.10);
+    nh_.param<bool>("pgo_backend/takeover_use_mu_subspace",
+                    pgo_config_.takeover.use_mu_subspace, false);
+    nh_.param<double>("pgo_backend/takeover_mu_thresh",
+                      pgo_config_.takeover.mu_thresh, degeneracy_params_.mu_thresh);
+    nh_.param<bool>("pgo_backend/takeover_enable_mu_starvation_guard",
+                    pgo_config_.takeover.enable_mu_starvation_guard, false);
+    nh_.param<double>("pgo_backend/takeover_mu_starvation_thresh",
+                      pgo_config_.takeover.mu_starvation_thresh, 0.25);
+    nh_.param<int>("pgo_backend/takeover_mu_starvation_max_matches",
+                   pgo_config_.takeover.mu_starvation_max_matches, 60);
+    nh_.param<int>("pgo_backend/takeover_exit_min_points",
+                   pgo_config_.takeover.exit_min_points, 30);
+    nh_.param<double>("pgo_backend/takeover_max_reset_defer_sec",
+                      pgo_config_.takeover.max_reset_defer_sec, 0.5);
+    nh_.param<int>("pgo_backend/takeover_post_reset_warmup_scans",
+                   pgo_config_.takeover.post_reset_warmup_scans, 0);
     pgo_config_.takeover.lambda_thresh_trans = degeneracy_params_.lambda_thresh_trans;
     pgo_config_.takeover.lambda_thresh_rot = degeneracy_params_.lambda_thresh_rot;
     pgo_config_.takeover.acc_cov = acc_cov_;
@@ -601,6 +662,8 @@ void LaserMapper::initializeSubscribersAndPublishers(ros::NodeHandle& nh)
         "/fast_lio/degeneracy_direction", 100);
     pub_eigen_values_ =
         nh_.advertise<std_msgs::Float32MultiArray>("/fast_lio/eigenvalues", 100);
+    pub_health_status_ =
+        nh_.advertise<std_msgs::Float32MultiArray>("/fast_lio/health_status", 100);
     if(pgo_config_.enabled)
     {
         pubPgoOdom_ = nh.advertise<nav_msgs::Odometry>("/pgo/odometry", 100);
@@ -1156,14 +1219,28 @@ void LaserMapper::publishOdometry(const ros::Publisher& pubOdomAftMapped_)
         lidar_end_time_); // ros::Time().fromSec(lidar_end_time);
     setPoseStamp(odomAftMapped_.pose);
     auto P = kf_.get_P();
+    const bool degraded_or_isolated =
+        nis_quarantine_active_ || map_write_gate_.blocks(map_write_mode_);
     for(int i = 0; i < 6; i++)
     {
         for(int j = 0; j < 6; ++j)
         {
-            odomAftMapped_.pose.covariance[i * 6 + j] = P(i, j);
+            odomAftMapped_.pose.covariance[i * 6 + j] =
+                (degraded_or_isolated && i == j) ? std::max(P(i, j), 1e3) : P(i, j);
         }
     }
     pubOdomAftMapped_.publish(odomAftMapped_);
+    if(pub_health_status_.getNumSubscribers() > 0)
+    {
+        std_msgs::Float32MultiArray health_msg;
+        health_msg.data.resize(5);
+        health_msg.data[0] = static_cast<float>(lidar_end_time_);
+        health_msg.data[1] = nis_quarantine_active_ ? 1.0f : 0.0f;
+        health_msg.data[2] = static_cast<float>(map_write_gate_.state());
+        health_msg.data[3] = geometry_metrics_.mu_valid ? static_cast<float>(geometry_metrics_.mu[0]) : -1.0f;
+        health_msg.data[4] = static_cast<float>(effct_feat_num_);
+        pub_health_status_.publish(health_msg);
+    }
 
     tf::Transform transform;
     tf::Quaternion q;
@@ -1335,7 +1412,12 @@ void LaserMapper::hShareModel(
   */
     const bool legacy_geometry = degeneracy_params_.diagnostics_en ||
         degeneracy_params_.degeneracy_aware_subspace_projection ||
-        (pgo_config_.enabled && pgo_config_.odom_covariance.enabled);
+        (pgo_config_.enabled &&
+         (pgo_config_.odom_covariance.enabled ||
+          pgo_config_.enable_mu_gravity_gating ||
+          pgo_config_.takeover.use_mu_subspace ||
+          pgo_config_.takeover.enable_mu_starvation_guard ||
+          dynamic_keyframe_gate_.config.use_mu_regime));
     const bool need_geometry_snapshot = pgo_config_.enabled &&
         (weak_direction_keyframes_.enabled ||
          dynamic_keyframe_gate_.config.enabled ||
@@ -1447,6 +1529,13 @@ void LaserMapper::hShareModel(
         geometry_metrics_.V = V;
         geometry_metrics_.Lambda_body = A_meas;
         Eigen::Map<Eigen::Matrix<double, 6, 1>>(geometry_metrics_.mu) = mu;
+        if(gsae.info() == Eigen::Success && mu.allFinite() && V.allFinite() && A_prior.allFinite())
+        {
+            geometry_snapshot_.mu_valid = true;
+            geometry_snapshot_.mu = mu;
+            geometry_snapshot_.V_mu = V;
+            geometry_snapshot_.A_prior_imu = A_prior;
+        }
 
         // 收紧先验用的相似变换在这里算好：R_wi 用的是本帧的姿态，
         // main 里只负责套用，不必再重建一次基。
@@ -1691,6 +1780,12 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
 {
     const Eigen::Isometry3d current_pose = getCurrentOdomLidarPose();
     const Eigen::Vector3d current_vel(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    Eigen::Matrix3d current_vel_cov = kf_.get_P().block<3, 3>(12, 12);
+    current_vel_cov = 0.5 * (current_vel_cov + current_vel_cov.transpose());
+    if(!current_vel_cov.allFinite())
+    {
+        current_vel_cov.setZero();
+    }
 
     if(!pgo_config_.takeover.enabled)
     {
@@ -1698,10 +1793,12 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         prev_scan_nis_stamp_ = stamp;
         prev_scan_odom_pose_lidar_ = current_pose;
         prev_scan_vel_odom_ = current_vel;
+        prev_scan_vel_cov_ = current_vel_cov;
         has_anchor_nis_ref_ = true;
         anchor_nis_stamp_ = stamp;
         anchor_nis_odom_pose_lidar_ = current_pose;
         anchor_nis_vel_odom_ = current_vel;
+        anchor_vel_cov_ = current_vel_cov;
         return;
     }
 
@@ -1712,6 +1809,41 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
 
     if(!p_imu_ -> initialized() || !has_last_keyframe_)
     {
+        return;
+    }
+    if(post_reset_warmup_remaining_ > 0)
+    {
+        --post_reset_warmup_remaining_;
+        if(effct_feat_num_ < pgo_config_.takeover.min_healthy_matches)
+        {
+            if(nis_evidence_.observe(true, false))
+            {
+                nis_quarantine_active_ = true;
+                const auto& safe = dynamic_keyframe_gate_.safeBias();
+                quarantine_safe_bg_ = safe.valid
+                    ? safe.bg
+                    : Eigen::Vector3d(state_point_.bg[0], state_point_.bg[1], state_point_.bg[2]);
+                quarantine_safe_ba_ = safe.valid
+                    ? safe.ba
+                    : Eigen::Vector3d(state_point_.ba[0], state_point_.ba[1], state_point_.ba[2]);
+                FL_WARN("TAKEOVER", "quarantine", "stamp=" << stamp << " frame=" << frontend_frame_id_ << " matches=" << effct_feat_num_);
+                return;
+            }
+        }
+        else
+        {
+            nis_evidence_.reset();
+        }
+        has_prev_scan_nis_ref_ = true;
+        prev_scan_nis_stamp_ = stamp;
+        prev_scan_odom_pose_lidar_ = current_pose;
+        prev_scan_vel_odom_ = current_vel;
+        prev_scan_vel_cov_ = current_vel_cov;
+        has_anchor_nis_ref_ = true;
+        anchor_nis_stamp_ = stamp;
+        anchor_nis_odom_pose_lidar_ = current_pose;
+        anchor_nis_vel_odom_ = current_vel;
+        anchor_vel_cov_ = current_vel_cov;
         return;
     }
     if(!has_prev_scan_nis_ref_ && effct_feat_num_ < pgo_config_.takeover.min_healthy_matches)
@@ -1735,9 +1867,22 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         grav_odom, imu_T_lidar, pgo_config_.takeover);
     const gtsam::imuBias::ConstantBias bias_hat(safe_ba, safe_bg);
 
+    const Eigen::Matrix3d R_wi = state_point_.rot.toRotationMatrix();
+    Eigen::Matrix<double, 6, 6> world_to_imu_pose = Eigen::Matrix<double, 6, 6>::Zero();
+    world_to_imu_pose.topLeftCorner<3, 3>() = R_wi.transpose();
+    world_to_imu_pose.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity();
+    const pgo::Matrix6 J_pose_to_lidar = pgo::imuToLidarJacobian(imu_T_lidar) * world_to_imu_pose;
+    pgo::Matrix6 sigma_frontend_lidar = J_pose_to_lidar * P_pose_post_ * J_pose_to_lidar.transpose();
+    sigma_frontend_lidar = 0.5 * (sigma_frontend_lidar + sigma_frontend_lidar.transpose());
+    if(!sigma_frontend_lidar.allFinite())
+    {
+        sigma_frontend_lidar.setZero();
+    }
+
     auto runNisWindow = [&](double ref_stamp,
                             const Eigen::Isometry3d& ref_pose,
                             const Eigen::Vector3d& ref_vel,
+                            const Eigen::Matrix3d& ref_vel_cov,
                             const char* window_name) -> bool
     {
         if(!(stamp > ref_stamp + 1e-4))
@@ -1745,11 +1890,8 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         const auto imu_slice = raw_sensor_window_.extractImu(ref_stamp, stamp);
         if(!pgo::hasCompleteImuInterval(imu_slice, ref_stamp, stamp))
         {
-            FL_WARN_EVERY(2.0, "TAKEOVER", "incomplete_imu", "reference_stamp=" << ref_stamp << " stamp=" << stamp);
-            nis_quarantine_active_ = true;
-            quarantine_safe_bg_ = safe_bg;
-            quarantine_safe_ba_ = safe_ba;
-            return true;
+            FL_WARN_EVERY(2.0, "TAKEOVER", "incomplete_imu_skipped", "window=" << window_name << " reference_stamp=" << ref_stamp << " stamp=" << stamp);
+            return false;
         }
         const auto pim = pgo::integrateImuInterval(
             imu_slice, ref_stamp, stamp, pim_params, bias_hat);
@@ -1761,11 +1903,21 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         const Eigen::Isometry3d delta_imu = ref_pose.inverse() * pred_pose;
         const Eigen::Isometry3d delta_front = ref_pose.inverse() * current_pose;
 
-        pgo::Matrix6 sigma_imu = pim.preintMeasCov().topLeftCorner<6, 6>();
+        pgo::Matrix6 sigma_imu = pim.preintMeasCov().topLeftCorner<6, 6>() + sigma_frontend_lidar;
         const double dt = stamp - ref_stamp;
-        sigma_imu.bottomRightCorner<3, 3>() +=
-            Eigen::Matrix3d::Identity() *
+        Eigen::Matrix3d vel_pos_cov = Eigen::Matrix3d::Identity() *
             (pgo_config_.takeover.vel_prior_sigma * pgo_config_.takeover.vel_prior_sigma * dt * dt);
+        if(pgo_config_.takeover.use_mu_subspace || pgo_config_.takeover.post_reset_warmup_scans > 0)
+        {
+            Eigen::Matrix3d state_vel_lidar =
+                ref_pose.linear().transpose() * ref_vel_cov * ref_pose.linear();
+            state_vel_lidar = 0.5 * (state_vel_lidar + state_vel_lidar.transpose());
+            if(state_vel_lidar.allFinite())
+            {
+                vel_pos_cov += state_vel_lidar * (dt * dt);
+            }
+        }
+        sigma_imu.bottomRightCorner<3, 3>() += vel_pos_cov;
 
         const auto nis = pgo::evaluateSubspaceNis(
             delta_imu, sigma_imu, delta_front,
@@ -1780,6 +1932,8 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
                             << " full6=" << nis.gamma_full6
                             << " dof=" << nis.dof
                             << " matches=" << effct_feat_num_
+                            << " mu_min=" << nis.mu_min
+                            << " mu_starved=" << nis.mu_starved
                             );
             return true;
         }
@@ -1793,8 +1947,8 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         has_anchor_nis_ref_ = false;
     }
     const bool anomaly = (has_prev_scan_nis_ref_ &&
-        runNisWindow(prev_scan_nis_stamp_, prev_scan_odom_pose_lidar_, prev_scan_vel_odom_, "step")) ||
-        (has_anchor_nis_ref_ && runNisWindow(anchor_nis_stamp_, anchor_nis_odom_pose_lidar_, anchor_nis_vel_odom_, "anchor"));
+        runNisWindow(prev_scan_nis_stamp_, prev_scan_odom_pose_lidar_, prev_scan_vel_odom_, prev_scan_vel_cov_, "step")) ||
+        (has_anchor_nis_ref_ && runNisWindow(anchor_nis_stamp_, anchor_nis_odom_pose_lidar_, anchor_nis_vel_odom_, anchor_vel_cov_, "anchor"));
     if(anomaly)
     {
         if(nis_evidence_.observe(true, effct_feat_num_ < pgo_config_.takeover.min_healthy_matches))
@@ -1813,6 +1967,7 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
     prev_scan_nis_stamp_ = stamp;
     prev_scan_odom_pose_lidar_ = current_pose;
     prev_scan_vel_odom_ = current_vel;
+    prev_scan_vel_cov_ = current_vel_cov;
 
     const bool refresh_anchor = !has_anchor_nis_ref_ ||
         ((stamp - anchor_nis_stamp_) >= 0.8 && !dynamic_keyframe_gate_.inDegenerateRegime());
@@ -1822,6 +1977,7 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
         anchor_nis_stamp_ = stamp;
         anchor_nis_odom_pose_lidar_ = current_pose;
         anchor_nis_vel_odom_ = current_vel;
+        anchor_vel_cov_ = current_vel_cov;
     }
 }
 
@@ -1840,24 +1996,54 @@ void LaserMapper::applyPendingBackendReset()
     Eigen::Isometry3d map_T_lidar = cmd.map_T_lidar;
     Eigen::Vector3d vel_map = cmd.vel_map;
     const double target_stamp = Measures_.lidar_beg_time;
+    if(pending_reset_first_seen_stamp_ < 0.0)
+    {
+        pending_reset_first_seen_stamp_ = target_stamp;
+    }
     if(target_stamp > cmd.stamp + 1e-4)
     {
         const auto imu_gap = raw_sensor_window_.extractImu(cmd.stamp, target_stamp);
         if(!pgo::hasCompleteImuInterval(imu_gap, cmd.stamp, target_stamp))
         {
-            FL_ERROR_EVERY(2.0, "RECOVERY", "reset_deferred", "reason=incomplete_imu action=retain_quarantine");
-            return;
+            const double defer_elapsed = target_stamp - pending_reset_first_seen_stamp_;
+            if(defer_elapsed < pgo_config_.takeover.max_reset_defer_sec)
+            {
+                FL_ERROR_EVERY(2.0, "RECOVERY", "reset_deferred", "reason=incomplete_imu action=retain_quarantine");
+                return;
+            }
+            const double gap_dt = std::clamp(target_stamp - cmd.stamp, 0.0, 2.0);
+            if(!imu_gap.empty())
+            {
+                const auto params = pgo::makeLidarPreintegrationParams(
+                    cmd.gravity_map, imu_T_lidar, pgo_config_.takeover);
+                const gtsam::imuBias::ConstantBias safe_bias(cmd.safe_ba, cmd.safe_bg);
+                const auto pim = pgo::integrateImuInterval(
+                    imu_gap, cmd.stamp, cmd.stamp + gap_dt, params, safe_bias);
+                const gtsam::Pose3 p0(gtsam::Rot3(map_T_lidar.linear()), map_T_lidar.translation());
+                const gtsam::NavState prop = pim.predict(gtsam::NavState(p0, vel_map), safe_bias);
+                map_T_lidar.matrix() = prop.pose().matrix();
+                vel_map = prop.v();
+            }
+            else
+            {
+                map_T_lidar.translation() += vel_map * gap_dt;
+            }
+            FL_WARN("RECOVERY", "reset_forced_fallback", "reason=incomplete_imu_timeout gap_s=" << (target_stamp - cmd.stamp));
         }
-        const auto params = pgo::makeLidarPreintegrationParams(
-            cmd.gravity_map, imu_T_lidar, pgo_config_.takeover);
-        const gtsam::imuBias::ConstantBias safe_bias(cmd.safe_ba, cmd.safe_bg);
-        const auto pim = pgo::integrateImuInterval(
-            imu_gap, cmd.stamp, target_stamp, params, safe_bias);
-        const gtsam::Pose3 p0(gtsam::Rot3(map_T_lidar.linear()), map_T_lidar.translation());
-        const gtsam::NavState prop = pim.predict(gtsam::NavState(p0, vel_map), safe_bias);
-        map_T_lidar.matrix() = prop.pose().matrix();
-        vel_map = prop.v();
+        else
+        {
+            const auto params = pgo::makeLidarPreintegrationParams(
+                cmd.gravity_map, imu_T_lidar, pgo_config_.takeover);
+            const gtsam::imuBias::ConstantBias safe_bias(cmd.safe_ba, cmd.safe_bg);
+            const auto pim = pgo::integrateImuInterval(
+                imu_gap, cmd.stamp, target_stamp, params, safe_bias);
+            const gtsam::Pose3 p0(gtsam::Rot3(map_T_lidar.linear()), map_T_lidar.translation());
+            const gtsam::NavState prop = pim.predict(gtsam::NavState(p0, vel_map), safe_bias);
+            map_T_lidar.matrix() = prop.pose().matrix();
+            vel_map = prop.v();
+        }
     }
+    pending_reset_first_seen_stamp_ = -1.0;
 
     Eigen::Isometry3d map_T_odom = Eigen::Isometry3d::Identity();
     if(cmd.branch == pgo::RecoveryBranch::BranchAHotReset)
@@ -1881,11 +2067,23 @@ void LaserMapper::applyPendingBackendReset()
 
     esekfom::esekf<state_ikfom, 12, input_ikfom>::cov P_reset =
         esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Identity();
-    P_reset.block<6, 6>(0, 0) *= 0.01;
-    P_reset.block<3, 3>(12, 12) *= 0.05;
-    P_reset.block<3, 3>(15, 15) *= 0.0001;
-    P_reset.block<3, 3>(18, 18) *= 0.001;
-    P_reset.block<2, 2>(21, 21) *= 0.00001;
+    if(pgo_config_.takeover.post_reset_warmup_scans > 0)
+    {
+        P_reset.block<3, 3>(0, 0) *= 0.04;
+        P_reset.block<3, 3>(3, 3) *= 0.01;
+        P_reset.block<3, 3>(12, 12) *= 4.0;
+        P_reset.block<3, 3>(15, 15) *= 0.0001;
+        P_reset.block<3, 3>(18, 18) *= 0.00001;
+        P_reset.block<2, 2>(21, 21) *= 0.0000001;
+    }
+    else
+    {
+        P_reset.block<6, 6>(0, 0) *= 0.01;
+        P_reset.block<3, 3>(12, 12) *= 0.05;
+        P_reset.block<3, 3>(15, 15) *= 0.0001;
+        P_reset.block<3, 3>(18, 18) *= 0.001;
+        P_reset.block<2, 2>(21, 21) *= 0.00001;
+    }
     kf_.change_P(P_reset);
     state_point_ = kf_.get_x();
     pos_lid_ = state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
@@ -1920,6 +2118,9 @@ void LaserMapper::applyPendingBackendReset()
     quarantine_safe_ba_.setZero();
     has_prev_scan_nis_ref_ = false;
     has_anchor_nis_ref_ = false;
+    prev_scan_vel_cov_.setZero();
+    anchor_vel_cov_.setZero();
+    post_reset_warmup_remaining_ = std::max(0, pgo_config_.takeover.post_reset_warmup_scans);
     interval_covariance_ = pgo::IntervalCovariance();
     dynamic_keyframe_gate_.reset();
     last_keyframe_stamp_ = cmd.stamp;
@@ -2482,6 +2683,7 @@ void LaserMapper::run()
             geometry_snapshot_.stamp = lidar_end_time_;
             geometry_snapshot_.frame_id = frontend_frame_id_;
             kf_.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            P_pose_post_ = kf_.get_P().block<6, 6>(0, 0);
             if(frontend_update_log_.is_open())
             {
                 // state_point_ still holds the IMU prediction for this scan end.

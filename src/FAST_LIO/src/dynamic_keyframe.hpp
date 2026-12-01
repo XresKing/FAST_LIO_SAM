@@ -39,6 +39,13 @@ struct DynamicKeyframeConfig
     double grad_enter_thresh = 0.15; // Triggers when d(lambda_min)/dt <= -grad_enter_thresh
     double grad_exit_thresh = 0.15;  // Triggers when d(lambda_min)/dt >= +grad_exit_thresh
     double anchor_cooldown_sec = 0.25;
+
+    // 2.4 Point-density normalization & mu-driven regime gating
+    bool normalize_by_effective_points = false;
+    bool use_mu_regime = false;
+    double mu_degen_thresh = 0.30;
+    double mu_grad_enter_thresh = 1.0;
+    double mu_grad_exit_thresh = 1.0;
 };
 
 struct SafeImuBiasSnapshot

@@ -85,20 +85,45 @@ Matrix6 computeEffectiveLidarMetric(const GeometrySnapshot& geometry,
         return Matrix6::Zero();
     }
 
-    const double alpha_t = std::max(1e-6, config.soft_alpha_trans);
-    const double alpha_r = std::max(1e-6, config.soft_alpha_rot);
-    const double cut_t = std::max(1e-6, config.soft_cut_ratio * alpha_t);
-    const double cut_r = std::max(1e-6, config.soft_cut_ratio * alpha_r);
+    const double denom = config.normalize_by_effective_points
+        ? std::max(1.0, static_cast<double>(geometry.effective_points))
+        : std::max(1.0, config.reference_point_count);
 
-    Matrix6 P_u_imu = Matrix6::Zero();
-    P_u_imu.topLeftCorner<3, 3>() =
-        degen::buildSoftProjector3(geometry.lambda_t, geometry.V_t_imu, alpha_t, cut_t);
-    P_u_imu.bottomRightCorner<3, 3>() =
-        degen::buildSoftProjector3(geometry.lambda_r, geometry.V_r_imu, alpha_r, cut_r);
+    Matrix6 H_eff_imu = Matrix6::Zero();
+    if(config.use_mu_regime && geometry.mu_valid && geometry.mu.allFinite() &&
+       geometry.V_mu.allFinite() && geometry.A_prior_imu.allFinite())
+    {
+        const double tau_mu = std::max(1e-6, config.mu_degen_thresh);
+        const double deadband = std::max(1e-6, config.soft_cut_ratio * tau_mu);
+        Eigen::Matrix<double, 6, 1> weighted_mu = Eigen::Matrix<double, 6, 1>::Zero();
+        for(int k = 0; k < 6; ++k)
+        {
+            const double mk = geometry.mu(k);
+            if(std::isfinite(mk) && mk >= deadband)
+            {
+                const double w = mk / (mk + tau_mu);
+                weighted_mu(k) = w * w * mk;
+            }
+        }
+        // V_mu^T * A_prior * V_mu = I  =>  V_mu^{-1} = V_mu^T * A_prior.
+        const Matrix6 V_inv = geometry.V_mu.transpose() * geometry.A_prior_imu;
+        H_eff_imu = (1.0 / denom) * (V_inv.transpose() * weighted_mu.asDiagonal() * V_inv);
+    }
+    else
+    {
+        const double alpha_t = std::max(1e-6, config.soft_alpha_trans);
+        const double alpha_r = std::max(1e-6, config.soft_alpha_rot);
+        const double cut_t = std::max(1e-6, config.soft_cut_ratio * alpha_t);
+        const double cut_r = std::max(1e-6, config.soft_cut_ratio * alpha_r);
 
-    const double n_ref = std::max(1.0, config.reference_point_count);
-    const Matrix6 H_eff_imu =
-        (1.0 / n_ref) * P_u_imu * geometry.information_imu * P_u_imu.transpose();
+        Matrix6 P_u_imu = Matrix6::Zero();
+        P_u_imu.topLeftCorner<3, 3>() =
+            degen::buildSoftProjector3(geometry.lambda_t, geometry.V_t_imu, alpha_t, cut_t);
+        P_u_imu.bottomRightCorner<3, 3>() =
+            degen::buildSoftProjector3(geometry.lambda_r, geometry.V_r_imu, alpha_r, cut_r);
+
+        H_eff_imu = (1.0 / denom) * P_u_imu * geometry.information_imu * P_u_imu.transpose();
+    }
     const Matrix6 J_il = lidarToImuJacobian(geometry.imu_T_lidar);
     Matrix6 H_eff_lidar = J_il.transpose() * H_eff_imu * J_il;
     H_eff_lidar = (0.5 * (H_eff_lidar + H_eff_lidar.transpose())).eval();
@@ -179,7 +204,15 @@ void DynamicKeyframeGate::updateScanMetrics(const GeometrySnapshot& geometry,
     }
 
     double lam_min = 0.0;
-    if(config.lambda_degen_thresh_trans > 0.0 && config.lambda_degen_thresh_rot > 0.0)
+    const bool mu_mode = config.use_mu_regime && geometry.mu_valid && geometry.mu.allFinite();
+    const double active_thresh = mu_mode
+        ? std::max(1e-6, config.mu_degen_thresh)
+        : config.lambda_degen_thresh;
+    if(mu_mode)
+    {
+        lam_min = std::max(0.0, geometry.mu(0));
+    }
+    else if(config.lambda_degen_thresh_trans > 0.0 && config.lambda_degen_thresh_rot > 0.0)
     {
         const double ratio_t = geometry.lambda_t.minCoeff() / config.lambda_degen_thresh_trans;
         const double ratio_r = geometry.lambda_r.minCoeff() / config.lambda_degen_thresh_rot;
@@ -202,7 +235,7 @@ void DynamicKeyframeGate::updateScanMetrics(const GeometrySnapshot& geometry,
     latest_lambda_min_ = lam_min;
     latest_lambda_rate_ = rate;
 
-    if(lam_min >= config.lambda_degen_thresh && bg.allFinite() && ba.allFinite())
+    if(lam_min >= active_thresh && bg.allFinite() && ba.allFinite())
     {
         safe_bias_.valid = true;
         safe_bias_.stamp = geometry.stamp;
@@ -234,10 +267,21 @@ DynamicKeyframeDecision DynamicKeyframeGate::evaluate(
     decision.lambda_min = lam_min;
     decision.lambda_min_rate = lam_rate;
 
+    const bool mu_mode = config.use_mu_regime && geometry.mu_valid && geometry.mu.allFinite();
+    const double active_thresh = mu_mode
+        ? std::max(1e-6, config.mu_degen_thresh)
+        : config.lambda_degen_thresh;
+    const double enter_rate_thresh = mu_mode
+        ? config.mu_grad_enter_thresh
+        : config.grad_enter_thresh;
+    const double exit_rate_thresh = mu_mode
+        ? config.mu_grad_exit_thresh
+        : config.grad_exit_thresh;
+
     if(!has_last_keyframe)
     {
         decision.action = KeyframeAction::InsertNormal;
-        if(geometry.valid && lam_min < config.lambda_degen_thresh)
+        if(geometry.valid && lam_min < active_thresh)
         {
             in_degenerate_regime_ = true;
         }
@@ -273,16 +317,16 @@ DynamicKeyframeDecision DynamicKeyframeGate::evaluate(
     if(geometry.valid && cooldown_passed)
     {
         if(!in_degenerate_regime_ &&
-           lam_min >= config.lambda_degen_thresh &&
-           lam_rate <= -config.grad_enter_thresh &&
+           lam_min >= active_thresh &&
+           lam_rate <= -enter_rate_thresh &&
            dt >= 0.05)
         {
             decision.action = KeyframeAction::InsertEntryAnchor;
             return decision;
         }
         if(in_degenerate_regime_ &&
-           lam_min >= config.lambda_degen_thresh &&
-           lam_rate >= config.grad_exit_thresh)
+           lam_min >= active_thresh &&
+           lam_rate >= exit_rate_thresh)
         {
             in_degenerate_regime_ = false;
             decision.action = KeyframeAction::InsertExitAnchor;
@@ -291,11 +335,11 @@ DynamicKeyframeDecision DynamicKeyframeGate::evaluate(
         }
     }
 
-    if(geometry.valid && lam_min < config.lambda_degen_thresh)
+    if(geometry.valid && lam_min < active_thresh)
     {
         in_degenerate_regime_ = true;
     }
-    else if(geometry.valid && lam_min >= 1.5 * config.lambda_degen_thresh)
+    else if(geometry.valid && lam_min >= 1.5 * active_thresh)
     {
         in_degenerate_regime_ = false;
     }
