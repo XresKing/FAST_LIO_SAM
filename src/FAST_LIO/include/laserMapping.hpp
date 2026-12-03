@@ -130,6 +130,7 @@ public:
    * @return 当前 LiDAR 的 Isometry3d 位姿变换
    */
     Eigen::Isometry3d getCurrentOdomLidarPose() const;
+    Eigen::Vector3d getCurrentLidarVelOdom() const;
 
     /**
    * @brief 获取当前帧 LiDAR 传感器在世界坐标系下的旋转矩阵与平移向量
@@ -282,6 +283,7 @@ private:
    * @param ekfom_data 观测数据结构体（残差向量与雅可比矩阵）
    */
     void hShareModel(state_ikfom& s, esekfom::dyn_share_datastruct<double>& ekfom_data);
+    void finalizeGeometryAnalysis();
 
     /**
    * @brief 静态观测模型转发包装函数，适配 IKFoM 模板函数指针接口
@@ -545,6 +547,20 @@ private:
     std::uint64_t frontend_frame_id_ = 0;
     Eigen::Matrix<double, 6, 6> P_pose_honest_ = Eigen::Matrix<double, 6, 6>::Identity();
     Eigen::Matrix<double, 6, 6> P_pose_post_ = Eigen::Matrix<double, 6, 6>::Identity();
+    struct PendingGeometryStats
+    {
+        bool valid = false;
+        bool legacy_geometry = false;
+        int effct_feat_num = 0;
+        double L_char = 1.0;
+        double mean_res = 0.0;
+        Eigen::Matrix<double, 6, 6> G_pose = Eigen::Matrix<double, 6, 6>::Zero();
+        Eigen::Matrix3d R_wi = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d offset_R_L_I = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d offset_T_L_I = Eigen::Vector3d::Zero();
+    };
+    PendingGeometryStats pending_geo_stats_;
     degen::GravityMetrics gravity_metrics_;
     degen::TrajMetrics traj_metrics_;
     degen::Logger degeneracy_logger_;
@@ -558,8 +574,9 @@ private:
     KeyFrameData tmp_keyframe_;
     pgo::WeakDirectionKeyframes weak_direction_keyframes_;
     pgo::DynamicKeyframeGate dynamic_keyframe_gate_;
-    pgo::RawSensorWindow raw_sensor_window_{15.0};
+    pgo::RawSensorWindow raw_sensor_window_{60.0, 2.5};
     pgo::RawScanEntry current_raw_scan_;
+    V3D latest_raw_gyr_imu_ = Zero3d;
     bool nis_quarantine_active_ = false;
     pgo::QuarantineEvidence nis_evidence_;
     Eigen::Vector3d quarantine_safe_bg_ = Eigen::Vector3d::Zero();

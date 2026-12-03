@@ -98,4 +98,27 @@ TEST_F(PgoMapIoTest, InvalidDestinationAndWriteFailureAreReported)
     std::ofstream(blocker).put('x');
     EXPECT_THROW(pgo::saveGlobalMapPcd(graph, 0.1, (blocker / "map.pcd").string()), std::filesystem::filesystem_error);
 }
+
+TEST_F(PgoMapIoTest, BuildGlobalMapIncludesArchivedSessionsInActiveMapFrame)
+{
+    auto graph = snapshot();
+    ArchivedSessionSnapshot archived;
+    archived.world_from_session = Eigen::Isometry3d::Identity();
+    archived.world_from_session.translation() = Eigen::Vector3d(10.0, 0.0, 0.0);
+    auto arch_cloud = pcl::make_shared<pcl::PointCloud<PointType>>();
+    PointType pt{};
+    pt.x = 1.0f;
+    arch_cloud->push_back(pt);
+    archived.clouds.push_back(arch_cloud);
+    archived.poses.push_back(Eigen::Isometry3d::Identity());
+    graph.archived_sessions.push_back(archived);
+
+    graph.world_from_session = Eigen::Isometry3d::Identity();
+    graph.world_from_session.translation() = Eigen::Vector3d(10.0, 0.0, 0.0);
+
+    const auto cloud = pgo::buildGlobalMap(graph, 0.0);
+    ASSERT_EQ(cloud->size(), 2u);
+    EXPECT_NEAR(cloud->points[0].x, 1.0, 1e-6);
+    EXPECT_NEAR(cloud->points[1].x, 2.0, 1e-6);
+}
 } // namespace

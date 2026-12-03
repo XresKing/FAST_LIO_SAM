@@ -50,6 +50,11 @@ namespace degen {
 
         double mu_thresh;          // 退化判据：mu < mu_thresh 视为该方向退化
         bool   legacy_h_attenuation_en; // 旧的 H 列衰减路线，默认关（见方案 2.1）
+        bool   mu_ieskf_decouple_en; // Phase 3: mu-门控零空间状态与偏置解耦闭环
+        double mu_pose_thresh;       // 零空间保护 pos/rot 的 mu 门限 (0=关闭)
+        double mu_min_weight;        // 退化轴残余权重下限 [0, 1] (in-loop projector)
+        double mu_bias_thresh;       // 零空间保护 bias/gravity 的 mu 门限
+        double mu_vel_thresh;        // 零空间保护 vel 的 mu 门限 (0=关闭)
 
         Params(){
             degeneracy_aware_subspace_projection = false;
@@ -65,6 +70,11 @@ namespace degen {
             gyr_quiet_thresh                     = 0.15;
             mu_thresh                            = 0.3;
             legacy_h_attenuation_en              = false;
+            mu_ieskf_decouple_en                 = false;
+            mu_pose_thresh                       = 0.0;
+            mu_min_weight                        = 0.02;
+            mu_bias_thresh                       = 0.0;
+            mu_vel_thresh                        = 0.0;
         };
     };
 

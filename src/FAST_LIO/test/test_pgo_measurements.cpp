@@ -572,4 +572,75 @@ TEST(PgoDiagnostics, LoopHessianAnisotropicCovarianceAndMuGating)
     EXPECT_EQ(factors.back()[5], "mu_hessian");
     std::filesystem::remove_all(directory);
 }
+
+TEST(PgoMeasurementsTest, LoopCandidateNmsSuppressesAdjacentClusterDuplicates)
+{
+    char temporary[] = "/tmp/fastlio_loop_nms_test_XXXXXX";
+    ASSERT_NE(mkdtemp(temporary), nullptr);
+    const std::string directory(temporary);
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_loop_factors = true;
+    config.diagnostics_directory = directory;
+    config.loop_min_index_gap = 2;
+    config.loop_min_time_gap = 0.0;
+    config.loop_candidate_num = 2;
+    config.loop_nms_index_gap = 5;
+    config.loop_submap_half_width = 0;
+    config.keyframe_voxel_leaf = 0.0;
+    config.gicp_voxel_leaf = 0.05;
+    config.icp_min_inliers = 100;
+
+    auto base = keyframe(1.0, 0.0);
+    for(int a = -10; a <= 10; ++a)
+        for(int b = -10; b <= 10; ++b)
+            for(int plane = 0; plane < 3; ++plane)
+            {
+                PointType point{};
+                const float u = a * 0.14f;
+                const float v = b * 0.12f;
+                point.x = plane == 0 ? 2.0f : u;
+                point.y = plane == 1 ? 2.5f : v;
+                point.z = plane == 2 ? -1.5f : (plane == 0 ? u : v);
+                base.cloud_lidar->push_back(point);
+            }
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int idx = 0; idx < 11; ++idx)
+        {
+            auto kf = base;
+            kf.stamp = 1.0 + idx;
+            kf.frontend_frame_id = static_cast<std::uint64_t>(idx + 1);
+            // Place indices 0..9 within search radius; keep query (idx=10) closest to idx=8
+            // so without NMS it would pick idx=8 and idx=7/9, whereas NMS(gap=5) forces >=5 gap.
+            kf.odom_pose_lidar.setIdentity();
+            kf.odom_pose_lidar.translation() << 0.05 * idx, 0.0, 0.0;
+            if(idx == 10)
+            {
+                kf.odom_pose_lidar.translation() << 0.41, 0.0, 0.0;
+            }
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+        PgoSnapshot snapshot;
+        ASSERT_TRUE(backend.getSnapShot(snapshot));
+        EXPECT_FALSE(snapshot.loop_constraints.empty());
+    }
+
+    const auto loops = readCsv(directory + "/loop_candidates.csv");
+    ASSERT_GE(loops.size(), 2u);
+    std::vector<long> last_kf_targets;
+    for(std::size_t row = 1; row < loops.size(); ++row)
+    {
+        if(std::stoul(loops[row][1]) == 10u)
+        {
+            last_kf_targets.push_back(std::stol(loops[row][2]));
+        }
+    }
+    ASSERT_EQ(last_kf_targets.size(), 2u);
+    EXPECT_GE(std::abs(last_kf_targets[0] - last_kf_targets[1]), 5L);
+    std::filesystem::remove_all(directory);
+}
 }

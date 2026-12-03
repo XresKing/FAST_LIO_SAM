@@ -25,7 +25,7 @@ void RawSensorWindow::pushImu(const RawImuSample& sample)
     if(!imu_buf_.empty() && sample.stamp <= imu_buf_.back().stamp)
         return;
     imu_buf_.push_back(sample);
-    const double cutoff = sample.stamp - max_window_sec_;
+    const double cutoff = sample.stamp - max_imu_window_sec_;
     while(!imu_buf_.empty() && imu_buf_.front().stamp < cutoff)
     {
         imu_buf_.pop_front();
@@ -38,7 +38,7 @@ void RawSensorWindow::pushScan(const RawScanEntry& scan)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
     scan_buf_.push_back(scan);
-    const double cutoff = scan.end_stamp - max_window_sec_;
+    const double cutoff = scan.end_stamp - max_scan_window_sec_;
     while(!scan_buf_.empty() && scan_buf_.front().end_stamp < cutoff)
     {
         scan_buf_.pop_front();

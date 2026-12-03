@@ -37,8 +37,10 @@ struct RawScanEntry
 class RawSensorWindow
 {
 public:
-    explicit RawSensorWindow(double max_window_sec = 15.0)
-        : max_window_sec_(max_window_sec) {}
+    explicit RawSensorWindow(double max_imu_window_sec = 60.0,
+                             double max_scan_window_sec = 2.5)
+        : max_imu_window_sec_(max_imu_window_sec),
+          max_scan_window_sec_(max_scan_window_sec) {}
 
     void clear();
     void pushImu(const RawImuSample& sample);
@@ -50,7 +52,8 @@ public:
     std::size_t scanSize() const;
 
 private:
-    double max_window_sec_ = 15.0;
+    double max_imu_window_sec_ = 60.0;
+    double max_scan_window_sec_ = 2.5;
     mutable std::mutex mutex_;
     std::deque<RawImuSample> imu_buf_;
     std::deque<RawScanEntry> scan_buf_;
@@ -68,8 +71,8 @@ struct TakeoverConfig
     double b_acc_cov = 0.0001;
     double b_gyr_cov = 0.0001;
     double integration_cov = 1e-4;
-    double pose_nis_floor_rot = 1e-5;
-    double pose_nis_floor_trans = 1e-4;
+    double pose_nis_floor_rot = 2.5e-5;
+    double pose_nis_floor_trans = 1e-3;
     int recovery_healthy_streak = 3;
     // M4 & M5 recovery parameters
     double convergence_radius_m = 2.5; // R_conv for 3*sigma_d < R_conv

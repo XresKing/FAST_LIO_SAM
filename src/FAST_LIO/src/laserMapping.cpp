@@ -235,6 +235,16 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       degeneracy_params_.mu_thresh, 0.3);
     nh_.param<bool>("degeneracy_aware_feature/legacy_h_attenuation_en",
                     degeneracy_params_.legacy_h_attenuation_en, false);
+    nh_.param<bool>("degeneracy_aware_feature/mu_ieskf_decouple_en",
+                    degeneracy_params_.mu_ieskf_decouple_en, false);
+    nh_.param<double>("degeneracy_aware_feature/mu_pose_thresh",
+                      degeneracy_params_.mu_pose_thresh, 0.0);
+    nh_.param<double>("degeneracy_aware_feature/mu_min_weight",
+                      degeneracy_params_.mu_min_weight, 0.02);
+    nh_.param<double>("degeneracy_aware_feature/mu_bias_thresh",
+                      degeneracy_params_.mu_bias_thresh, 0.0);
+    nh_.param<double>("degeneracy_aware_feature/mu_vel_thresh",
+                      degeneracy_params_.mu_vel_thresh, 0.0);
 
     nh_.param<bool>("pgo_backend/enable", pgo_config_.enabled, false);
     nh_.param<double>("pgo_backend/keyframe_distance",
@@ -302,6 +312,8 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                    pgo_config_.loop_min_index_gap, 50);
     nh_.param<int>("pgo_backend/loop_candidate_num",
                    pgo_config_.loop_candidate_num, 5);
+    nh_.param<int>("pgo_backend/loop_nms_index_gap",
+                   pgo_config_.loop_nms_index_gap, 5);
     nh_.param<int>("pgo_backend/loop_submap_half_width",
                    pgo_config_.loop_submap_half_width, 10);
     nh_.param<double>("pgo_backend/loop_min_time_gap",
@@ -600,6 +612,9 @@ void LaserMapper::initializeFiles()
                 LOG_EFFECTIVE(degeneracy_params_.lambda_safe_norm);
                 LOG_EFFECTIVE(degeneracy_params_.mu_thresh);
                 LOG_EFFECTIVE(degeneracy_params_.legacy_h_attenuation_en);
+                LOG_EFFECTIVE(degeneracy_params_.mu_ieskf_decouple_en);
+                LOG_EFFECTIVE(degeneracy_params_.mu_bias_thresh);
+                LOG_EFFECTIVE(degeneracy_params_.mu_vel_thresh);
                 LOG_EFFECTIVE(degeneracy_params_.acc_quiet_thresh);
                 LOG_EFFECTIVE(degeneracy_params_.acc_std_thresh);
                 LOG_EFFECTIVE(degeneracy_params_.gyr_quiet_thresh);
@@ -1418,20 +1433,16 @@ void LaserMapper::hShareModel(
           pgo_config_.takeover.use_mu_subspace ||
           pgo_config_.takeover.enable_mu_starvation_guard ||
           dynamic_keyframe_gate_.config.use_mu_regime));
+    const bool need_mu_projection = degeneracy_params_.mu_ieskf_decouple_en &&
+        (degeneracy_params_.mu_pose_thresh > 0.0);
     const bool need_geometry_snapshot = pgo_config_.enabled &&
         (weak_direction_keyframes_.enabled ||
          dynamic_keyframe_gate_.config.enabled ||
          pgo_config_.takeover.enabled);
-    if(effct_feat_num_ >= 1 && (legacy_geometry || need_geometry_snapshot))
+    pending_geo_stats_.valid = false;
+    if(effct_feat_num_ >= 1 && (legacy_geometry || need_geometry_snapshot || need_mu_projection))
     {
-        // 原始 6 列：0-2 世界系平移（单位法向量），
-        //           3-5 体系旋转（[p]x R^T n，米）
         Eigen::Matrix<double, Eigen::Dynamic, 6> H_pose = ekfom_data.h_x.leftCols<6>();
-
-        // 坐标系统一到body(IMU)系
-        Eigen::Matrix3d R_wi = s.rot.toRotationMatrix();
-
-        // calculate Lchar as intented
         double sum_sq_dist = 0.0;
         for(int i = 0; i < effct_feat_num_; ++i)
         {
@@ -1441,156 +1452,167 @@ void LaserMapper::hShareModel(
         double L_char = std::sqrt(sum_sq_dist / effct_feat_num_);
         L_char = std::max(L_char, 1.0);
 
-        // T满足 H_u = H_pose * T：
-        // 平移列右乘 R_wi 转到体系，旋转列除以 L_char 消掉米的单位。
-        // const Eigen::Matrix3d I3          = Eigen::Matrix3d::Identity();
+        const Eigen::Matrix<double, 6, 6> G_pose = H_pose.transpose() * H_pose;
+        const Eigen::Matrix3d R_wi = s.rot.toRotationMatrix();
 
-        Eigen::Matrix<double, 6, 6> T = Eigen::Matrix<double, 6, 6>::Zero();
-        Eigen::Matrix<double, 6, 6> T_mat = Eigen::Matrix<double, 6, 6>::Zero();
-        T.topLeftCorner<3, 3>() = R_wi;
-        T_mat.topLeftCorner<3, 3>() = R_wi;
-        T.bottomRightCorner<3, 3>() = degen::I3 / L_char;
-        T_mat.bottomRightCorner<3, 3>() = degen::I3;
+        pending_geo_stats_.valid = true;
+        pending_geo_stats_.legacy_geometry = legacy_geometry;
+        pending_geo_stats_.effct_feat_num = effct_feat_num_;
+        pending_geo_stats_.L_char = L_char;
+        pending_geo_stats_.mean_res = ekfom_data.h.cwiseAbs().mean();
+        pending_geo_stats_.G_pose = G_pose;
+        pending_geo_stats_.R_wi = R_wi;
+        pending_geo_stats_.pos = s.pos;
+        pending_geo_stats_.offset_R_L_I = s.offset_R_L_I.toRotationMatrix();
+        pending_geo_stats_.offset_T_L_I = s.offset_T_L_I;
 
-        Eigen::Matrix<double, Eigen::Dynamic, 6> H_u = H_pose * T;
-        Eigen::Matrix<double, Eigen::Dynamic, 6> H_u_meas = H_pose * T_mat;
-
-        // 每个元属于0～1， 平均每个点在自由度上提供多少信息
-        Eigen::Matrix<double, 6, 6> A_meas =
-            ((H_u_meas.transpose() * H_u_meas) / LASER_POINT_COV);
-        Eigen::Matrix<double, 6, 6> A_geom =
-            ((H_u.transpose() * H_u) / effct_feat_num_);
-        Eigen::Matrix3d A_tt = A_geom.topLeftCorner<3, 3>();
-        Eigen::Matrix3d A_tr = A_geom.topRightCorner<3, 3>();
-        Eigen::Matrix3d A_rt = A_geom.bottomLeftCorner<3, 3>();
-        Eigen::Matrix3d A_rr = A_geom.bottomRightCorner<3, 3>();
-
-        Eigen::Matrix3d A_tt_damped = A_tt + degen::EPS * degen::I3;
-        Eigen::Matrix3d A_rr_damped = A_rr + degen::EPS * degen::I3;
-        bool tt_invertible = std::abs(A_tt_damped.determinant()) > 1e-8;
-        bool rr_invertible = std::abs(A_rr_damped.determinant()) > 1e-8;
-
-        Eigen::Matrix3d A_tt_red =
-            rr_invertible
-                ? Eigen::Matrix3d(A_tt - (A_tr * A_rr_damped.inverse() * A_rt))
-                : A_tt;
-        Eigen::Matrix3d A_rr_red =
-            tt_invertible
-                ? Eigen::Matrix3d(A_rr - (A_rt * A_tt_damped.inverse() * A_tr))
-                : A_rr;
-
-        // do SVD on A
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_trans(
-            A_tt_red);
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_rot(
-            A_rr_red);
-        if(saes_trans.info() == Eigen::Success && saes_rot.info() == Eigen::Success &&
-           A_meas.allFinite() && saes_trans.eigenvalues().allFinite() && saes_rot.eigenvalues().allFinite())
+        if(need_mu_projection)
         {
-            if(effct_feat_num_ > 10)
+            Eigen::Matrix<double, 6, 6> P_mu = Eigen::Matrix<double, 6, 6>::Identity();
+            if(degen::buildMuPoseProjector(G_pose,
+                                           R_wi,
+                                           P_pose_honest_,
+                                           LASER_POINT_COV,
+                                           degeneracy_params_.mu_pose_thresh,
+                                           degeneracy_params_.mu_min_weight,
+                                           P_mu))
             {
-                geometry_snapshot_.valid = true;
-                geometry_snapshot_.effective_points = effct_feat_num_;
-                geometry_snapshot_.L_char = L_char;
-                geometry_snapshot_.information_imu = 0.5 * (A_meas + A_meas.transpose());
-                geometry_snapshot_.world_T_imu.linear() = R_wi;
-                geometry_snapshot_.world_T_imu.translation() = s.pos;
-                geometry_snapshot_.imu_T_lidar.linear() = s.offset_R_L_I.toRotationMatrix();
-                geometry_snapshot_.imu_T_lidar.translation() = s.offset_T_L_I;
-                geometry_snapshot_.lambda_t = saes_trans.eigenvalues();
-                geometry_snapshot_.lambda_r = saes_rot.eigenvalues();
-                geometry_snapshot_.V_t_imu = saes_trans.eigenvectors();
-                geometry_snapshot_.V_r_imu = saes_rot.eigenvectors();
-            }
-
-        }
-        // C1 alone requests only the snapshot; do not enable prior diagnostics
-        // or the legacy Jacobian modification as a side effect of keyframe selection.
-        if(!legacy_geometry)
-        {
-            solve_time_ += omp_get_wtime() - solve_start_;
-            return;
-        }
-        const Eigen::Matrix<double, 6, 6>& P_pose = P_pose_honest_;
-        Eigen::Matrix<double, 6, 6> A_prior =
-            T_mat.transpose() * (P_pose + degen::EPS * degen::I6).inverse() * T_mat;
-        A_prior = 0.5 * (A_prior + A_prior.transpose());
-        // 广义特征问题 A_meas·v = mu·A_prior·v。
-        // mu_k =「本帧 LiDAR 在第 k 个模态上的信息 / 先验已有的信息」，
-        // 无量纲、不依赖场景标定，mu<1 即该方向上 LiDAR 不如先验可信。
-        // Eigen 的归一化是 V^T·A_prior·V = I（已实测确认），于是
-        //     P_prior(统一基) = A_prior^-1 = V·V^T，
-        // 把第 k 个模态的先验方差乘 s_k^2，等价于 P <- (V·S·V^-1)·P·(V·S·V^-1)^T。
-        Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> gsae(
-            A_meas, A_prior);
-        const Eigen::Matrix<double, 6, 1> mu = gsae.eigenvalues(); // 升序
-        const Eigen::Matrix<double, 6, 6> V = gsae.eigenvectors();
-
-        geometry_metrics_.V = V;
-        geometry_metrics_.Lambda_body = A_meas;
-        Eigen::Map<Eigen::Matrix<double, 6, 1>>(geometry_metrics_.mu) = mu;
-        if(gsae.info() == Eigen::Success && mu.allFinite() && V.allFinite() && A_prior.allFinite())
-        {
-            geometry_snapshot_.mu_valid = true;
-            geometry_snapshot_.mu = mu;
-            geometry_snapshot_.V_mu = V;
-            geometry_snapshot_.A_prior_imu = A_prior;
-        }
-
-        // 收紧先验用的相似变换在这里算好：R_wi 用的是本帧的姿态，
-        // main 里只负责套用，不必再重建一次基。
-        {
-            const double mu_th = std::max(degeneracy_params_.mu_thresh, 1e-12);
-            Eigen::Matrix<double, 6, 1> s_diag = Eigen::Matrix<double, 6, 1>::Ones();
-            bool need_tighten = false;
-            for(int k = 0; k < 6; ++k)
-            {
-                if(mu(k) < mu_th)
-                {
-                    // 收紧幅度随 mu 低于门限的程度平滑增大（mu=mu_th 时 s=1，不跳变）。
-                    // 注意收紧本身没有不动点：它会进一步压低 mu，所以只能用一次就
-                    // 还原（见 main 里的 M^-1 还原），不能让它在 P 上逐帧累积。
-                    s_diag(k) = std::sqrt(std::max(mu(k), 0.0) / mu_th);
-                    s_diag(k) = std::max(s_diag(k), 1e-2); // 数值下限，保证 M 可逆
-                    need_tighten = true;
-                }
-            }
-            if(need_tighten)
-            {
-                const Eigen::Matrix<double, 6, 6> M_u =
-                    V * s_diag.asDiagonal() * V.inverse();
-                // 统一基（平移在体系）转回 h_x 的基（平移在世界系）
-                Eigen::Matrix<double, 6, 6> T_mat_inv =
-                    Eigen::Matrix<double, 6, 6>::Zero();
-                T_mat_inv.topLeftCorner<3, 3>() = R_wi.transpose();
-                T_mat_inv.bottomRightCorner<3, 3>() = degen::I3;
-                geometry_metrics_.M_prior = T_mat * M_u * T_mat_inv;
-            }
-            else
-            {
-                geometry_metrics_.M_prior = degen::I6;
+                ekfom_data.h_x.leftCols<6>() = H_pose * P_mu;
             }
         }
-        geometry_metrics_.mu_valid = true;
+    }
+    solve_time_ += omp_get_wtime() - solve_start_;
+}
 
-        double lambda_t_min = saes_trans.eigenvalues()(0);
-        double lambda_r_min = saes_rot.eigenvalues()(0);
-        Eigen::Vector3d v_t_min = saes_trans.eigenvectors().col(0);
-        Eigen::Vector3d v_r_min = saes_rot.eigenvectors().col(0);
+void LaserMapper::finalizeGeometryAnalysis()
+{
+    if(!pending_geo_stats_.valid)
+        return;
 
-        // 0～1，实测一般性的走廊特侦值在0.04左右
+    const double analysis_start = omp_get_wtime();
+    const int eff_num = pending_geo_stats_.effct_feat_num;
+    const double L_char = pending_geo_stats_.L_char;
+    const Eigen::Matrix3d& R_wi = pending_geo_stats_.R_wi;
+    const Eigen::Matrix<double, 6, 6>& G_pose = pending_geo_stats_.G_pose;
+
+    Eigen::Matrix<double, 6, 6> T = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 6> T_mat = Eigen::Matrix<double, 6, 6>::Zero();
+    T.topLeftCorner<3, 3>() = R_wi;
+    T_mat.topLeftCorner<3, 3>() = R_wi;
+    T.bottomRightCorner<3, 3>() = degen::I3 / L_char;
+    T_mat.bottomRightCorner<3, 3>() = degen::I3;
+
+    Eigen::Matrix<double, 6, 6> A_meas = (T_mat.transpose() * G_pose * T_mat) / LASER_POINT_COV;
+    A_meas = 0.5 * (A_meas + A_meas.transpose());
+    Eigen::Matrix<double, 6, 6> A_geom = (T.transpose() * G_pose * T) / eff_num;
+    A_geom = 0.5 * (A_geom + A_geom.transpose());
+
+    const Eigen::Matrix3d A_tt = A_geom.topLeftCorner<3, 3>();
+    const Eigen::Matrix3d A_tr = A_geom.topRightCorner<3, 3>();
+    const Eigen::Matrix3d A_rt = A_geom.bottomLeftCorner<3, 3>();
+    const Eigen::Matrix3d A_rr = A_geom.bottomRightCorner<3, 3>();
+
+    const Eigen::Matrix3d A_tt_damped = A_tt + degen::EPS * degen::I3;
+    const Eigen::Matrix3d A_rr_damped = A_rr + degen::EPS * degen::I3;
+    const bool tt_invertible = std::abs(A_tt_damped.determinant()) > 1e-8;
+    const bool rr_invertible = std::abs(A_rr_damped.determinant()) > 1e-8;
+
+    const Eigen::Matrix3d A_tt_red = rr_invertible
+        ? Eigen::Matrix3d(A_tt - (A_tr * A_rr_damped.inverse() * A_rt))
+        : A_tt;
+    const Eigen::Matrix3d A_rr_red = tt_invertible
+        ? Eigen::Matrix3d(A_rr - (A_rt * A_tt_damped.inverse() * A_tr))
+        : A_rr;
+
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_trans(A_tt_red);
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 3, 3>> saes_rot(A_rr_red);
+    if(saes_trans.info() == Eigen::Success && saes_rot.info() == Eigen::Success &&
+       A_meas.allFinite() && saes_trans.eigenvalues().allFinite() && saes_rot.eigenvalues().allFinite())
+    {
+        if(eff_num > 10)
+        {
+            geometry_snapshot_.valid = true;
+            geometry_snapshot_.effective_points = eff_num;
+            geometry_snapshot_.L_char = L_char;
+            geometry_snapshot_.information_imu = A_meas;
+            geometry_snapshot_.world_T_imu.linear() = R_wi;
+            geometry_snapshot_.world_T_imu.translation() = pending_geo_stats_.pos;
+            geometry_snapshot_.imu_T_lidar.linear() = pending_geo_stats_.offset_R_L_I;
+            geometry_snapshot_.imu_T_lidar.translation() = pending_geo_stats_.offset_T_L_I;
+            geometry_snapshot_.lambda_t = saes_trans.eigenvalues();
+            geometry_snapshot_.lambda_r = saes_rot.eigenvalues();
+            geometry_snapshot_.V_t_imu = saes_trans.eigenvectors();
+            geometry_snapshot_.V_r_imu = saes_rot.eigenvectors();
+        }
+    }
+    if(!pending_geo_stats_.legacy_geometry)
+    {
+        solve_time_ += omp_get_wtime() - analysis_start;
+        return;
+    }
+
+    const Eigen::Matrix<double, 6, 6>& P_pose = P_pose_honest_;
+    Eigen::Matrix<double, 6, 6> A_prior =
+        T_mat.transpose() * (P_pose + degen::EPS * degen::I6).inverse() * T_mat;
+    A_prior = 0.5 * (A_prior + A_prior.transpose());
+    Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> gsae(
+        A_meas, A_prior);
+    const Eigen::Matrix<double, 6, 1> mu = gsae.eigenvalues();
+    const Eigen::Matrix<double, 6, 6> V = gsae.eigenvectors();
+
+    geometry_metrics_.V = V;
+    geometry_metrics_.Lambda_body = A_meas;
+    Eigen::Map<Eigen::Matrix<double, 6, 1>>(geometry_metrics_.mu) = mu;
+    if(gsae.info() == Eigen::Success && mu.allFinite() && V.allFinite() && A_prior.allFinite())
+    {
+        geometry_snapshot_.mu_valid = true;
+        geometry_snapshot_.mu = mu;
+        geometry_snapshot_.V_mu = V;
+        geometry_snapshot_.A_prior_imu = A_prior;
+    }
+
+    {
+        const double mu_th = std::max(degeneracy_params_.mu_thresh, 1e-12);
+        Eigen::Matrix<double, 6, 1> s_diag = Eigen::Matrix<double, 6, 1>::Ones();
+        bool need_tighten = false;
+        for(int k = 0; k < 6; ++k)
+        {
+            if(mu(k) < mu_th)
+            {
+                s_diag(k) = std::sqrt(std::max(mu(k), 0.0) / mu_th);
+                s_diag(k) = std::max(s_diag(k), 1e-2);
+                need_tighten = true;
+            }
+        }
+        if(need_tighten)
+        {
+            const Eigen::Matrix<double, 6, 6> M_u = V * s_diag.asDiagonal() * V.inverse();
+            Eigen::Matrix<double, 6, 6> T_mat_inv = Eigen::Matrix<double, 6, 6>::Zero();
+            T_mat_inv.topLeftCorner<3, 3>() = R_wi.transpose();
+            T_mat_inv.bottomRightCorner<3, 3>() = degen::I3;
+            geometry_metrics_.M_prior = T_mat * M_u * T_mat_inv;
+        }
+        else
+        {
+            geometry_metrics_.M_prior = degen::I6;
+        }
+    }
+    geometry_metrics_.mu_valid = true;
+
+    const double lambda_t_min = saes_trans.eigenvalues()(0);
+    const double lambda_r_min = saes_rot.eigenvalues()(0);
+    const Eigen::Vector3d v_t_min = saes_trans.eigenvectors().col(0);
+    const Eigen::Vector3d v_r_min = saes_rot.eigenvectors().col(0);
+
+    geometry_metrics_.L_char = L_char;
+    geometry_metrics_.effect_feat_num = eff_num;
+    geometry_metrics_.mean_res = pending_geo_stats_.mean_res;
+    if(degeneracy_params_.diagnostics_en || degeneracy_params_.debug_en)
+    {
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes(A_geom);
         g_eigenvalues_ = saes.eigenvalues();
         g_eigenvectors_ = saes.eigenvectors();
-
-        // 另外保留一份未归一化的特征值作对照
-        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes_raw(
-            H_pose.transpose() * H_pose);
-
-        // 把所有雷霆数据都存到雷霆大结构体里
-        geometry_metrics_.L_char = L_char;
-        geometry_metrics_.effect_feat_num = effct_feat_num_;
-        geometry_metrics_.mean_res = ekfom_data.h.cwiseAbs().mean();
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> saes_raw(G_pose);
         for(int k = 0; k < 6; ++k)
         {
             geometry_metrics_.lambda_raw[k] = saes_raw.eigenvalues()(k);
@@ -1598,38 +1620,30 @@ void LaserMapper::hShareModel(
             geometry_metrics_.diag_norm[k] = A_geom(k, k);
         }
         geometry_metrics_.cond_norm = g_eigenvalues_(5) / std::max(g_eigenvalues_(0), 1e-12);
-        for(int k = 0; k < 3; ++k)
-        {
-            geometry_metrics_.lambda_t[k] = saes_trans.eigenvalues()(k);
-            geometry_metrics_.lambda_r[k] = saes_rot.eigenvalues()(k);
-        }
-
-        // 存档
-        geometry_metrics_.v_t_min = v_t_min;
-        geometry_metrics_.v_r_min = v_r_min;
-
-        const Eigen::Matrix3d R_il = s.offset_R_L_I.toRotationMatrix();
-        geometry_metrics_.V_t = R_il.transpose() * saes_trans.eigenvectors();
-        geometry_metrics_.V_r = R_il.transpose() * saes_rot.eigenvectors();
-
-        Eigen::Vector3d e_z_world = -gravity_metrics_.grav_w.normalized();
-        if(e_z_world.norm() < 0.5)
-        {
-            e_z_world = Eigen::Vector3d(0.0, 0.0, 1.0);
-        }
-        geometry_metrics_.e_z_body = R_il.transpose() * R_wi.transpose() * e_z_world;
-        geometry_metrics_.valid = geometry_snapshot_.valid;
-
-        geometry_metrics_.degenrate_trans =
-            (lambda_t_min < degeneracy_params_.lambda_thresh_trans);
-        geometry_metrics_.degenrate_rot =
-            (lambda_r_min < degeneracy_params_.lambda_thresh_rot);
-
     }
-    /****
-      [Degeneracy-Aware modification END: Degeneracy-Aware Subspace Projection]
-   */
-    solve_time_ += omp_get_wtime() - solve_start_;
+    for(int k = 0; k < 3; ++k)
+    {
+        geometry_metrics_.lambda_t[k] = saes_trans.eigenvalues()(k);
+        geometry_metrics_.lambda_r[k] = saes_rot.eigenvalues()(k);
+    }
+    geometry_metrics_.v_t_min = v_t_min;
+    geometry_metrics_.v_r_min = v_r_min;
+
+    const Eigen::Matrix3d& R_il = pending_geo_stats_.offset_R_L_I;
+    geometry_metrics_.V_t = R_il.transpose() * saes_trans.eigenvectors();
+    geometry_metrics_.V_r = R_il.transpose() * saes_rot.eigenvectors();
+
+    Eigen::Vector3d e_z_world = -gravity_metrics_.grav_w.normalized();
+    if(e_z_world.norm() < 0.5)
+    {
+        e_z_world = Eigen::Vector3d(0.0, 0.0, 1.0);
+    }
+    geometry_metrics_.e_z_body = R_il.transpose() * R_wi.transpose() * e_z_world;
+    geometry_metrics_.valid = geometry_snapshot_.valid;
+    geometry_metrics_.degenrate_trans = (lambda_t_min < degeneracy_params_.lambda_thresh_trans);
+    geometry_metrics_.degenrate_rot = (lambda_r_min < degeneracy_params_.lambda_thresh_rot);
+
+    solve_time_ += omp_get_wtime() - analysis_start;
 }
 
 /****
@@ -1776,10 +1790,22 @@ void LaserMapper::getCurrentOdomLidarPose(Eigen::Matrix3d& rot,
 
 state_ikfom LaserMapper::getCurrentState() const { return state_point_; }
 
+Eigen::Vector3d LaserMapper::getCurrentLidarVelOdom() const
+{
+    Eigen::Vector3d vel_imu(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    if(!latest_raw_gyr_imu_.allFinite())
+        return vel_imu;
+    const Eigen::Vector3d bg(state_point_.bg[0], state_point_.bg[1], state_point_.bg[2]);
+    const Eigen::Vector3d omega_imu = latest_raw_gyr_imu_ - bg;
+    const Eigen::Matrix3d R_wi = state_point_.rot.toRotationMatrix();
+    const Eigen::Vector3d t_il = state_point_.offset_T_L_I;
+    return vel_imu + R_wi * omega_imu.cross(t_il);
+}
+
 void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
 {
     const Eigen::Isometry3d current_pose = getCurrentOdomLidarPose();
-    const Eigen::Vector3d current_vel(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    const Eigen::Vector3d current_vel = getCurrentLidarVelOdom();
     Eigen::Matrix3d current_vel_cov = kf_.get_P().block<3, 3>(12, 12);
     current_vel_cov = 0.5 * (current_vel_cov + current_vel_cov.transpose());
     if(!current_vel_cov.allFinite())
@@ -1814,9 +1840,9 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
     if(post_reset_warmup_remaining_ > 0)
     {
         --post_reset_warmup_remaining_;
-        if(effct_feat_num_ < pgo_config_.takeover.min_healthy_matches)
+        if(effct_feat_num_ <= 0)
         {
-            if(nis_evidence_.observe(true, false))
+            if(nis_evidence_.observe(true, true))
             {
                 nis_quarantine_active_ = true;
                 const auto& safe = dynamic_keyframe_gate_.safeBias();
@@ -1917,6 +1943,21 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
                 vel_pos_cov += state_vel_lidar * (dt * dt);
             }
         }
+        // Account for frontend bias estimation uncertainty over the window dt.
+        const Eigen::Matrix3d cov_bg = kf_.get_P().block<3, 3>(15, 15);
+        const Eigen::Matrix3d cov_ba = kf_.get_P().block<3, 3>(18, 18);
+        const Eigen::Matrix3d R_li = imu_T_lidar.linear().transpose();
+        if(cov_bg.allFinite())
+        {
+            const Eigen::Matrix3d rot_bg_cov = (dt * dt) * (R_li * cov_bg * R_li.transpose());
+            sigma_imu.topLeftCorner<3, 3>() += 0.5 * (rot_bg_cov + rot_bg_cov.transpose());
+        }
+        if(cov_ba.allFinite())
+        {
+            const double half_dt2 = 0.5 * dt * dt;
+            const Eigen::Matrix3d pos_ba_cov = (half_dt2 * half_dt2) * (R_li * cov_ba * R_li.transpose());
+            vel_pos_cov += 0.5 * (pos_ba_cov + pos_ba_cov.transpose());
+        }
         sigma_imu.bottomRightCorner<3, 3>() += vel_pos_cov;
 
         const auto nis = pgo::evaluateSubspaceNis(
@@ -1924,9 +1965,6 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
             geometry_snapshot_, effct_feat_num_, pgo_config_.takeover);
         if(nis.triggered)
         {
-            nis_quarantine_active_ = true;
-            quarantine_safe_bg_ = safe_bg;
-            quarantine_safe_ba_ = safe_ba;
             FL_DETAIL("TAKEOVER", "nis_evidence", "window=" << window_name << " stamp=" << stamp
                             << " gamma=" << nis.gamma_subspace
                             << " full6=" << nis.gamma_full6
@@ -1953,6 +1991,9 @@ void LaserMapper::evaluateNisAndUpdateQuarantine(double stamp)
     {
         if(nis_evidence_.observe(true, effct_feat_num_ < pgo_config_.takeover.min_healthy_matches))
         {
+            nis_quarantine_active_ = true;
+            quarantine_safe_bg_ = safe_bg;
+            quarantine_safe_ba_ = safe_ba;
             FL_WARN("TAKEOVER", "quarantine", "stamp=" << stamp << " frame=" << frontend_frame_id_ << " matches=" << effct_feat_num_);
             return;
         }
@@ -2053,7 +2094,12 @@ void LaserMapper::applyPendingBackendReset()
     const Eigen::Isometry3d odom_T_map = map_T_odom.inverse();
     const Eigen::Isometry3d odom_T_lidar = odom_T_map * map_T_lidar;
     const Eigen::Isometry3d odom_T_imu = odom_T_lidar * imu_T_lidar.inverse();
-    const Eigen::Vector3d vel_odom = odom_T_map.linear() * vel_map;
+    const Eigen::Vector3d lidar_vel_odom = odom_T_map.linear() * vel_map;
+    const Eigen::Vector3d omega_reset = latest_raw_gyr_imu_.allFinite()
+        ? Eigen::Vector3d(latest_raw_gyr_imu_ - cmd.safe_bg)
+        : Eigen::Vector3d::Zero();
+    const Eigen::Vector3d vel_odom =
+        lidar_vel_odom - odom_T_imu.linear() * omega_reset.cross(imu_T_lidar.translation());
     const Eigen::Vector3d grav_odom = odom_T_map.linear() * cmd.gravity_map;
 
     state_ikfom reset_x = kf_.get_x();
@@ -2106,11 +2152,17 @@ void LaserMapper::applyPendingBackendReset()
         }
     }
     ikdtree_.ResetTree(clean_odom_pts);
-    p_imu_->set_last_lidar_end_time(target_stamp);
+    Localmap_Initialized_ = false;
+    const double reset_imu_stamp = std::max(target_stamp, cmd.stamp);
+    p_imu_->resetAfterTakeover(
+        reset_imu_stamp, grav_odom, reset_x.rot.toRotationMatrix(), cmd.safe_ba, cmd.safe_bg);
 
     if(cmd.branch == pgo::RecoveryBranch::BranchBNewSession)
     {
         path_.poses.clear();
+        gravity_metrics_.g_ref_init = false;
+        gravity_metrics_.grav_tilt_deg = 0.0;
+        gravity_metrics_.grav_tilt_dir = 0.0;
     }
     nis_quarantine_active_ = false;
     nis_evidence_.reset();
@@ -2240,7 +2292,7 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp)
     tmp_keyframe_.imu_T_lidar.translation() = state_point_.offset_T_L_I;
     tmp_keyframe_.degen_valid = geometry_snapshot_.valid;
     tmp_keyframe_.quarantined = nis_quarantine_active_;
-    tmp_keyframe_.vel_odom = Eigen::Vector3d(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    tmp_keyframe_.vel_odom = getCurrentLidarVelOdom();
     const auto& safe_b = dynamic_keyframe_gate_.safeBias();
     tmp_keyframe_.safe_bg = nis_quarantine_active_
         ? quarantine_safe_bg_
@@ -2504,6 +2556,13 @@ void LaserMapper::run()
             svd_time = 0;
             t0 = omp_get_wtime();
 
+            if(!Measures_.imu.empty())
+            {
+                const auto& last_imu_msg = Measures_.imu.back();
+                latest_raw_gyr_imu_ << last_imu_msg->angular_velocity.x,
+                                       last_imu_msg->angular_velocity.y,
+                                       last_imu_msg->angular_velocity.z;
+            }
             if(pgo_config_.takeover.enabled && p_imu_ -> initialized())
             {
                 const double mean_acc_norm = p_imu_ -> get_mean_acc().norm();
@@ -2672,7 +2731,22 @@ void LaserMapper::run()
        */
             typedef esekfom::esekf<state_ikfom, 12, input_ikfom>::cov cov23;
             P_pose_honest_ = kf_.get_P().block<6, 6>(0, 0);
-            const bool prior_tightened = false;
+            bool prior_tightened = false;
+            if(degeneracy_params_.mu_ieskf_decouple_en && geometry_snapshot_.mu_valid &&
+               degeneracy_params_.mu_bias_thresh > 0.0)
+            {
+                cov23 P_tight = kf_.get_P();
+                if(degen::tightenBiasPriorByMu(geometry_snapshot_.mu,
+                                               geometry_snapshot_.V_mu,
+                                               geometry_snapshot_.L_char,
+                                               degeneracy_params_.mu_bias_thresh,
+                                               degeneracy_params_.mu_min_weight,
+                                               P_tight))
+                {
+                    kf_.change_P(P_tight);
+                    prior_tightened = true;
+                }
+            }
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
@@ -2682,7 +2756,9 @@ void LaserMapper::run()
             geometry_snapshot_ = pgo::GeometrySnapshot();
             geometry_snapshot_.stamp = lidar_end_time_;
             geometry_snapshot_.frame_id = frontend_frame_id_;
+            pending_geo_stats_.valid = false;
             kf_.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            finalizeGeometryAnalysis();
             P_pose_post_ = kf_.get_P().block<6, 6>(0, 0);
             if(frontend_update_log_.is_open())
             {

@@ -32,6 +32,7 @@ This file implements loop detection and pose graph optimization.
 #include <omp.h>
 #include <pcl/point_cloud.h>
 #include <small_gicp/registration/registration_result.hpp>
+#include <tbb/global_control.h>
 #include <unordered_set>
 #include <utility>
 
@@ -170,6 +171,13 @@ void PgoBackend::start()
     //const Eigen::Isometry3d &transform;
     bool expected = false;
     if(!running_.compare_exchange_strong(expected, true)) return;
+    {
+        std::lock_guard<std::mutex> loop_lock(loop_mutex_);
+        loop_running_.store(true);
+        has_pending_loop_job_ = false;
+        completed_loop_batches_.clear();
+    }
+    loop_worker_thread_ = std::thread(&PgoBackend::loopWorkerLoop, this);
     worker_thread_ = std::thread(&PgoBackend::workerLoop, this);
 }
 
@@ -182,6 +190,21 @@ void PgoBackend::stop()
     queue_cv_.notify_all();
     if(worker_thread_.joinable())
         worker_thread_.join();
+    {
+        std::lock_guard<std::mutex> loop_lock(loop_mutex_);
+        loop_running_.store(false);
+    }
+    loop_cv_.notify_all();
+    if(loop_worker_thread_.joinable())
+        loop_worker_thread_.join();
+    if(drainCompletedLoopBatches(nullptr))
+    {
+        updateIsam();
+        updateMapToOdomCorrection();
+        ++graph_version_;
+        publishReadState();
+        writeOptimizationDiagnostics(0);
+    }
     writePoseHistory();
     if(!config_.diagnostics_directory.empty())
     {
@@ -231,6 +254,10 @@ bool PgoBackend::enqueueKeyframe(KeyFrameData keyframe)
 
 void PgoBackend::workerLoop()
 {
+    // Serialize GTSAM's internal TBB execution against concurrent OpenMP workers to
+    // prevent tbbmalloc / BayesTree thread contention under high loop-closure rates.
+    static const tbb::global_control tbb_serial(
+        tbb::global_control::max_allowed_parallelism, 1);
     // 每处理一帧就弹掉一帧
     while(true)
     {
@@ -289,9 +316,14 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         return false;
     }
 
-    // Reject before allocating IDs or adding velocity/bias priors.
-    if(keyframe.quarantined &&
-       (keyframes_.empty() || !pgo::hasCompleteImuInterval(keyframe.raw_imu_interval, keyframes_.back().stamp, keyframe.stamp)))
+    // Reject missing/corrupt IMU intervals on normal steps; only fall back after a
+    // multi-second quarantine gap (>5 s) so ring-buffer eviction cannot deadlock recovery.
+    const bool complete_imu = !keyframes_.empty() &&
+        pgo::hasCompleteImuInterval(keyframe.raw_imu_interval, keyframes_.back().stamp, keyframe.stamp);
+    const bool allow_gap_fallback = !keyframes_.empty() &&
+        keyframe.raw_imu_interval.size() >= 2 &&
+        (keyframe.stamp - keyframes_.back().stamp) > 5.0;
+    if(keyframe.quarantined && !complete_imu && !allow_gap_fallback)
     {
         FL_ERROR("KEYFRAME", "rejected", "frame=" << keyframe.frontend_frame_id << " reason=missing_anchor_or_incomplete_imu");
         return false;
@@ -325,7 +357,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 merged_cloud = voxelSelect(merged_cloud, config_.keyframe_voxel_leaf);
             }
             latest.cloud_lidar = std::move(merged_cloud);
-            if(latest.cloud_lidar && !latest.cloud_lidar->empty())
+            if((config_.enable_scan_context_loop || config_.takeover.enabled) &&
+               latest.cloud_lidar && !latest.cloud_lidar->empty())
             {
                 const gtsam::Symbol latest_sym('x', latest.id);
                 const Eigen::Isometry3d pose_map = optimized_estimates_.exists(latest_sym)
@@ -401,17 +434,41 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         const Eigen::Vector3d grav_map = gravity_reference_initialized_
             ? Eigen::Vector3d(G_m_s2 * gravity_reference_map_.unitVector())
             : Eigen::Vector3d(map_to_odom_.linear() * keyframe.gravity_odom);
+        const bool have_full_imu = pgo::hasCompleteImuInterval(
+            keyframe.raw_imu_interval, previous.stamp, keyframe.stamp);
         const auto pim_params = pgo::makeLidarPreintegrationParams(
             grav_map, keyframe.imu_T_lidar, config_.takeover);
+        const double integrate_t0 = have_full_imu
+            ? previous.stamp
+            : std::max(previous.stamp, keyframe.raw_imu_interval.front().stamp);
         const auto pim = pgo::integrateImuInterval(
-            keyframe.raw_imu_interval, previous.stamp, keyframe.stamp, pim_params, safe_bias);
+            keyframe.raw_imu_interval, integrate_t0, keyframe.stamp, pim_params, safe_bias);
 
         const gtsam::NavState pred_nav =
             pim.predict(gtsam::NavState(prev_pose, v_prev), safe_bias);
         current_initial_pose = pred_nav.pose();
 
-        graph_.add(gtsam::CombinedImuFactor(
-            prev_x, prev_v, current_symbol, curr_v, prev_b, curr_b, pim));
+        if(have_full_imu)
+        {
+            graph_.add(gtsam::CombinedImuFactor(
+                prev_x, prev_v, current_symbol, curr_v, prev_b, curr_b, pim));
+        }
+        else
+        {
+            const double dt_total = std::max(0.1, keyframe.stamp - previous.stamp);
+            const Eigen::Isometry3d rel_pred = toIsometry(prev_pose.between(pred_nav.pose()));
+            gtsam::Vector6 fallback_sigmas;
+            fallback_sigmas.head<3>().setConstant(std::max(0.2, 0.05 * dt_total));
+            fallback_sigmas.tail<3>().setConstant(std::max(1.0, 0.5 * dt_total));
+            graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                prev_x, current_symbol, toPose3(rel_pred),
+                gtsam::noiseModel::Diagonal::Sigmas(fallback_sigmas)));
+            graph_.add(gtsam::PriorFactor<gtsam::Vector3>(
+                curr_v, pred_nav.v(),
+                gtsam::noiseModel::Isotropic::Sigma(3, std::max(0.5, 0.2 * dt_total))));
+            graph_.add(gtsam::PriorFactor<gtsam::imuBias::ConstantBias>(
+                curr_b, safe_bias, gtsam::noiseModel::Isotropic::Sigma(6, 1e-2)));
+        }
         initial_estimates_.insert(curr_v, pred_nav.v());
         initial_estimates_.insert(curr_b, safe_bias);
         nav_augmented_ids_.insert(keyframe.id);
@@ -584,147 +641,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     }
     initial_estimates_.insert(current_symbol, current_initial_pose);
 
-    LoopConstraint best_constraint;
-    bool has_verified_loop = false;
-    const std::vector<std::size_t> candidate_indices =
-        keyframe.quarantined ? std::vector<std::size_t>{} : detectLoopCandidates(keyframe);
-    std::vector<LoopConstraint> attempted_loops;
-    for(const std::size_t candidate_index : candidate_indices)
-    {
-        LoopConstraint candidate_constraint;
-        const bool verified = verifyLoopByRegistration(keyframe, candidate_index, candidate_constraint);
-        if(loop_log_.is_open()) attempted_loops.push_back(candidate_constraint);
-        if(!verified)
-            continue;
-        if(!has_verified_loop || candidate_constraint.fitness_score < best_constraint.fitness_score)
-        {
-            best_constraint = candidate_constraint;
-            has_verified_loop = true;
-        }
-    }
-
-    for(const auto& loop : attempted_loops)
-        writeLoopDiagnostic(keyframe, loop, has_verified_loop && loop.target_id == best_constraint.target_id);
-
-    if(has_verified_loop)
-    {
-        bool accept_loop = true;
-        pgo::Matrix6 loop_cov = pgo::Matrix6::Identity();
-        double iso_sigma = std::max(0.1, std::sqrt(best_constraint.fitness_score));
-        loop_cov.diagonal().setConstant(iso_sigma * iso_sigma);
-
-        if(config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
-        {
-            pgo::Matrix6 path_cov = pgo::Matrix6::Zero();
-            bool found_target = false;
-            for(const auto& kf : keyframes_)
-            {
-                if(kf.id == best_constraint.target_id)
-                {
-                    found_target = true;
-                    continue;
-                }
-                if(!found_target)
-                    continue;
-                const Eigen::Matrix3d w_R_i =
-                    kf.odom_pose_lidar.linear() * kf.imu_T_lidar.linear().transpose();
-                path_cov += pgo::odomCovariance(
-                    kf.interval, kf.stamp, kf.frontend_frame_id,
-                    w_R_i, kf.imu_T_lidar, config_.odom_covariance);
-            }
-            const Eigen::Matrix3d w_R_i_cur =
-                keyframe.odom_pose_lidar.linear() * keyframe.imu_T_lidar.linear().transpose();
-            path_cov += pgo::odomCovariance(
-                keyframe.interval, keyframe.stamp, keyframe.frontend_frame_id,
-                w_R_i_cur, keyframe.imu_T_lidar, config_.odom_covariance);
-            path_cov = (0.5 * (path_cov + path_cov.transpose())).eval();
-            path_cov.diagonal().array() += 1e-9;
-
-            const pgo::Matrix6 I_odom_path = path_cov.inverse();
-            const double resid_scale = 2e-3 / std::max(2e-3, best_constraint.fitness_score);
-            pgo::Matrix6 I_loop = resid_scale * best_constraint.hessian;
-            I_loop = (0.5 * (I_loop + I_loop.transpose())).eval();
-            I_loop.diagonal().array() += 1e-9;
-
-            Eigen::GeneralizedSelfAdjointEigenSolver<pgo::Matrix6> gsae_loop(I_loop, I_odom_path);
-            if(gsae_loop.info() == Eigen::Success && gsae_loop.eigenvalues().allFinite())
-            {
-                best_constraint.mu_loop_min = std::max(0.0, gsae_loop.eigenvalues()(0));
-                if(best_constraint.mu_loop_min < config_.loop_mu_min_thresh)
-                {
-                    accept_loop = false;
-                    FL_WARN("LOOP", "rejected", "target=" << best_constraint.target_id
-                                    << " source=" << best_constraint.source_id
-                                    << " reason=low_mu_loop mu_loop_min=" << best_constraint.mu_loop_min);
-                }
-            }
-
-            if(accept_loop)
-            {
-                pgo::Matrix6 H_reg = best_constraint.hessian;
-                H_reg.diagonal().array() += 1e-9;
-                Eigen::SelfAdjointEigenSolver<pgo::Matrix6> es_h(H_reg);
-                if(es_h.info() == Eigen::Success && es_h.eigenvalues().allFinite() &&
-                   es_h.eigenvalues()(5) > 1e-9)
-                {
-                    const double s_min2 = std::max(1e-6, config_.loop_sigma_min * config_.loop_sigma_min);
-                    const double s_max2 = std::max(s_min2, config_.loop_sigma_max * config_.loop_sigma_max);
-                    const double strong_var = std::clamp(
-                        std::max(s_min2, best_constraint.fitness_score), s_min2, s_max2);
-                    const double lam_max = es_h.eigenvalues()(5);
-                    Eigen::Matrix<double, 6, 1> eig_vars;
-                    for(int k = 0; k < 6; ++k)
-                    {
-                        const double lam_k = std::max(1e-9, es_h.eigenvalues()(k));
-                        const double var_k = strong_var * (lam_max / lam_k);
-                        eig_vars(k) = std::clamp(var_k, s_min2, s_max2);
-                    }
-                    loop_cov = es_h.eigenvectors() * eig_vars.asDiagonal() *
-                               es_h.eigenvectors().transpose();
-                    loop_cov = (0.5 * (loop_cov + loop_cov.transpose())).eval();
-                }
-            }
-        }
-
-        if(accept_loop)
-        {
-            loop_constraints_.push_back(best_constraint);
-            FL_INFO("LOOP", "verified", "target="
-                            << best_constraint.target_id
-                            << " source=" << best_constraint.source_id
-                            << " fitness=" << best_constraint.fitness_score
-                            << " inliers=" << best_constraint.inlier_count
-                            << " mu_loop=" << best_constraint.mu_loop_min);
-            if(config_.enable_loop_factors)
-            {
-                gtsam::SharedNoiseModel noise;
-                if(config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
-                {
-                    const gtsam::SharedNoiseModel gauss =
-                        gtsam::noiseModel::Gaussian::Covariance(loop_cov);
-                    noise = config_.loop_cauchy_kernel_c > 0.0
-                        ? gtsam::noiseModel::Robust::Create(
-                              gtsam::noiseModel::mEstimator::Cauchy::Create(config_.loop_cauchy_kernel_c),
-                              gauss)
-                        : gauss;
-                }
-                else
-                {
-                    gtsam::Vector6 sigmas;
-                    sigmas << iso_sigma, iso_sigma, iso_sigma, iso_sigma, iso_sigma, iso_sigma;
-                    noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
-                }
-                graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
-                    gtsam::Symbol('x', best_constraint.target_id), current_symbol,
-                    toPose3(best_constraint.relative_pose), noise));
-                writeFactorDiagnostic("loop", best_constraint.target_id, keyframe.id,
-                                      best_constraint.relative_pose, loop_cov,
-                                      (config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
-                                          ? "mu_hessian" : "isotropic");
-                FL_DETAIL("LOOP", "inserted", "from=" << best_constraint.target_id << " to=" << best_constraint.source_id);
-            }
-        }
-    }
+    drainCompletedLoopBatches(nullptr);
 
     if(keyframe.action == pgo::KeyframeAction::InsertEntryAnchor)
     {
@@ -828,9 +745,18 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
             : Eigen::Vector3d(map_to_odom_.linear() * stored_kf.gravity_odom);
         if(stored_kf.raw_scan.raw_cloud && !stored_kf.raw_scan.raw_cloud->empty())
         {
+            Eigen::Vector3d imu_vel_map = opt_vel_map;
+            if(!stored_kf.raw_imu_interval.empty())
+            {
+                const Eigen::Vector3d gyr_corr =
+                    stored_kf.raw_imu_interval.back().gyr - stored_kf.safe_bg;
+                const Eigen::Matrix3d R_wi_end =
+                    opt_pose_map.linear() * stored_kf.imu_T_lidar.linear().transpose();
+                imu_vel_map -= R_wi_end * gyr_corr.cross(stored_kf.imu_T_lidar.translation());
+            }
             auto clean_cloud = pgo::deskewScanWithSafeBias(
                 stored_kf.raw_scan, stored_kf.raw_imu_interval,
-                opt_pose_map, opt_vel_map, grav_map, stored_kf.imu_T_lidar,
+                opt_pose_map, imu_vel_map, grav_map, stored_kf.imu_T_lidar,
                 stored_kf.safe_bg, stored_kf.safe_ba);
             if(config_.keyframe_voxel_leaf > 0.0 && !clean_cloud->empty())
             {
@@ -849,7 +775,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         in_blind_flight_ = false;
         stored_kf.raw_scan = pgo::RawScanEntry();
         stored_kf.raw_imu_interval.clear();
-        if(!stored_kf.scan_context.valid && stored_kf.cloud_lidar && !stored_kf.cloud_lidar->empty())
+        if((config_.enable_scan_context_loop || config_.takeover.enabled) &&
+           !stored_kf.scan_context.valid && stored_kf.cloud_lidar && !stored_kf.cloud_lidar->empty())
         {
             const Eigen::Isometry3d pose_map = optimized_estimates_.exists(current_symbol)
                 ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(current_symbol))
@@ -891,6 +818,19 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
        !archived_sessions_.empty() && !keyframes_.empty())
     {
         tryAutoCrossSessionLoop(keyframes_.size() - 1);
+    }
+    std::vector<std::size_t> candidate_indices;
+    if((config_.enable_loop_factors || loop_log_.is_open()) && !in_blind_flight_ &&
+       !frontend_reset_pending_.load(std::memory_order_acquire) &&
+       !keyframes_.empty() && !keyframes_.back().quarantined &&
+       keyframes_.size() > 1 &&
+       config_.loop_candidate_num > 0 && config_.loop_search_radius > 0.0)
+    {
+        candidate_indices = detectLoopCandidates(keyframes_.back());
+        if(!candidate_indices.empty())
+        {
+            enqueueLoopSearchJob(keyframes_.back(), candidate_indices);
+        }
     }
     updateMapToOdomCorrection();
     ++graph_version_;
@@ -952,54 +892,365 @@ void PgoBackend::addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const 
     ));
 }
 
-std::vector<std::size_t> PgoBackend::detectLoopCandidates(const KeyFrameData& current) const
+struct PgoBackend::SourceRegCache
+{
+    double voxel_leaf = 0.0;
+    pcl::PointCloud<PointType>::Ptr cloud_gicp;
+    std::shared_ptr<small_gicp::PointCloud> native;
+    std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>> tree;
+};
+
+void PgoBackend::enqueueLoopSearchJob(const KeyFrameData& current_kf, std::vector<std::size_t> candidate_indices)
+{
+    LoopSearchJob job;
+    job.session_generation = session_generation_.load(std::memory_order_acquire);
+    job.map_to_odom = map_to_odom_;
+    job.candidate_indices = std::move(candidate_indices);
+    job.current.id = current_kf.id;
+    job.current.session_id = current_kf.session_id;
+    job.current.export_id = current_kf.export_id;
+    job.current.stamp = current_kf.stamp;
+    job.current.frontend_frame_id = current_kf.frontend_frame_id;
+    job.current.odom_pose_lidar = current_kf.odom_pose_lidar;
+    job.current.imu_T_lidar = current_kf.imu_T_lidar;
+    job.current.cloud_lidar = current_kf.cloud_lidar;
+    if(config_.enable_scan_context_loop)
+    {
+        job.current.scan_context = current_kf.scan_context;
+    }
+
+    job.frames.reserve(keyframes_.size());
+    for(const auto& kf : keyframes_)
+    {
+        LoopFrameSnapshot snap;
+        snap.id = kf.id;
+        snap.stamp = kf.stamp;
+        snap.odom_pose_lidar = kf.odom_pose_lidar;
+        const gtsam::Symbol sym('x', kf.id);
+        snap.map_pose_lidar = optimized_estimates_.exists(sym)
+            ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(sym))
+            : (map_to_odom_ * kf.odom_pose_lidar);
+        snap.cloud_lidar = kf.cloud_lidar;
+        if(config_.enable_scan_context_loop)
+        {
+            snap.scan_context = kf.scan_context;
+        }
+        job.frames.push_back(std::move(snap));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        pending_loop_job_ = std::move(job);
+        has_pending_loop_job_ = true;
+    }
+    loop_cv_.notify_one();
+}
+
+void PgoBackend::loopWorkerLoop()
+{
+    while(true)
+    {
+        LoopSearchJob job;
+        {
+            std::unique_lock<std::mutex> lock(loop_mutex_);
+            loop_cv_.wait(lock, [this]{ return has_pending_loop_job_ || !loop_running_.load(); });
+            if(!loop_running_.load() && !has_pending_loop_job_)
+                break;
+            job = std::move(pending_loop_job_);
+            has_pending_loop_job_ = false;
+            loop_worker_busy_.store(true, std::memory_order_release);
+        }
+
+        CompletedLoopBatch result;
+        result.session_generation = job.session_generation;
+        result.current = job.current;
+
+        try
+        {
+            const std::vector<std::size_t>& candidate_indices = job.candidate_indices;
+            std::shared_ptr<SourceRegCache> source_cache;
+            if(!candidate_indices.empty() && job.current.cloud_lidar && !job.current.cloud_lidar->empty())
+            {
+                const double gicp_leaf = std::max(config_.gicp_voxel_leaf, config_.keyframe_voxel_leaf);
+                auto cache = std::make_shared<SourceRegCache>();
+                cache->voxel_leaf = gicp_leaf;
+                cache->cloud_gicp = voxelSelect(job.current.cloud_lidar, gicp_leaf);
+                if(cache->cloud_gicp && !cache->cloud_gicp->empty())
+                {
+                    cache->native = toSmallGicpCloud(*cache->cloud_gicp);
+                    cache->tree = std::make_shared<small_gicp::KdTree<small_gicp::PointCloud>>(
+                        cache->native, small_gicp::KdTreeBuilderOMP(2));
+                    small_gicp::estimate_covariances_omp(*cache->native, *cache->tree, 20, 2);
+                    source_cache = std::move(cache);
+                }
+            }
+
+            for(const std::size_t candidate_index : candidate_indices)
+            {
+                LoopConstraint candidate_constraint;
+                const bool verified = verifyLoopInFrames(
+                    job.current, job.frames, job.map_to_odom,
+                    candidate_index, candidate_constraint, source_cache.get());
+                if(loop_log_.is_open())
+                {
+                    result.attempted_loops.push_back(candidate_constraint);
+                }
+                if(!verified)
+                    continue;
+                if(!result.has_verified_loop ||
+                   candidate_constraint.fitness_score < result.best_constraint.fitness_score)
+                {
+                    result.best_constraint = candidate_constraint;
+                    result.has_verified_loop = true;
+                }
+            }
+        }
+        catch(const std::exception& error)
+        {
+            FL_WARN("LOOP", "async_error", "frame=" << job.current.frontend_frame_id << " reason=" << error.what());
+        }
+
+        if(!result.attempted_loops.empty() || result.has_verified_loop)
+        {
+            std::lock_guard<std::mutex> lock(loop_mutex_);
+            if(result.session_generation == session_generation_.load(std::memory_order_acquire))
+            {
+                completed_loop_batches_.push_back(std::move(result));
+            }
+        }
+        loop_worker_busy_.store(false, std::memory_order_release);
+    }
+}
+
+void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, const LoopConstraint& verified_loop)
+{
+    LoopConstraint best_constraint = verified_loop;
+    const gtsam::Symbol source_symbol('x', best_constraint.source_id);
+    const gtsam::Symbol target_symbol('x', best_constraint.target_id);
+    const bool source_exists =
+        optimized_estimates_.exists(source_symbol) || initial_estimates_.exists(source_symbol);
+    const bool target_exists =
+        optimized_estimates_.exists(target_symbol) || initial_estimates_.exists(target_symbol);
+    if(!source_exists || !target_exists)
+        return;
+
+    bool accept_loop = true;
+    pgo::Matrix6 loop_cov = pgo::Matrix6::Identity();
+    const double iso_sigma = std::max(0.1, std::sqrt(best_constraint.fitness_score));
+    loop_cov.diagonal().setConstant(iso_sigma * iso_sigma);
+
+    if(config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
+    {
+        pgo::Matrix6 path_cov = pgo::Matrix6::Zero();
+        bool found_target = false;
+        for(const auto& kf : keyframes_)
+        {
+            if(kf.id == best_constraint.target_id)
+            {
+                found_target = true;
+                continue;
+            }
+            if(!found_target)
+                continue;
+            if(kf.id > best_constraint.source_id)
+                break;
+            const Eigen::Matrix3d w_R_i =
+                kf.odom_pose_lidar.linear() * kf.imu_T_lidar.linear().transpose();
+            path_cov += pgo::odomCovariance(
+                kf.interval, kf.stamp, kf.frontend_frame_id,
+                w_R_i, kf.imu_T_lidar, config_.odom_covariance);
+        }
+        path_cov = (0.5 * (path_cov + path_cov.transpose())).eval();
+        path_cov.diagonal().array() += 1e-9;
+
+        const pgo::Matrix6 I_odom_path = path_cov.inverse();
+        const double resid_scale = 2e-3 / std::max(2e-3, best_constraint.fitness_score);
+        pgo::Matrix6 I_loop = resid_scale * best_constraint.hessian;
+        I_loop = (0.5 * (I_loop + I_loop.transpose())).eval();
+        I_loop.diagonal().array() += 1e-9;
+
+        Eigen::GeneralizedSelfAdjointEigenSolver<pgo::Matrix6> gsae_loop(I_loop, I_odom_path);
+        if(gsae_loop.info() == Eigen::Success && gsae_loop.eigenvalues().allFinite())
+        {
+            best_constraint.mu_loop_min = std::max(0.0, gsae_loop.eigenvalues()(0));
+            if(best_constraint.mu_loop_min < config_.loop_mu_min_thresh)
+            {
+                accept_loop = false;
+                FL_WARN("LOOP", "rejected", "target=" << best_constraint.target_id
+                                << " source=" << best_constraint.source_id
+                                << " reason=low_mu_loop mu_loop_min=" << best_constraint.mu_loop_min);
+            }
+        }
+
+        if(accept_loop)
+        {
+            pgo::Matrix6 H_reg = best_constraint.hessian;
+            H_reg.diagonal().array() += 1e-9;
+            Eigen::SelfAdjointEigenSolver<pgo::Matrix6> es_h(H_reg);
+            if(es_h.info() == Eigen::Success && es_h.eigenvalues().allFinite() &&
+               es_h.eigenvalues()(5) > 1e-9)
+            {
+                const double s_min2 = std::max(1e-6, config_.loop_sigma_min * config_.loop_sigma_min);
+                const double s_max2 = std::max(s_min2, config_.loop_sigma_max * config_.loop_sigma_max);
+                const double strong_var = std::clamp(
+                    std::max(s_min2, best_constraint.fitness_score), s_min2, s_max2);
+                const double lam_max = es_h.eigenvalues()(5);
+                Eigen::Matrix<double, 6, 1> eig_vars;
+                for(int k = 0; k < 6; ++k)
+                {
+                    const double lam_k = std::max(1e-9, es_h.eigenvalues()(k));
+                    const double var_k = strong_var * (lam_max / lam_k);
+                    eig_vars(k) = std::clamp(var_k, s_min2, s_max2);
+                }
+                loop_cov = es_h.eigenvectors() * eig_vars.asDiagonal() *
+                           es_h.eigenvectors().transpose();
+                loop_cov = (0.5 * (loop_cov + loop_cov.transpose())).eval();
+            }
+        }
+    }
+
+    if(accept_loop)
+    {
+        loop_constraints_.push_back(best_constraint);
+        FL_INFO("LOOP", "verified", "target="
+                        << best_constraint.target_id
+                        << " source=" << best_constraint.source_id
+                        << " fitness=" << best_constraint.fitness_score
+                        << " inliers=" << best_constraint.inlier_count
+                        << " mu_loop=" << best_constraint.mu_loop_min);
+        if(config_.enable_loop_factors)
+        {
+            gtsam::SharedNoiseModel noise;
+            if(config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
+            {
+                const gtsam::SharedNoiseModel gauss =
+                    gtsam::noiseModel::Gaussian::Covariance(loop_cov);
+                noise = config_.loop_cauchy_kernel_c > 0.0
+                    ? gtsam::noiseModel::Robust::Create(
+                          gtsam::noiseModel::mEstimator::Cauchy::Create(config_.loop_cauchy_kernel_c),
+                          gauss)
+                    : gauss;
+            }
+            else
+            {
+                gtsam::Vector6 sigmas;
+                sigmas << iso_sigma, iso_sigma, iso_sigma, iso_sigma, iso_sigma, iso_sigma;
+                noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+            }
+            graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                target_symbol, source_symbol,
+                toPose3(best_constraint.relative_pose), noise));
+            writeFactorDiagnostic("loop", best_constraint.target_id, current_kf.id,
+                                  best_constraint.relative_pose, loop_cov,
+                                  (config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
+                                      ? "mu_hessian" : "isotropic");
+            FL_DETAIL("LOOP", "inserted", "from=" << best_constraint.target_id << " to=" << best_constraint.source_id);
+        }
+    }
+}
+
+bool PgoBackend::drainCompletedLoopBatches(std::size_t* candidate_attempts_out)
+{
+    std::vector<CompletedLoopBatch> batches;
+    {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        if(completed_loop_batches_.empty())
+            return false;
+        batches.swap(completed_loop_batches_);
+    }
+
+    const std::size_t current_gen = session_generation_.load(std::memory_order_acquire);
+    bool added_factor = false;
+    std::size_t attempts = 0;
+    for(const auto& batch : batches)
+    {
+        if(batch.session_generation != current_gen)
+            continue;
+        attempts += batch.attempted_loops.size();
+        for(const auto& loop : batch.attempted_loops)
+        {
+            writeLoopDiagnostic(batch.current, loop,
+                                batch.has_verified_loop && loop.target_id == batch.best_constraint.target_id);
+        }
+        if(batch.has_verified_loop)
+        {
+            const std::size_t prev_loops = loop_constraints_.size();
+            applyVerifiedLoopConstraint(batch.current, batch.best_constraint);
+            if(loop_constraints_.size() > prev_loops)
+            {
+                added_factor = true;
+            }
+        }
+    }
+    if(candidate_attempts_out)
+        *candidate_attempts_out += attempts;
+    return added_factor;
+}
+
+std::vector<std::size_t> PgoBackend::detectLoopCandidatesInFrames(
+    const KeyFrameData& current,
+    const std::vector<LoopFrameSnapshot>& frames,
+    const Eigen::Isometry3d& map_to_odom) const
 {
     std::vector<std::pair<double, std::size_t>> matches;
     if(config_.loop_candidate_num <= 0 || config_.loop_search_radius <= 0.0) return {};
 
     const double radius_squared = config_.loop_search_radius * config_.loop_search_radius;
-    const Eigen::Vector3d current_map_position = (map_to_odom_ * current.odom_pose_lidar).translation();
-    for(std::size_t index = 0; index < keyframes_.size(); ++index)
+    const Eigen::Vector3d current_map_position = (map_to_odom * current.odom_pose_lidar).translation();
+    for(std::size_t index = 0; index < frames.size(); ++index)
     {
-        const KeyFrameData& candidate = keyframes_[index];
-        if(current.id <= candidate.id || 
-           current.id - candidate.id < static_cast<std::size_t>(std::max(0, config_.loop_min_index_gap)) || 
+        const LoopFrameSnapshot& candidate = frames[index];
+        if(current.id <= candidate.id ||
+           current.id - candidate.id < static_cast<std::size_t>(std::max(0, config_.loop_min_index_gap)) ||
            current.stamp - candidate.stamp < config_.loop_min_time_gap)
         {
             continue;
         }
-        Eigen::Vector3d candidate_map_position = candidate.odom_pose_lidar.translation();
-        const gtsam::Symbol candidate_symbol('x', candidate.id);
-        if(optimized_estimates_.exists(candidate_symbol))
-            candidate_map_position = optimized_estimates_.at<gtsam::Pose3>(candidate_symbol).translation();
-        const double squared_distance = (current_map_position - candidate_map_position).squaredNorm();
+        const double squared_distance = (current_map_position - candidate.map_pose_lidar.translation()).squaredNorm();
         if(squared_distance <= radius_squared)
             matches.emplace_back(squared_distance, index);
     }
 
     std::sort(matches.begin(), matches.end(),
-              [](const auto& lhs, const auto& rhs) {return lhs.first < rhs.first;}
-             );
-    if(matches.size() > static_cast<std::size_t>(config_.loop_candidate_num))
-        matches.resize(static_cast<std::size_t>(config_.loop_candidate_num));
+              [](const auto& lhs, const auto& rhs) {return lhs.first < rhs.first;});
 
+    const std::size_t max_total = static_cast<std::size_t>(config_.loop_candidate_num);
+    const std::size_t nms_gap = config_.loop_nms_index_gap > 0
+        ? static_cast<std::size_t>(config_.loop_nms_index_gap)
+        : 0u;
     std::vector<std::size_t> result;
-    result.reserve(matches.size());
+    result.reserve(max_total);
     std::unordered_set<std::size_t> selected_indices;
+    auto is_nms_suppressed = [&](std::size_t idx) -> bool {
+        if(nms_gap <= 1)
+            return false;
+        for(const std::size_t chosen : result)
+        {
+            const std::size_t diff = idx > chosen ? (idx - chosen) : (chosen - idx);
+            if(diff < nms_gap)
+                return true;
+        }
+        return false;
+    };
+
     for(const auto& match : matches)
     {
+        if(result.size() >= max_total)
+            break;
+        if(is_nms_suppressed(match.second))
+            continue;
         result.push_back(match.second);
         selected_indices.insert(match.second);
     }
 
-    if(config_.enable_scan_context_loop && current.scan_context.valid)
+    if(config_.enable_scan_context_loop && current.scan_context.valid && result.size() < max_total)
     {
         std::vector<std::pair<double, std::size_t>> sc_matches;
-        for(std::size_t index = 0; index < keyframes_.size(); ++index)
+        for(std::size_t index = 0; index < frames.size(); ++index)
         {
             if(selected_indices.count(index))
                 continue;
-            const KeyFrameData& candidate = keyframes_[index];
+            const LoopFrameSnapshot& candidate = frames[index];
             if(!candidate.scan_context.valid ||
                current.id <= candidate.id ||
                current.id - candidate.id < static_cast<std::size_t>(std::max(0, config_.loop_min_index_gap)) ||
@@ -1017,41 +1268,59 @@ std::vector<std::size_t> PgoBackend::detectLoopCandidates(const KeyFrameData& cu
         }
         std::sort(sc_matches.begin(), sc_matches.end(),
                   [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
-        const std::size_t max_total = static_cast<std::size_t>(config_.loop_candidate_num);
         for(const auto& sc_match : sc_matches)
         {
             if(result.size() >= max_total)
                 break;
+            if(is_nms_suppressed(sc_match.second))
+                continue;
             result.push_back(sc_match.second);
         }
     }
     return result;
 }
 
-pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::size_t candidate_index) const
+std::vector<std::size_t> PgoBackend::detectLoopCandidates(const KeyFrameData& current) const
+{
+    std::vector<LoopFrameSnapshot> frames;
+    frames.reserve(keyframes_.size());
+    for(const auto& kf : keyframes_)
+    {
+        LoopFrameSnapshot snap;
+        snap.id = kf.id;
+        snap.stamp = kf.stamp;
+        snap.odom_pose_lidar = kf.odom_pose_lidar;
+        const gtsam::Symbol sym('x', kf.id);
+        snap.map_pose_lidar = optimized_estimates_.exists(sym)
+            ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(sym))
+            : (map_to_odom_ * kf.odom_pose_lidar);
+        snap.cloud_lidar = kf.cloud_lidar;
+        if(config_.enable_scan_context_loop)
+            snap.scan_context = kf.scan_context;
+        frames.push_back(std::move(snap));
+    }
+    return detectLoopCandidatesInFrames(current, frames, map_to_odom_);
+}
+
+pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmapInFrames(
+    const std::vector<LoopFrameSnapshot>& frames,
+    const std::size_t candidate_index) const
 {
     pcl::PointCloud<PointType>::Ptr submap(new pcl::PointCloud<PointType>());
-    if(candidate_index >= keyframes_.size()) return submap;
+    if(candidate_index >= frames.size()) return submap;
 
     const std::size_t half_width = static_cast<std::size_t>(std::max(0, config_.loop_submap_half_width));
     const std::size_t begin = candidate_index > half_width ? candidate_index - half_width : 0;
-    const std::size_t end = std::min(keyframes_.size(), candidate_index + half_width +1);
-    Eigen::Isometry3d map_from_target = keyframes_[candidate_index].odom_pose_lidar;
-    const gtsam::Symbol target_symbol('x', keyframes_[candidate_index].id);
-    if(optimized_estimates_.exists(target_symbol))
-        map_from_target = toIsometry(optimized_estimates_.at<gtsam::Pose3>(target_symbol));
+    const std::size_t end = std::min(frames.size(), candidate_index + half_width + 1);
+    const Eigen::Isometry3d& map_from_target = frames[candidate_index].map_pose_lidar;
 
     for(std::size_t index = begin; index < end; ++index)
     {
-        if(!keyframes_[index].cloud_lidar || keyframes_[index].cloud_lidar -> empty())
+        if(!frames[index].cloud_lidar || frames[index].cloud_lidar -> empty())
             continue;
-        Eigen::Isometry3d map_from_lidar = map_to_odom_ * keyframes_[index].odom_pose_lidar;
-        const gtsam::Symbol symbol('x', keyframes_[index].id);
-        if(optimized_estimates_.exists(symbol))
-            map_from_lidar = toIsometry(optimized_estimates_.at<gtsam::Pose3>(symbol));
-        const Eigen::Isometry3d target_from_lidar = map_from_target.inverse() * map_from_lidar;
-        submap -> reserve(submap -> size() + keyframes_[index].cloud_lidar -> size());
-        for(const PointType& point_lidar : keyframes_[index].cloud_lidar -> points)
+        const Eigen::Isometry3d target_from_lidar = map_from_target.inverse() * frames[index].map_pose_lidar;
+        submap -> reserve(submap -> size() + frames[index].cloud_lidar -> size());
+        for(const PointType& point_lidar : frames[index].cloud_lidar -> points)
         {
             if(!std::isfinite(point_lidar.x) || !std::isfinite(point_lidar.y) || !std::isfinite(point_lidar.z))
                 continue;
@@ -1071,18 +1340,44 @@ pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::siz
     return submap;
 }
 
-bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std::size_t candidate_index, LoopConstraint& constraint, bool frontend_seed) const
+pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::size_t candidate_index) const
+{
+    std::vector<LoopFrameSnapshot> frames;
+    frames.reserve(keyframes_.size());
+    for(const auto& kf : keyframes_)
+    {
+        LoopFrameSnapshot snap;
+        snap.id = kf.id;
+        snap.stamp = kf.stamp;
+        snap.odom_pose_lidar = kf.odom_pose_lidar;
+        const gtsam::Symbol sym('x', kf.id);
+        snap.map_pose_lidar = optimized_estimates_.exists(sym)
+            ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(sym))
+            : kf.odom_pose_lidar;
+        snap.cloud_lidar = kf.cloud_lidar;
+        frames.push_back(std::move(snap));
+    }
+    return buildCandidatesSubmapInFrames(frames, candidate_index);
+}
+
+bool PgoBackend::verifyLoopInFrames(
+    const KeyFrameData& current,
+    const std::vector<LoopFrameSnapshot>& frames,
+    const Eigen::Isometry3d& map_to_odom,
+    const std::size_t candidate_index,
+    LoopConstraint& constraint,
+    const SourceRegCache* source_cache) const
 {
     constraint.source_id = current.id;
-    if(candidate_index < keyframes_.size()) constraint.target_id = keyframes_[candidate_index].id;
+    if(candidate_index < frames.size()) constraint.target_id = frames[candidate_index].id;
     constraint.rejection_reason = "invalid_input";
-    if(candidate_index >= keyframes_.size() || !current.cloud_lidar || current.cloud_lidar -> empty())
+    if(candidate_index >= frames.size() || !current.cloud_lidar || current.cloud_lidar -> empty())
         return false;
 
-    const KeyFrameData& candidate = keyframes_[candidate_index];
+    const LoopFrameSnapshot& candidate = frames[candidate_index];
     constraint.target_id = candidate.id;
     const double t_build_0 = omp_get_wtime();
-    pcl::PointCloud<PointType>::Ptr target_submap = buildCandidatesSubmap(candidate_index);
+    pcl::PointCloud<PointType>::Ptr target_submap = buildCandidatesSubmapInFrames(frames, candidate_index);
     if(target_submap -> empty())
     {
         constraint.rejection_reason = "empty_submap";
@@ -1090,133 +1385,156 @@ bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std
     }
     const double t_build_1 = omp_get_wtime();
 
-    Eigen::Isometry3d map_from_target = map_to_odom_ * candidate.odom_pose_lidar;
-    const gtsam::Symbol target_symbol('x', candidate.id);
-    if(optimized_estimates_.exists(target_symbol))
-        map_from_target = toIsometry(optimized_estimates_.at<gtsam::Pose3>(target_symbol));
+    const Eigen::Isometry3d& map_from_target = candidate.map_pose_lidar;
     const Eigen::Isometry3d odom_seed = candidate.odom_pose_lidar.inverse() * current.odom_pose_lidar;
-    const Eigen::Isometry3d initial_target_from_source = frontend_seed ? odom_seed :
-        Eigen::Isometry3d(map_from_target.inverse() * map_to_odom_ * current.odom_pose_lidar);
-    constraint.initial_relative_pose = initial_target_from_source;
+    const Eigen::Isometry3d graph_seed = map_from_target.inverse() * map_to_odom * current.odom_pose_lidar;
 
     const double gicp_leaf = std::max(config_.gicp_voxel_leaf, config_.keyframe_voxel_leaf);
-    pcl::PointCloud<PointType>::Ptr source_gicp = voxelSelect(current.cloud_lidar, gicp_leaf);
-    pcl::PointCloud<PointType>::Ptr target_gicp = voxelSelect(target_submap, gicp_leaf);
+    pcl::PointCloud<PointType>::Ptr source_gicp;
+    std::shared_ptr<small_gicp::PointCloud> source_native;
+    if(source_cache && source_cache->native && source_cache->cloud_gicp &&
+       std::abs(source_cache->voxel_leaf - gicp_leaf) < 1e-9)
+    {
+        source_gicp = source_cache->cloud_gicp;
+        source_native = source_cache->native;
+    }
+    else
+    {
+        source_gicp = voxelSelect(current.cloud_lidar, gicp_leaf);
+        if(!source_gicp->empty())
+        {
+            source_native = toSmallGicpCloud(*source_gicp);
+            small_gicp::KdTree<small_gicp::PointCloud> source_tree(source_native, small_gicp::KdTreeBuilderOMP(2));
+            small_gicp::estimate_covariances_omp(*source_native, source_tree, 20, 2);
+        }
+    }
 
-    constraint.source_points = source_gicp->size();
+    pcl::PointCloud<PointType>::Ptr target_gicp = voxelSelect(target_submap, gicp_leaf);
+    constraint.source_points = source_gicp ? source_gicp->size() : 0;
     constraint.target_points = target_gicp->size();
-    if(source_gicp -> empty() || target_gicp -> empty())
+    if(!source_gicp || source_gicp->empty() || target_gicp->empty())
     {
         constraint.rejection_reason = "empty_registration_cloud";
         return false;
     }
 
-    const double t_gicp_0 = omp_get_wtime();
-    auto source_native = toSmallGicpCloud(*source_gicp);
+    const double t_gicp_prep0 = omp_get_wtime();
     auto target_native = toSmallGicpCloud(*target_gicp);
-    small_gicp::KdTree<small_gicp::PointCloud> source_tree(source_native, small_gicp::KdTreeBuilderOMP(4));
-    small_gicp::KdTree<small_gicp::PointCloud> target_native_tree(target_native, small_gicp::KdTreeBuilderOMP(4));
-    small_gicp::estimate_covariances_omp(*source_native, source_tree, 20, 4);
-    small_gicp::estimate_covariances_omp(*target_native, target_native_tree, 20, 4);
+    small_gicp::KdTree<small_gicp::PointCloud> target_native_tree(target_native, small_gicp::KdTreeBuilderOMP(2));
+    small_gicp::estimate_covariances_omp(*target_native, target_native_tree, 20, 2);
 
     small_gicp::Registration<small_gicp::GICPFactor, small_gicp::ParallelReductionOMP> reg;
     reg.criteria.rotation_eps = 2e-3;
     reg.criteria.translation_eps = 5e-4;
-    reg.reduction.num_threads = 4;
+    reg.reduction.num_threads = 2;
     reg.rejector.max_dist_sq = config_.icp_max_correspondence * config_.icp_max_correspondence;
     reg.optimizer.max_iterations = std::max(1, config_.icp_max_iterations);
-    const small_gicp::RegistrationResult result = reg.align(
-        *target_native, *source_native, target_native_tree, initial_target_from_source);
 
-    auto aligned = pcl::make_shared<pcl::PointCloud<PointType>>();
-    pcl::transformPointCloud(*source_gicp, *aligned, result.T_target_source.matrix().cast<float>());
-    const Eigen::Matrix4d target_from_source = result.T_target_source.matrix();
-    const double t_gicp_1 = omp_get_wtime();
+    const Eigen::Isometry3d seed_difference = graph_seed.inverse() * odom_seed;
+    const bool allow_odom_retry =
+        seed_difference.translation().norm() > 0.5 ||
+        Eigen::AngleAxisd(seed_difference.linear()).angle() > 0.1;
 
-    int inlier_count = 0;
-    double squared_error_sum = 0.0;
-    if(result.converged && target_from_source.allFinite())
+    for(int seed_pass = 0; seed_pass < 2; ++seed_pass)
     {
-        pcl::KdTreeFLANN<PointType> target_tree;
-        target_tree.setInputCloud(target_submap);
+        const bool use_odom_seed = (seed_pass == 1);
+        const Eigen::Isometry3d initial_target_from_source = use_odom_seed ? odom_seed : graph_seed;
+        constraint.initial_relative_pose = initial_target_from_source;
+
+        const double t_gicp_0 = (seed_pass == 0) ? t_gicp_prep0 : omp_get_wtime();
+        const small_gicp::RegistrationResult result = reg.align(
+            *target_native, *source_native, target_native_tree, initial_target_from_source);
+        const Eigen::Matrix4d target_from_source = result.T_target_source.matrix();
+        const double t_gicp_1 = omp_get_wtime();
+
+        int inlier_count = 0;
+        double squared_error_sum = 0.0;
         const double max_squared_distance = config_.icp_max_correspondence * config_.icp_max_correspondence;
-
-        const std::size_t n_check = aligned->size();
-        std::vector<int> thread_inliers(omp_get_max_threads(), 0);
-        std::vector<double> thread_sq_errors(omp_get_max_threads(), 0.0);
-
-        #pragma omp parallel
+        if(result.converged && target_from_source.allFinite())
         {
-            const int tid = omp_get_thread_num();
-            int local_inliers = 0;
-            double local_sq = 0.0;
-            std::vector<int> nn_idx(1);
-            std::vector<float> nn_sq(1);
-
-            #pragma omp for nowait
-            for(std::size_t i = 0; i < n_check; ++i)
+            const std::size_t n_src = source_native->size();
+            for(std::size_t i = 0; i < n_src; ++i)
             {
-                if(target_tree.nearestKSearch((*aligned)[i], 1, nn_idx, nn_sq) > 0 && nn_sq.front() <= max_squared_distance)
+                const Eigen::Vector4d p_t = result.T_target_source * source_native->point(i);
+                std::size_t nn_idx = 0;
+                double nn_sq = 0.0;
+                if(target_native_tree.nearest_neighbor_search(p_t, &nn_idx, &nn_sq) &&
+                   nn_sq <= max_squared_distance)
                 {
-                    local_sq += nn_sq.front();
-                    ++local_inliers;
+                    ++inlier_count;
+                    squared_error_sum += nn_sq;
                 }
             }
-            thread_inliers[tid] = local_inliers;
-            thread_sq_errors[tid] = local_sq;
         }
+        const double fitness = inlier_count > 0
+            ? squared_error_sum / static_cast<double>(inlier_count)
+            : std::numeric_limits<double>::infinity();
+        const double inlier_ratio = source_native->empty()
+            ? 0.0
+            : static_cast<double>(inlier_count) / static_cast<double>(source_native->size());
 
-        for(std::size_t t = 0; t < thread_inliers.size(); ++t)
-        {
-            inlier_count += thread_inliers[t];
-            squared_error_sum += thread_sq_errors[t];
-        }
-    }
-    const double fitness = inlier_count > 0 ? squared_error_sum / static_cast<double>(inlier_count) : std::numeric_limits<double>::infinity();
-    const double inlier_ratio = aligned->empty() ? 0.0 : static_cast<double>(inlier_count) / static_cast<double>(aligned->size());
+        constraint.source_id = current.id;
+        constraint.target_id = candidate.id;
+        constraint.relative_pose.matrix() = target_from_source;
+        constraint.fitness_score = fitness;
+        constraint.inlier_count = inlier_count;
+        constraint.inlier_ratio = inlier_ratio;
+        constraint.converged = result.converged;
+        constraint.hessian = 0.5 * (result.H + result.H.transpose());
+        constraint.hessian_valid = result.converged && constraint.hessian.allFinite();
+        constraint.registration_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
+        constraint.rejection_reason = !result.converged ? "not_converged" :
+            !target_from_source.allFinite() ? "nonfinite_transform" :
+            inlier_count < config_.icp_min_inliers ? "too_few_inliers" :
+            inlier_ratio < config_.icp_min_inlier_ratio ? "low_inlier_ratio" :
+            !std::isfinite(fitness) ? "nonfinite_fitness" :
+            fitness > config_.icp_fitness_threshold ? "high_fitness" : "verified";
+        constraint.verified = constraint.rejection_reason == "verified";
 
-    constraint.source_id = current.id;
-    constraint.target_id = candidate.id;
-    constraint.relative_pose.matrix() = target_from_source;
-    constraint.fitness_score = fitness;
-    constraint.inlier_count = inlier_count;
-    constraint.inlier_ratio = inlier_ratio;
-    constraint.converged = result.converged;
-    constraint.hessian = 0.5 * (result.H + result.H.transpose());
-    constraint.hessian_valid = result.converged && constraint.hessian.allFinite();
-    constraint.registration_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
-    constraint.rejection_reason = !result.converged ? "not_converged" :
-        !target_from_source.allFinite() ? "nonfinite_transform" :
-        inlier_count < config_.icp_min_inliers ? "too_few_inliers" :
-        inlier_ratio < config_.icp_min_inlier_ratio ? "low_inlier_ratio" :
-        !std::isfinite(fitness) ? "nonfinite_fitness" :
-        fitness > config_.icp_fitness_threshold ? "high_fitness" : "verified";
-    constraint.verified = constraint.rejection_reason == "verified";
+        const double t_build_ms = (t_build_1 - t_build_0) * 1000.0;
+        const double t_gicp_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
+        FL_DETAIL("GICP", "attempt", "target=" << candidate.id
+                  << " source=" << current.id << " seed=" << (use_odom_seed ? "frontend" : "graph")
+                  << " converged=" << result.converged
+                  << " fitness=" << fitness << " inliers=" << inlier_count
+                  << " inlier_ratio=" << inlier_ratio
+                  << " submap_points=" << target_submap->size()
+                  << " source_points=" << source_gicp->size()
+                  << " target_points=" << target_gicp->size()
+                  << " build_ms=" << t_build_ms << " registration_ms=" << t_gicp_ms
+                  << " result=" << constraint.rejection_reason);
 
-    const double t_build_ms = (t_build_1 - t_build_0) * 1000.0;
-    const double t_gicp_ms = (t_gicp_1 - t_gicp_0) * 1000.0;
-    FL_DETAIL("GICP", "attempt", "target=" << candidate.id
-              << " source=" << current.id << " seed=" << (frontend_seed ? "frontend" : "graph") << " converged=" << result.converged
-              << " fitness=" << fitness << " inliers=" << inlier_count
-              << " inlier_ratio=" << inlier_ratio
-              << " submap_points=" << target_submap->size()
-              << " source_points=" << source_gicp->size()
-              << " target_points=" << target_gicp->size()
-              << " build_ms=" << t_build_ms << " registration_ms=" << t_gicp_ms
-              << " result=" << constraint.rejection_reason);
-
-    if(!constraint.verified && !frontend_seed)
-    {
-        const Eigen::Isometry3d seed_difference = initial_target_from_source.inverse() * odom_seed;
-        if(seed_difference.translation().norm() > 0.5 || Eigen::AngleAxisd(seed_difference.linear()).angle() > 0.1)
-        {
-            // A gravity/graph correction can move the seed out of the basin even
-            // while frontend relative odometry remains usable. One bounded retry,
-            // with exactly the same geometric acceptance thresholds.
-            return verifyLoopByRegistration(current, candidate_index, constraint, true);
-        }
+        if(constraint.verified || !allow_odom_retry)
+            break;
     }
     return constraint.verified;
+}
+
+bool PgoBackend::verifyLoopByRegistration(const KeyFrameData& current, const std::size_t candidate_index, LoopConstraint& constraint, bool frontend_seed) const
+{
+    std::vector<LoopFrameSnapshot> frames;
+    frames.reserve(keyframes_.size());
+    for(const auto& kf : keyframes_)
+    {
+        LoopFrameSnapshot snap;
+        snap.id = kf.id;
+        snap.stamp = kf.stamp;
+        snap.odom_pose_lidar = kf.odom_pose_lidar;
+        const gtsam::Symbol sym('x', kf.id);
+        snap.map_pose_lidar = optimized_estimates_.exists(sym)
+            ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(sym))
+            : (map_to_odom_ * kf.odom_pose_lidar);
+        snap.cloud_lidar = kf.cloud_lidar;
+        frames.push_back(std::move(snap));
+    }
+    if(frontend_seed && candidate_index < frames.size())
+    {
+        // Preserve caller-requested frontend seed when invoked directly.
+        KeyFrameData seeded = current;
+        seeded.odom_pose_lidar = current.odom_pose_lidar;
+        return verifyLoopInFrames(seeded, frames, Eigen::Isometry3d::Identity(), candidate_index, constraint, nullptr);
+    }
+    return verifyLoopInFrames(current, frames, map_to_odom_, candidate_index, constraint, nullptr);
 }
 
 void PgoBackend::updateIsam()
@@ -1476,13 +1794,35 @@ void PgoBackend::publishReadState()
     auto snapshot = std::make_shared<PgoSnapshot>();
     snapshot -> version = graph_version_.load();
     snapshot -> map_to_odom = map_to_odom_;
-    snapshot -> keyframes = keyframes_;
+    snapshot -> world_from_session = current_world_from_session_;
     snapshot -> loop_constraints = loop_constraints_;
+    snapshot -> keyframes.reserve(keyframes_.size());
     for(const KeyFrameData& keyframe : keyframes_)
     {
         const gtsam::Symbol symbol('x', keyframe.id);
         if(!optimized_estimates_.exists(symbol)) return;
+        KeyFrameData compact_kf = keyframe;
+        compact_kf.scan_context = pgo::ScanContextDescriptor();
+        compact_kf.raw_imu_interval.clear();
+        compact_kf.raw_scan = pgo::RawScanEntry();
+        snapshot -> keyframes.push_back(std::move(compact_kf));
         snapshot -> optimized_poses.push_back(toIsometry(optimized_estimates_.at<gtsam::Pose3>(symbol)));
+    }
+    for(const FrozenSession& session : archived_sessions_)
+    {
+        ArchivedSessionSnapshot archived;
+        archived.world_from_session = session.world_from_session;
+        archived.clouds.reserve(session.keyframes.size());
+        archived.poses.reserve(session.keyframes.size());
+        for(const KeyFrameData& kf : session.keyframes)
+        {
+            const gtsam::Symbol sym('x', kf.id);
+            if(!session.estimates.exists(sym))
+                continue;
+            archived.clouds.push_back(kf.cloud_lidar);
+            archived.poses.push_back(toIsometry(session.estimates.at<gtsam::Pose3>(sym)));
+        }
+        snapshot -> archived_sessions.push_back(std::move(archived));
     }
     std::lock_guard<std::mutex> lock(result_mutex_);
     published_snapshot_ = std::move(snapshot);
@@ -1633,17 +1973,17 @@ bool PgoBackend::verifyRobustSubmapRegistration(
 
     auto src_native = toSmallGicpCloud(*src_ds);
     auto tgt_native = toSmallGicpCloud(*tgt_ds);
-    small_gicp::KdTree<small_gicp::PointCloud> src_tree(src_native, small_gicp::KdTreeBuilderOMP(4));
-    small_gicp::KdTree<small_gicp::PointCloud> tgt_tree(tgt_native, small_gicp::KdTreeBuilderOMP(4));
-    small_gicp::estimate_covariances_omp(*src_native, src_tree, 10, 4);
-    small_gicp::estimate_covariances_omp(*tgt_native, tgt_tree, 10, 4);
+    small_gicp::KdTree<small_gicp::PointCloud> src_tree(src_native, small_gicp::KdTreeBuilderOMP(2));
+    small_gicp::KdTree<small_gicp::PointCloud> tgt_tree(tgt_native, small_gicp::KdTreeBuilderOMP(2));
+    small_gicp::estimate_covariances_omp(*src_native, src_tree, 10, 2);
+    small_gicp::estimate_covariances_omp(*tgt_native, tgt_tree, 10, 2);
 
     using RobustGicp = small_gicp::RobustFactor<small_gicp::Cauchy, small_gicp::GICPFactor>;
     small_gicp::Registration<RobustGicp, small_gicp::ParallelReductionOMP> reg;
     reg.point_factor.robust_kernel.c = std::max(0.05, config_.takeover.cauchy_kernel_c);
     reg.criteria.rotation_eps = 2e-3;
     reg.criteria.translation_eps = 5e-4;
-    reg.reduction.num_threads = 4;
+    reg.reduction.num_threads = 2;
     reg.rejector.max_dist_sq = config_.icp_max_correspondence * config_.icp_max_correspondence;
     reg.optimizer.max_iterations = std::max(20, config_.icp_max_iterations);
 
@@ -1756,6 +2096,11 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
                 ? Eigen::Vector3d(optimized_estimates_.at<gtsam::Vector3>(exit_v))
                 : latest_blind_vel_map_;
 
+            // Align frontend odom cleanly back to map on Branch A hot reset so odom does not stay
+            // stranded in poisoned coordinates. keyframes.csv was already logged with raw frontend pose.
+            exit_kf.odom_pose_lidar = opt_pose;
+            map_to_odom_.setIdentity();
+
             pending_reset_ = pgo::FrontendResetCommand();
             pending_reset_.branch = pgo::RecoveryBranch::BranchAHotReset;
             {
@@ -1832,6 +2177,11 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
         std::lock_guard<std::mutex> queue_lock(queue_mutex_);
         frontend_reset_pending_.store(true, std::memory_order_release);
         new_generation = session_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    {
+        std::lock_guard<std::mutex> loop_lock(loop_mutex_);
+        has_pending_loop_job_ = false;
+        completed_loop_batches_.clear();
     }
     keyframes_.clear();
     loop_constraints_.clear();

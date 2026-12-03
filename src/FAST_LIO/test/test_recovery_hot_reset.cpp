@@ -598,6 +598,101 @@ TEST(RecoveryHotResetTest, InvertedGravityStitchRestoresSessionGravityForSubsequ
     backend.stop();
 }
 
+TEST(RecoveryHotResetTest, BranchAHotResetRealignsMapToOdomAndAvoidsJump)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.keyframe_voxel_leaf = 0.0;
+    cfg.gicp_voxel_leaf = 0.25;
+    cfg.icp_min_inliers = 30;
+    cfg.icp_min_inlier_ratio = 0.3;
+    cfg.icp_max_correspondence = 1.5;
+    cfg.icp_fitness_threshold = 0.25;
+    cfg.takeover.enabled = true;
+    cfg.takeover.recovery_healthy_streak = 1;
+    cfg.takeover.convergence_radius_m = 5.0;
+    cfg.takeover.exit_lambda_thresh = 0.03;
+    cfg.takeover.acc_cov = 0.01;
+    cfg.takeover.gyr_cov = 0.001;
+
+    PgoBackend backend(cfg);
+    backend.start();
+
+    KeyFrameData kf0;
+    kf0.stamp = 1.0;
+    kf0.vel_odom = Eigen::Vector3d(1.0, 0.0, 0.0);
+    kf0.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    kf0.cloud_lidar = make3DRoomCloud(Eigen::Vector3d::Zero());
+    ASSERT_TRUE(backend.enqueueKeyframe(kf0));
+
+    KeyFrameData exit_kf;
+    exit_kf.stamp = 1.5;
+    exit_kf.frontend_frame_id = 1;
+    exit_kf.quarantined = true;
+    exit_kf.odom_pose_lidar.translation() = Eigen::Vector3d(500.0, -400.0, 50.0); // Poisoned!
+    exit_kf.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    exit_kf.cloud_lidar = make3DRoomCloud(Eigen::Vector3d(-0.5, 0.0, 0.0));
+    for(int i = 0; i <= 50; ++i)
+    {
+        exit_kf.raw_imu_interval.push_back(
+            {1.0 + 0.01 * i, Eigen::Vector3d(0.0, 0.0, G_m_s2), Eigen::Vector3d::Zero()});
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(exit_kf));
+
+    pgo::FrontendResetCommand cmd;
+    for(int iter = 0; iter < 150 && !backend.popPendingReset(cmd); ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(cmd.branch, pgo::RecoveryBranch::BranchAHotReset);
+    Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
+    ASSERT_TRUE(backend.getMapToOdom(map_to_odom));
+    EXPECT_LT(map_to_odom.translation().norm(), 1e-6);
+    EXPECT_LT((map_to_odom.linear() - Eigen::Matrix3d::Identity()).norm(), 1e-6);
+
+    const auto kfs = backend.getKeyframesSnapshot();
+    ASSERT_EQ(kfs.size(), 2u);
+    EXPECT_LT((kfs.back().odom_pose_lidar.translation() - cmd.map_T_lidar.translation()).norm(), 1e-6);
+    backend.stop();
+}
+
+TEST(RecoveryHotResetTest, QuarantinedGapFallbackAvoidsPermanentIncompleteImuDeadlock)
+{
+    PgoConfig cfg;
+    cfg.enabled = true;
+    cfg.takeover.enabled = true;
+    PgoBackend backend(cfg);
+    backend.start();
+
+    KeyFrameData anchor;
+    anchor.stamp = 1.0;
+    anchor.frontend_frame_id = 1;
+    anchor.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    ASSERT_TRUE(backend.enqueueKeyframe(anchor));
+
+    // Simulate >5s quarantine gap where earlier IMU samples were evicted from ring buffer
+    KeyFrameData lagged;
+    lagged.stamp = 8.0;
+    lagged.frontend_frame_id = 2;
+    lagged.quarantined = true;
+    lagged.gravity_odom = Eigen::Vector3d(0.0, 0.0, -G_m_s2);
+    for(int i = 0; i <= 20; ++i)
+    {
+        lagged.raw_imu_interval.push_back(
+            {6.0 + 0.1 * i, Eigen::Vector3d(0.0, 0.0, G_m_s2), Eigen::Vector3d::Zero()});
+    }
+    ASSERT_TRUE(backend.enqueueKeyframe(lagged));
+
+    for(int iter = 0; iter < 100 && backend.getGraphVersion() < 2; ++iter)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    backend.stop();
+    const auto kfs = backend.getKeyframesSnapshot();
+    ASSERT_EQ(kfs.size(), 2u);
+    EXPECT_DOUBLE_EQ(kfs.back().stamp, 8.0);
+}
+
 } // namespace
 
 int main(int argc, char** argv)

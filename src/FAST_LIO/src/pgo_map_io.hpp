@@ -9,8 +9,8 @@
 
 namespace pgo
 {
-// Same active-session map for publication and final PCD export. Unstitched
-// archived sessions do not share this map frame and must not be concatenated.
+// Same active-session map for publication and final PCD export. Archived
+// sessions are transformed into the active map frame using world_from_session.
 inline pcl::PointCloud<PointType>::Ptr buildGlobalMap(const PgoSnapshot& snapshot, double voxel_leaf)
 {
     if(snapshot.keyframes.size() != snapshot.optimized_poses.size())
@@ -23,6 +23,34 @@ inline pcl::PointCloud<PointType>::Ptr buildGlobalMap(const PgoSnapshot& snapsho
     }
     pcl::PointCloud<PointType>::Ptr cloud(new pcl::PointCloud<PointType>());
     cloud -> header.frame_id = "map";
+    const Eigen::Isometry3d active_from_world = snapshot.world_from_session.inverse();
+    for(const auto& session : snapshot.archived_sessions)
+    {
+        if(session.clouds.size() != session.poses.size())
+            continue;
+        const Eigen::Isometry3d active_from_session =
+            active_from_world * session.world_from_session;
+        for(std::size_t i = 0; i < session.clouds.size(); ++i)
+        {
+            const auto& local_cloud = session.clouds[i];
+            if(!local_cloud)
+                continue;
+            const Eigen::Isometry3d active_T_kf = active_from_session * session.poses[i];
+            if(!active_T_kf.matrix().allFinite())
+                continue;
+            for(const PointType& point : local_cloud -> points)
+            {
+                const Eigen::Vector3d xyz = active_T_kf * Eigen::Vector3d(point.x, point.y, point.z);
+                if(!xyz.allFinite())
+                    continue;
+                PointType world = point;
+                world.x = xyz.x();
+                world.y = xyz.y();
+                world.z = xyz.z();
+                cloud -> push_back(world);
+            }
+        }
+    }
     for(std::size_t i = 0; i < snapshot.keyframes.size(); ++i)
     {
         const auto& local_cloud = snapshot.keyframes[i].cloud_lidar;

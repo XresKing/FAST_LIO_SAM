@@ -149,6 +149,7 @@ struct PgoConfig {
     bool enable_loop_factors     = false;
     int loop_min_index_gap       = 50;
     int loop_candidate_num       = 5;
+    int loop_nms_index_gap       = 5;
     int loop_submap_half_width   = 10;
     double loop_min_time_gap     = 30.0;
     double loop_search_radius    = 15.0;
@@ -234,12 +235,20 @@ struct CrossSessionStitch
     double fitness_score = 0.0;
 };
 
+struct ArchivedSessionSnapshot {
+    Eigen::Isometry3d world_from_session = Eigen::Isometry3d::Identity();
+    std::vector<pcl::PointCloud<PointType>::ConstPtr> clouds;
+    std::vector<Eigen::Isometry3d> poses;
+};
+
 struct PgoSnapshot {
     std::size_t version = 0;
     Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d world_from_session = Eigen::Isometry3d::Identity();
     std::vector<KeyFrameData> keyframes;
     std::vector<Eigen::Isometry3d> optimized_poses;
     std::vector<LoopConstraint> loop_constraints;
+    std::vector<ArchivedSessionSnapshot> archived_sessions;
 };
 
 class PgoBackend 
@@ -277,13 +286,58 @@ public:
                                bool merge_into_active_session = false);
 
 private:
+    struct SourceRegCache;
+    struct LoopFrameSnapshot
+    {
+        std::size_t id = 0;
+        double stamp = 0.0;
+        Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
+        Eigen::Isometry3d map_pose_lidar = Eigen::Isometry3d::Identity();
+        pcl::PointCloud<PointType>::Ptr cloud_lidar;
+        pgo::ScanContextDescriptor scan_context;
+    };
+    struct LoopSearchJob
+    {
+        std::size_t session_generation = 0;
+        KeyFrameData current;
+        std::vector<LoopFrameSnapshot> frames;
+        std::vector<std::size_t> candidate_indices;
+        Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
+    };
+    struct CompletedLoopBatch
+    {
+        std::size_t session_generation = 0;
+        KeyFrameData current;
+        std::vector<LoopConstraint> attempted_loops;
+        bool has_verified_loop = false;
+        LoopConstraint best_constraint;
+    };
+
     void workerLoop();
+    void loopWorkerLoop();
+    void enqueueLoopSearchJob(const KeyFrameData& current_kf, std::vector<std::size_t> candidate_indices);
+    bool drainCompletedLoopBatches(std::size_t* candidate_attempts_out = nullptr);
+    void applyVerifiedLoopConstraint(const KeyFrameData& current_kf, const LoopConstraint& verified_loop);
     bool processKeyframe(KeyFrameData keyframe);
     void addOdomFactor(const KeyFrameData& previous, const KeyFrameData& current);
     void addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData& previous, const KeyFrameData& current);
     std::vector<std::size_t> detectLoopCandidates(const KeyFrameData& current) const;
+    std::vector<std::size_t> detectLoopCandidatesInFrames(
+        const KeyFrameData& current,
+        const std::vector<LoopFrameSnapshot>& frames,
+        const Eigen::Isometry3d& map_to_odom) const;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmap(std::size_t candidate_index) const;
+    pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmapInFrames(
+        const std::vector<LoopFrameSnapshot>& frames,
+        std::size_t candidate_index) const;
     bool verifyLoopByRegistration(const KeyFrameData& current, std::size_t candidate_index, LoopConstraint& constraint, bool frontend_seed = false) const;
+    bool verifyLoopInFrames(
+        const KeyFrameData& current,
+        const std::vector<LoopFrameSnapshot>& frames,
+        const Eigen::Isometry3d& map_to_odom,
+        std::size_t candidate_index,
+        LoopConstraint& constraint,
+        const SourceRegCache* source_cache = nullptr) const;
     // gtsam::noiseModel::Diagonal::shared_ptr calculateDynamicNoiseModel(const LoopConstraint& constraint) const;
     void updateIsam();
     void updateMapToOdomCorrection();
@@ -320,6 +374,14 @@ private:
     PgoConfig config_;
     std::thread worker_thread_;
     std::atomic<bool> running_{false};
+    std::thread loop_worker_thread_;
+    std::atomic<bool> loop_running_{false};
+    std::atomic<bool> loop_worker_busy_{false};
+    mutable std::mutex loop_mutex_;
+    std::condition_variable loop_cv_;
+    bool has_pending_loop_job_ = false;
+    LoopSearchJob pending_loop_job_;
+    std::vector<CompletedLoopBatch> completed_loop_batches_;
     std::atomic<std::size_t> next_keyframe_id_{0};
     std::atomic<std::size_t> next_export_id_{0};
     std::atomic<std::size_t> session_generation_{0};

@@ -82,6 +82,30 @@ void set_last_lidar_end_time(double t)
   last_lidar_end_time_ = t;
 }
 
+void resetAfterTakeover(double stamp,
+                        const V3D& grav_world,
+                        const M3D& R_wi,
+                        const V3D& ba,
+                        const V3D& bg)
+{
+  last_lidar_end_time_ = stamp;
+  angvel_last = Zero3d;
+  acc_s_last = Zero3d;
+  IMUpose.clear();
+  v_imu_.clear();
+  sensor_msgs::ImuPtr neutral(new sensor_msgs::Imu());
+  neutral->header.stamp = ros::Time().fromSec(stamp);
+  const double scale = mean_acc.norm() > 1e-6 ? mean_acc.norm() / G_m_s2 : 1.0;
+  const V3D acc_imu = (R_wi.transpose() * (-grav_world) + ba) * scale;
+  neutral->linear_acceleration.x = acc_imu.x();
+  neutral->linear_acceleration.y = acc_imu.y();
+  neutral->linear_acceleration.z = acc_imu.z();
+  neutral->angular_velocity.x = bg.x();
+  neutral->angular_velocity.y = bg.y();
+  neutral->angular_velocity.z = bg.z();
+  last_imu_ = neutral;
+}
+
 /****
     [Degeneracy-Aware modification END: Degeneracy-Aware project]
  */
