@@ -39,6 +39,7 @@
 #include "inertial_takeover.hpp"
 #include "pgo_measurements.hpp"
 #include "scan_context.hpp"
+#include "structural_priors.hpp"
 
 #include <condition_variable>
 #include<atomic>
@@ -193,6 +194,7 @@ struct PgoConfig {
     double cross_session_stitch_cooldown_sec = 0.0;
     int cross_session_max_attempts = 0;
     pgo::TakeoverConfig takeover;
+    pgo::StructuralPriorConfig structural;
 };
 
 struct LoopConstraint {
@@ -440,6 +442,8 @@ private:
     std::ofstream keyframe_log_, pose_history_log_, batch_log_, factor_log_;
     std::ofstream loop_log_, gravity_log_, residual_log_;
     std::size_t last_pose_history_batch_ = 0;
+    pgo::StructuralPriorManager structural_priors_;
+    double arc_len_m_ = 0.0;
 };
 
 

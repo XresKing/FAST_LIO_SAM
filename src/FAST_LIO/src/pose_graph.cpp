@@ -154,7 +154,8 @@ gtsam::ISAM2Params makeIsamParams()
 }  // namespace
 
 // 超绝构建函数
-PgoBackend::PgoBackend(const PgoConfig& config) : config_(config), isam_(makeIsamParams())
+PgoBackend::PgoBackend(const PgoConfig& config)
+    : config_(config), isam_(makeIsamParams()), structural_priors_(config.structural)
 {
     initializeDiagnostics();
 }
@@ -380,6 +381,22 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         return true;
     }
 
+    const std::size_t saved_next_kf_id = next_keyframe_id_.load(std::memory_order_acquire);
+    const std::size_t saved_next_export_id = next_export_id_.load(std::memory_order_acquire);
+    const double saved_arc_len_m = arc_len_m_;
+    const std::set<std::size_t> saved_nav_augmented_ids = nav_augmented_ids_;
+    const bool saved_grav_init = gravity_reference_initialized_;
+    const gtsam::Unit3 saved_grav_ref = gravity_reference_map_;
+    const std::vector<Eigen::Vector3d> saved_grav_buf = gravity_consensus_buffer_;
+    const pgo::StructuralPriorManager saved_structural_priors = structural_priors_;
+    const std::size_t saved_loop_count = loop_constraints_.size();
+    const bool saved_has_entry_anchor = has_active_entry_anchor_;
+    const std::size_t saved_entry_anchor_id = active_entry_anchor_id_;
+    const double saved_covis_stamp = last_covisibility_stamp_;
+
+    KeyFrameData stored_kf;
+    try
+    {
     keyframe.id = next_keyframe_id_.fetch_add(1, std::memory_order_acq_rel);
     keyframe.session_id = current_session_id_;
     keyframe.export_id = next_export_id_.fetch_add(1, std::memory_order_acq_rel);
@@ -641,6 +658,37 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     }
     initial_estimates_.insert(current_symbol, current_initial_pose);
 
+    if(!keyframes_.empty())
+    {
+        arc_len_m_ += (keyframes_.back().odom_pose_lidar.translation() - keyframe.odom_pose_lidar.translation()).norm();
+    }
+    const Eigen::Isometry3d curr_world_T_lidar = toIsometry(current_initial_pose);
+    Eigen::Vector3d gravity_down_lidar = Eigen::Vector3d::Zero();
+    const Eigen::Vector3d* gravity_down_ptr = nullptr;
+    if(gravity_reference_initialized_)
+    {
+        gravity_down_lidar =
+            (curr_world_T_lidar.linear().transpose() * gravity_reference_map_.unitVector()).normalized();
+        gravity_down_ptr = &gravity_down_lidar;
+    }
+    else if(valid_gravity)
+    {
+        gravity_down_lidar = -gravity.acceleration_lidar.normalized();
+        gravity_down_ptr = &gravity_down_lidar;
+    }
+    (void)structural_priors_.processKeyframe(
+        keyframe.id,
+        arc_len_m_,
+        curr_world_T_lidar,
+        keyframe.cloud_lidar,
+        keyframe.geometry,
+        gravity_down_ptr,
+        keyframe.quarantined,
+        isam_,
+        graph_,
+        initial_estimates_,
+        optimized_estimates_);
+
     drainCompletedLoopBatches(nullptr);
 
     if(keyframe.action == pgo::KeyframeAction::InsertEntryAnchor)
@@ -718,8 +766,29 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         }
     }
 
-    KeyFrameData stored_kf = keyframe;
+    stored_kf = keyframe;
     updateIsam();
+    }
+    catch(...)
+    {
+        next_keyframe_id_.store(saved_next_kf_id, std::memory_order_release);
+        next_export_id_.store(saved_next_export_id, std::memory_order_release);
+        arc_len_m_ = saved_arc_len_m;
+        nav_augmented_ids_ = saved_nav_augmented_ids;
+        gravity_reference_initialized_ = saved_grav_init;
+        gravity_reference_map_ = saved_grav_ref;
+        gravity_consensus_buffer_ = saved_grav_buf;
+        structural_priors_ = saved_structural_priors;
+        if(loop_constraints_.size() > saved_loop_count)
+            loop_constraints_.resize(saved_loop_count);
+        has_active_entry_anchor_ = saved_has_entry_anchor;
+        active_entry_anchor_id_ = saved_entry_anchor_id;
+        last_covisibility_stamp_ = saved_covis_stamp;
+        graph_.resize(0);
+        initial_estimates_.clear();
+        throw;
+    }
+    const gtsam::Symbol current_symbol('x', stored_kf.id);
     if(keyframe_log_.is_open())
     {
         keyframe_log_ << graph_version_.load() + 1 << ',' << stored_kf.export_id << ','
@@ -1559,12 +1628,14 @@ void PgoBackend::updateIsam()
             residual_log_.close();
         }
     }
+    gtsam::ISAM2 isam_backup = isam_;
     try
     {
         isam_.update(graph_, initial_estimates_);
     }
     catch(...)
     {
+        isam_ = std::move(isam_backup);
         graph_.resize(0);
         initial_estimates_.clear();
         throw;
@@ -1669,7 +1740,11 @@ void PgoBackend::writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& fac
         if(!factor) continue;
         const char* type = dynamic_cast<const gtsam::Pose3AttitudeFactor*>(factor) ? "gravity" :
             dynamic_cast<const gtsam::CombinedImuFactor*>(factor) ? "imu" :
-            dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(factor) ? "prior" : "between";
+            dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(factor) ? "prior" :
+            (dynamic_cast<const gtsam::OrientedPlane3Factor*>(factor) ||
+             dynamic_cast<const pgo::LocalPlane3Factor*>(factor) ||
+             dynamic_cast<const pgo::LocalPlaneAnchorFactor*>(factor)) ? "plane" :
+            dynamic_cast<const pgo::CylinderSectionFactor*>(factor) ? "cylinder" : "between";
         const gtsam::Vector error = factor->unwhitenedError(values);
         const auto& keys = factor->keys();
         residual_log_ << graph_version_.load() + 1 << ',' << phase << ',' << offset + i << ','
@@ -2186,6 +2261,8 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
     keyframes_.clear();
     loop_constraints_.clear();
     nav_augmented_ids_.clear();
+    structural_priors_.resetSession();
+    arc_len_m_ = 0.0;
     has_active_entry_anchor_ = false;
     isam_ = gtsam::ISAM2(makeIsamParams());
     graph_.resize(0);
@@ -2380,6 +2457,10 @@ bool PgoBackend::tryCrossSessionStitchLocked(
         {
             const Eigen::Vector3d v_wB = kv.value.cast<gtsam::Vector3>();
             joint_init.insert(nk, gtsam::Vector3(wA_T_wB.linear() * v_wB));
+        }
+        else if(s.chr() == 'p')
+        {
+            joint_init.insert(nk, kv.value);
         }
         else
         {

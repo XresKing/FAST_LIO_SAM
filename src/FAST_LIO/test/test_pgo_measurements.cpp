@@ -1,6 +1,8 @@
 #include "pgo_measurements.hpp"
 #include "pose_graph.hpp"
+#include "structural_priors.hpp"
 #include <gtest/gtest.h>
+#include <gtsam/base/numericalDerivative.h>
 #include <gtsam/navigation/AttitudeFactor.h>
 #include <limits>
 #include "degenerate_aware_module.hpp"
@@ -642,5 +644,313 @@ TEST(PgoMeasurementsTest, LoopCandidateNmsSuppressesAdjacentClusterDuplicates)
     ASSERT_EQ(last_kf_targets.size(), 2u);
     EXPECT_GE(std::abs(last_kf_targets[0] - last_kf_targets[1]), 5L);
     std::filesystem::remove_all(directory);
+}
+
+TEST(PgoMeasurementsTest, PiecewisePlanePriorAnchorsAndSplitsAtBendAndRespectsMuCutoff)
+{
+    auto makeCorridorCloud = []() {
+        auto cloud = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -3.0; x <= 3.0; x += 0.25)
+        {
+            for(double y = -2.4; y <= 2.4; y += 0.25)
+            {
+                PointType ceil_pt{};
+                ceil_pt.x = static_cast<float>(x);
+                ceil_pt.y = static_cast<float>(y);
+                ceil_pt.z = 2.6f;
+                cloud->push_back(ceil_pt);
+            }
+            for(double z = -1.2; z <= 2.4; z += 0.25)
+            {
+                PointType wall_l{}, wall_r{};
+                wall_l.x = static_cast<float>(x);
+                wall_l.y = 2.5f;
+                wall_l.z = static_cast<float>(z);
+                wall_r.x = static_cast<float>(x);
+                wall_r.y = -2.5f;
+                wall_r.z = static_cast<float>(z);
+                cloud->push_back(wall_l);
+                cloud->push_back(wall_r);
+            }
+        }
+        return cloud;
+    };
+
+    pgo::StructuralPriorConfig cfg;
+    cfg.enable_plane_priors = true;
+    cfg.enable_cylinder_priors = false;
+    cfg.plane_min_track_obs = 3;
+    cfg.plane_mu_thresh = 1.0;
+    cfg.plane_mu_hard_cutoff = 1.5;
+
+    pgo::StructuralPriorManager manager(cfg);
+    gtsam::ISAM2 isam;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values init_est;
+    gtsam::Values opt_est;
+
+    auto cloud = makeCorridorCloud();
+    pgo::GeometrySnapshot geom = geometry(1.0, 1);
+    geom.mu_valid = true;
+    geom.mu << 0.4, 0.5, 0.8, 1.0, 1.0, 1.0;
+    Eigen::Vector3d g_down(0.0, 0.0, -1.0);
+
+    // 1. Straight corridor: 5 keyframes -> landmarks anchored & factors added
+    for(std::size_t k = 0; k < 5; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.translation() << 1.5 * static_cast<double>(k), 0.0, 0.0;
+        init_est.insert(gtsam::Symbol('x', k), pose3(pose));
+        (void)manager.processKeyframe(
+            k, 1.5 * static_cast<double>(k), pose, cloud, geom, &g_down, false,
+            isam, graph, init_est, opt_est);
+    }
+    const std::size_t landmarks_before_bend = manager.totalPlaneLandmarksCreated();
+    const std::size_t factors_before_bend = manager.totalPlaneFactorsAdded();
+    EXPECT_GE(landmarks_before_bend, 2u);
+    EXPECT_GT(factors_before_bend, 0u);
+
+    // 2. Sharp 30 deg yaw bend -> wall landmarks split cleanly instead of merging across curve
+    const double yaw = 30.0 * M_PI / 180.0;
+    const Eigen::Matrix3d rot_bend = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    for(std::size_t k = 5; k < 10; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.linear() = rot_bend;
+        pose.translation() = Eigen::Vector3d(6.0, 0.0, 0.0) +
+                             rot_bend * Eigen::Vector3d(1.5 * static_cast<double>(k - 4), 0.0, 0.0);
+        init_est.insert(gtsam::Symbol('x', k), pose3(pose));
+        (void)manager.processKeyframe(
+            k, 6.0 + 1.5 * static_cast<double>(k - 4), pose, cloud, geom, &g_down, false,
+            isam, graph, init_est, opt_est);
+    }
+    EXPECT_GT(manager.totalPlaneLandmarksCreated(), landmarks_before_bend);
+    EXPECT_GT(manager.totalPlaneFactorsAdded(), factors_before_bend);
+
+    // 3. Hard mu cutoff (> 1.5) suppresses plane prior injection during severe unobservability
+    pgo::GeometrySnapshot high_mu_geom = geom;
+    high_mu_geom.mu = Eigen::Matrix<double, 6, 1>::Constant(2.0);
+    Eigen::Isometry3d pose10 = Eigen::Isometry3d::Identity();
+    pose10.linear() = rot_bend;
+    pose10.translation() << 15.0, 5.0, 0.0;
+    init_est.insert(gtsam::Symbol('x', 10), pose3(pose10));
+    const auto blocked_rep = manager.processKeyframe(
+        10, 15.0, pose10, cloud, high_mu_geom, &g_down, false,
+        isam, graph, init_est, opt_est);
+    EXPECT_EQ(blocked_rep.plane_factors_added, 0);
+}
+
+TEST(PgoMeasurementsTest, CylinderSectionFactorAnalyticalJacobiansAndBreakRoomGating)
+{
+    // A. Verify analytical Jacobians match GTSAM central numerical derivatives
+    const gtsam::Pose3 p0(
+        gtsam::Rot3::RzRyRx(0.12, -0.07, 0.45), gtsam::Point3(1.5, -0.8, 0.4));
+    const gtsam::Pose3 pk(
+        gtsam::Rot3::RzRyRx(-0.08, 0.11, 0.62), gtsam::Point3(5.2, 2.3, 0.9));
+    const Eigen::Vector3d c_root(0.05, -0.18, 0.22);
+    const Eigen::Vector3d c_curr(-0.04, 0.14, -0.19);
+    const Eigen::Vector3d u_curr = Eigen::Vector3d(0.96, 0.21, -0.18).normalized();
+    const Eigen::Matrix<double, 3, 2> B_perp =
+        pgo::buildPerpBasis(Eigen::Vector3d(0.98, -0.11, 0.15).normalized());
+    const auto noise = gtsam::noiseModel::Isotropic::Sigma(4, 0.05);
+
+    const pgo::CylinderSectionFactor factor(
+        gtsam::Symbol('x', 0), gtsam::Symbol('x', 1),
+        c_root, c_curr, u_curr, B_perp, noise);
+
+    gtsam::Matrix H1, H2;
+    (void)factor.evaluateError(p0, pk, H1, H2);
+    const gtsam::Matrix num_H1 = gtsam::numericalDerivative21<gtsam::Vector, gtsam::Pose3, gtsam::Pose3>(
+        [&](const gtsam::Pose3& a, const gtsam::Pose3& b) { return factor.evaluateError(a, b); }, p0, pk);
+    const gtsam::Matrix num_H2 = gtsam::numericalDerivative22<gtsam::Vector, gtsam::Pose3, gtsam::Pose3>(
+        [&](const gtsam::Pose3& a, const gtsam::Pose3& b) { return factor.evaluateError(a, b); }, p0, pk);
+    EXPECT_TRUE(H1.isApprox(num_H1, 1e-7)) << "H1=\n" << H1 << "\nnum_H1=\n" << num_H1;
+    EXPECT_TRUE(H2.isApprox(num_H2, 1e-7)) << "H2=\n" << H2 << "\nnum_H2=\n" << num_H2;
+
+    // B. Verify Pipe -> Rectangular Break Room -> Pipe 3-stage gating
+    auto makePipeSlice = [](const double radius, const Eigen::Vector3d& offset) {
+        auto cloud = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -0.6; x <= 0.61; x += 0.2)
+        {
+            for(int s = 0; s < 24; ++s)
+            {
+                const double th = 2.0 * M_PI * static_cast<double>(s) / 24.0;
+                PointType pt{};
+                pt.x = static_cast<float>(x + offset.x());
+                pt.y = static_cast<float>(radius * std::cos(th) + offset.y());
+                pt.z = static_cast<float>(radius * std::sin(th) + offset.z());
+                cloud->push_back(pt);
+            }
+        }
+        return cloud;
+    };
+    auto makeBreakRoom = []() {
+        auto cloud = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -0.6; x <= 0.61; x += 0.3)
+        {
+            for(double u = -8.0; u <= 8.0; u += 1.0)
+            {
+                PointType f{}, c{}, l{}, r{};
+                f.x = static_cast<float>(x); f.y = static_cast<float>(u); f.z = -4.0f;
+                c.x = static_cast<float>(x); c.y = static_cast<float>(u); c.z = 5.0f;
+                l.x = static_cast<float>(x); l.y = -8.0f; l.z = static_cast<float>(u * 0.5);
+                r.x = static_cast<float>(x); r.y = 8.0f; r.z = static_cast<float>(u * 0.5);
+                cloud->push_back(f);
+                cloud->push_back(c);
+                cloud->push_back(l);
+                cloud->push_back(r);
+            }
+        }
+        return cloud;
+    };
+
+    pgo::StructuralPriorConfig cfg;
+    cfg.enable_plane_priors = false;
+    cfg.enable_cylinder_priors = true;
+    cfg.cylinder_mu_thresh = 0.8;
+    cfg.cylinder_mu_hard_cutoff = 1.5;
+    pgo::StructuralPriorManager manager(cfg);
+    gtsam::ISAM2 isam;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values init_est;
+    gtsam::Values opt_est;
+
+    pgo::GeometrySnapshot geom = geometry(1.0, 1);
+    geom.mu_valid = true;
+    geom.mu << 0.2, 0.3, 0.5, 0.8, 0.8, 0.8;
+    geom.V_t_imu = Eigen::Matrix3d::Identity();
+
+    auto pipe_cloud = makePipeSlice(2.8, Eigen::Vector3d(0.0, 0.1, -0.05));
+    auto room_cloud = makeBreakRoom();
+
+    int segments_created = 0;
+    for(std::size_t k = 0; k < 5; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.translation() << 1.5 * static_cast<double>(k), 0.0, 0.0;
+        init_est.insert(gtsam::Symbol('x', k), pose3(pose));
+        const auto rep = manager.processKeyframe(
+            k, 1.5 * static_cast<double>(k), pose, pipe_cloud, geom, nullptr, false,
+            isam, graph, init_est, opt_est);
+        EXPECT_TRUE(rep.cylinder_detected);
+        segments_created += rep.cylinder_segments_created;
+    }
+    EXPECT_EQ(segments_created, 1);
+    EXPECT_EQ(manager.totalCylinderFactorsAdded(), 4u);
+
+    for(std::size_t k = 5; k < 8; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.translation() << 1.5 * static_cast<double>(k), 0.0, 0.0;
+        init_est.insert(gtsam::Symbol('x', k), pose3(pose));
+        const auto rep = manager.processKeyframe(
+            k, 1.5 * static_cast<double>(k), pose, room_cloud, geom, nullptr, false,
+            isam, graph, init_est, opt_est);
+        EXPECT_FALSE(rep.cylinder_detected);
+        EXPECT_EQ(rep.cylinder_factors_added, 0);
+    }
+
+    for(std::size_t k = 8; k < 12; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.translation() << 1.5 * static_cast<double>(k), 0.0, 0.0;
+        init_est.insert(gtsam::Symbol('x', k), pose3(pose));
+        const auto rep = manager.processKeyframe(
+            k, 1.5 * static_cast<double>(k), pose, pipe_cloud, geom, nullptr, false,
+            isam, graph, init_est, opt_est);
+        EXPECT_TRUE(rep.cylinder_detected);
+        segments_created += rep.cylinder_segments_created;
+    }
+    EXPECT_EQ(segments_created, 2);
+    EXPECT_EQ(manager.totalCylinderFactorsAdded(), 7u);
+    for(const auto& f : graph)
+    {
+        const auto* cf = dynamic_cast<const pgo::CylinderSectionFactor*>(f.get());
+        if(!cf) continue;
+        const std::size_t k0 = gtsam::Symbol(cf->key1()).index();
+        const std::size_t k1 = gtsam::Symbol(cf->key2()).index();
+        EXPECT_TRUE((k0 == 0 && k1 <= 4) || (k0 == 8 && k1 >= 9))
+            << "Unexpected bridge across break room: (" << k0 << ", " << k1 << ")";
+    }
+}
+
+TEST(StructuralPriors, LocalPlaneFactorJacobiansAndFarOriginStability)
+{
+    const gtsam::Pose3 w_T_i(gtsam::Rot3::RzRyRx(0.15, -0.07, 0.35), gtsam::Point3(-1002.4, -3.7, 0.5));
+    const gtsam::Pose3 w_T_a(gtsam::Rot3::RzRyRx(0.12, -0.05, 0.30), gtsam::Point3(-1000.0, -3.5, 0.4));
+    const gtsam::OrientedPlane3 a_plane(0.08, 0.96, 0.27, -1.75);
+    const auto noise = gtsam::noiseModel::Diagonal::Sigmas(gtsam::Vector3(0.035, 0.035, 0.04));
+    const gtsam::Vector4 z(0.10, 0.94, 0.32, -1.70);
+
+    pgo::LocalPlane3Factor f3(z, noise, gtsam::Symbol('x', 2), gtsam::Symbol('x', 1), gtsam::Symbol('p', 0));
+    gtsam::Matrix H1, H2, H3;
+    f3.evaluateError(w_T_i, w_T_a, a_plane, H1, H2, H3);
+    auto fn1 = [&](const gtsam::Pose3& p) { return f3.evaluateError(p, w_T_a, a_plane); };
+    auto fn2 = [&](const gtsam::Pose3& p) { return f3.evaluateError(w_T_i, p, a_plane); };
+    auto fn3 = [&](const gtsam::OrientedPlane3& pl) { return f3.evaluateError(w_T_i, w_T_a, pl); };
+    EXPECT_LT((H1 - gtsam::numericalDerivative11<gtsam::Vector, gtsam::Pose3>(fn1, w_T_i)).cwiseAbs().maxCoeff(), 1e-6);
+    EXPECT_LT((H2 - gtsam::numericalDerivative11<gtsam::Vector, gtsam::Pose3>(fn2, w_T_a)).cwiseAbs().maxCoeff(), 1e-6);
+    EXPECT_LT((H3 - gtsam::numericalDerivative11<gtsam::Vector, gtsam::OrientedPlane3>(fn3, a_plane)).cwiseAbs().maxCoeff(), 1e-6);
+    EXPECT_TRUE(f3.equals(*f3.clone()));
+
+    pgo::LocalPlaneAnchorFactor f1(z, noise, gtsam::Symbol('p', 0));
+    gtsam::Matrix Ha;
+    f1.evaluateError(a_plane, Ha);
+    auto fna = [&](const gtsam::OrientedPlane3& pl) { return f1.evaluateError(pl); };
+    EXPECT_LT((Ha - gtsam::numericalDerivative11<gtsam::Vector, gtsam::OrientedPlane3>(fna, a_plane)).cwiseAbs().maxCoeff(), 1e-6);
+    EXPECT_TRUE(f1.equals(*f1.clone()));
+
+    gtsam::ISAM2Params params;
+    params.relinearizeThreshold = 0.01;
+    params.relinearizeSkip = 1;
+    gtsam::ISAM2 isam(params);
+
+    gtsam::NonlinearFactorGraph g0;
+    gtsam::Values v0;
+    const gtsam::Pose3 p0 = gtsam::Pose3::identity();
+    g0.addPrior<gtsam::Pose3>(gtsam::Symbol('x', 0), p0, gtsam::noiseModel::Isotropic::Sigma(6, 1e-8));
+    v0.insert(gtsam::Symbol('x', 0), p0);
+    isam.update(g0, v0);
+
+    const auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector6() << 0.01, 0.01, 0.01, 0.05, 0.05, 0.05).finished());
+    gtsam::Pose3 prev = p0;
+    constexpr int kAnchorId = 1995;
+    const gtsam::OrientedPlane3 world_wall(0.0, 1.0, 0.0, 3.6);
+    for(int k = 1; k <= 2005; ++k)
+    {
+        gtsam::NonlinearFactorGraph gk;
+        gtsam::Values vk;
+        const gtsam::Pose3 cur(
+            gtsam::Rot3::RzRyRx(0.002 * (k % 5), -0.001 * (k % 3), 0.003 * (k % 4)),
+            gtsam::Point3(-0.5 * k, 0.01 * std::sin(k), 0.005 * std::cos(k)));
+        gk.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+            gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), prev.between(cur), odom_noise);
+        vk.insert(gtsam::Symbol('x', k), cur);
+        prev = cur;
+        if(k >= kAnchorId)
+        {
+            gtsam::Vector4 abcd = world_wall.transform(cur).planeCoefficients();
+            abcd(3) += 0.01 * ((k % 3) - 1);
+            if(k == kAnchorId + 2)
+            {
+                const gtsam::Pose3 anchor_pose = isam.calculateEstimate<gtsam::Pose3>(gtsam::Symbol('x', kAnchorId));
+                vk.insert(gtsam::Symbol('p', 0), world_wall.transform(anchor_pose));
+                gk.add(pgo::LocalPlaneAnchorFactor(world_wall.transform(anchor_pose).planeCoefficients(), noise, gtsam::Symbol('p', 0)));
+                const gtsam::Pose3 mid_pose = isam.calculateEstimate<gtsam::Pose3>(gtsam::Symbol('x', kAnchorId + 1));
+                gk.add(pgo::LocalPlane3Factor(
+                    world_wall.transform(mid_pose).planeCoefficients(), noise,
+                    gtsam::Symbol('x', kAnchorId + 1), gtsam::Symbol('x', kAnchorId), gtsam::Symbol('p', 0)));
+                gk.add(pgo::LocalPlane3Factor(
+                    abcd, noise, gtsam::Symbol('x', k), gtsam::Symbol('x', kAnchorId), gtsam::Symbol('p', 0)));
+            }
+            else if(k > kAnchorId + 2)
+            {
+                gk.add(pgo::LocalPlane3Factor(
+                    abcd, noise, gtsam::Symbol('x', k), gtsam::Symbol('x', kAnchorId), gtsam::Symbol('p', 0)));
+            }
+        }
+        EXPECT_NO_THROW(isam.update(gk, vk)) << "Failed at step " << k;
+    }
 }
 }

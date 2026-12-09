@@ -392,6 +392,74 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.cross_session_stitch_cooldown_sec, 0.0);
     nh_.param<int>("pgo_backend/cross_session_max_attempts",
                    pgo_config_.cross_session_max_attempts, 0);
+    nh_.param<bool>("pgo_backend/enable_plane_priors",
+                    pgo_config_.structural.enable_plane_priors, false);
+    nh_.param<int>("pgo_backend/max_planes_per_frame",
+                   pgo_config_.structural.max_planes_per_frame, 4);
+    nh_.param<double>("pgo_backend/plane_voxel_leaf_m",
+                      pgo_config_.structural.plane_voxel_leaf_m, 0.6);
+    nh_.param<double>("pgo_backend/plane_planarity_max",
+                      pgo_config_.structural.plane_planarity_max, 0.04);
+    nh_.param<int>("pgo_backend/plane_min_voxels",
+                   pgo_config_.structural.plane_min_voxels, 6);
+    nh_.param<int>("pgo_backend/plane_min_points",
+                   pgo_config_.structural.plane_min_points, 60);
+    nh_.param<double>("pgo_backend/plane_min_span_m",
+                      pgo_config_.structural.plane_min_span_m, 0.8);
+    nh_.param<double>("pgo_backend/plane_max_rmse_m",
+                      pgo_config_.structural.plane_max_rmse_m, 0.045);
+    nh_.param<double>("pgo_backend/plane_max_angle_deg",
+                      pgo_config_.structural.plane_max_angle_deg, 6.0);
+    nh_.param<double>("pgo_backend/plane_max_dist_m",
+                      pgo_config_.structural.plane_max_dist_m, 0.15);
+    nh_.param<double>("pgo_backend/plane_max_segment_arc_m",
+                      pgo_config_.structural.plane_max_segment_arc_m, 8.0);
+    nh_.param<int>("pgo_backend/plane_max_gap_keyframes",
+                   pgo_config_.structural.plane_max_gap_keyframes, 6);
+    nh_.param<int>("pgo_backend/plane_min_track_obs",
+                   pgo_config_.structural.plane_min_track_obs, 3);
+    nh_.param<double>("pgo_backend/plane_normal_sigma_deg",
+                      pgo_config_.structural.plane_normal_sigma_deg, 2.0);
+    nh_.param<double>("pgo_backend/plane_dist_sigma_m",
+                      pgo_config_.structural.plane_dist_sigma_m, 0.04);
+    nh_.param<double>("pgo_backend/plane_mu_thresh",
+                      pgo_config_.structural.plane_mu_thresh, 1.0);
+    nh_.param<double>("pgo_backend/plane_mu_hard_cutoff",
+                      pgo_config_.structural.plane_mu_hard_cutoff, 1.5);
+    nh_.param<double>("pgo_backend/plane_floor_sigma_scale",
+                      pgo_config_.structural.plane_floor_sigma_scale, 2.5);
+    nh_.param<bool>("pgo_backend/enable_cylinder_priors",
+                    pgo_config_.structural.enable_cylinder_priors, false);
+    nh_.param<double>("pgo_backend/cylinder_slice_half_width_m",
+                      pgo_config_.structural.cylinder_slice_half_width_m, 0.8);
+    nh_.param<int>("pgo_backend/cylinder_min_points",
+                   pgo_config_.structural.cylinder_min_points, 40);
+    nh_.param<double>("pgo_backend/cylinder_min_radius_m",
+                      pgo_config_.structural.cylinder_min_radius_m, 0.35);
+    nh_.param<double>("pgo_backend/cylinder_max_radius_m",
+                      pgo_config_.structural.cylinder_max_radius_m, 3.6);
+    nh_.param<double>("pgo_backend/cylinder_max_rmse_m",
+                      pgo_config_.structural.cylinder_max_rmse_m, 0.045);
+    nh_.param<double>("pgo_backend/cylinder_min_inlier_ratio",
+                      pgo_config_.structural.cylinder_min_inlier_ratio, 0.55);
+    nh_.param<int>("pgo_backend/cylinder_min_sectors",
+                   pgo_config_.structural.cylinder_min_sectors, 7);
+    nh_.param<double>("pgo_backend/cylinder_radius_tol_m",
+                      pgo_config_.structural.cylinder_radius_tol_m, 0.12);
+    nh_.param<double>("pgo_backend/cylinder_max_bend_deg",
+                      pgo_config_.structural.cylinder_max_bend_deg, 5.0);
+    nh_.param<double>("pgo_backend/cylinder_max_segment_arc_m",
+                      pgo_config_.structural.cylinder_max_segment_arc_m, 12.0);
+    nh_.param<int>("pgo_backend/cylinder_max_gap_keyframes",
+                   pgo_config_.structural.cylinder_max_gap_keyframes, 6);
+    nh_.param<double>("pgo_backend/cylinder_pos_sigma_m",
+                      pgo_config_.structural.cylinder_pos_sigma_m, 0.05);
+    nh_.param<double>("pgo_backend/cylinder_dir_sigma_deg",
+                      pgo_config_.structural.cylinder_dir_sigma_deg, 2.0);
+    nh_.param<double>("pgo_backend/cylinder_mu_thresh",
+                      pgo_config_.structural.cylinder_mu_thresh, 0.8);
+    nh_.param<double>("pgo_backend/cylinder_mu_hard_cutoff",
+                      pgo_config_.structural.cylinder_mu_hard_cutoff, 1.5);
     nh_.param<bool>("pgo_backend/inertial_takeover_en",
                     pgo_config_.takeover.enabled, false);
     nh_.param<int>("pgo_backend/takeover_min_healthy_matches",
@@ -595,6 +663,12 @@ void LaserMapper::initializeFiles()
                 LOG_EFFECTIVE(pgo_config_.gravity_max_acc_norm_error);
                 LOG_EFFECTIVE(pgo_config_.gravity_max_acc_std);
                 LOG_EFFECTIVE(pgo_config_.gravity_max_gyr_norm);
+                LOG_EFFECTIVE(pgo_config_.structural.enable_plane_priors);
+                LOG_EFFECTIVE(pgo_config_.structural.plane_mu_thresh);
+                LOG_EFFECTIVE(pgo_config_.structural.plane_mu_hard_cutoff);
+                LOG_EFFECTIVE(pgo_config_.structural.enable_cylinder_priors);
+                LOG_EFFECTIVE(pgo_config_.structural.cylinder_mu_thresh);
+                LOG_EFFECTIVE(pgo_config_.structural.cylinder_mu_hard_cutoff);
                 LOG_EFFECTIVE(num_max_iterations_);
                 LOG_EFFECTIVE(filter_size_surf_min_);
                 LOG_EFFECTIVE(filter_size_map_min_);

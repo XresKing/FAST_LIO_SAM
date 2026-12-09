@@ -1,0 +1,328 @@
+#ifndef FAST_LIO_STRUCTURAL_PRIORS_HPP
+#define FAST_LIO_STRUCTURAL_PRIORS_HPP
+
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
+#include <gtsam/base/Matrix.h>
+#include <gtsam/base/Vector.h>
+#include <gtsam/geometry/OrientedPlane3.h>
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/inference/Key.h>
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/linear/NoiseModel.h>
+#include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/nonlinear/NonlinearFactor.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/slam/OrientedPlane3Factor.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "pgo_measurements.hpp"
+
+namespace pgo
+{
+
+struct StructuralPriorConfig
+{
+    bool enable_plane_priors = false;
+    int max_planes_per_frame = 4;
+    double plane_voxel_leaf_m = 0.6;
+    double plane_planarity_max = 0.04;
+    int plane_min_voxels = 6;
+    int plane_min_points = 60;
+    double plane_min_span_m = 0.8;
+    double plane_max_rmse_m = 0.045;
+    double plane_max_angle_deg = 6.0;
+    double plane_max_dist_m = 0.15;
+    double plane_max_segment_arc_m = 8.0;
+    int plane_max_gap_keyframes = 6;
+    int plane_min_track_obs = 3;
+    double plane_normal_sigma_deg = 2.0;
+    double plane_dist_sigma_m = 0.04;
+    double plane_mu_thresh = 1.0;
+    double plane_mu_hard_cutoff = 1.5;
+    double plane_floor_sigma_scale = 2.5;
+
+    bool enable_cylinder_priors = false;
+    double cylinder_slice_half_width_m = 0.8;
+    int cylinder_min_points = 40;
+    double cylinder_min_radius_m = 0.35;
+    double cylinder_max_radius_m = 3.6;
+    double cylinder_max_rmse_m = 0.045;
+    double cylinder_min_inlier_ratio = 0.55;
+    int cylinder_min_sectors = 7;
+    double cylinder_radius_tol_m = 0.12;
+    double cylinder_max_bend_deg = 5.0;
+    double cylinder_max_segment_arc_m = 12.0;
+    int cylinder_max_gap_keyframes = 6;
+    double cylinder_pos_sigma_m = 0.05;
+    double cylinder_dir_sigma_deg = 2.0;
+    double cylinder_mu_thresh = 0.8;
+    double cylinder_mu_hard_cutoff = 1.5;
+};
+
+struct LocalPlaneObservation
+{
+    Eigen::Vector3d normal_lidar = Eigen::Vector3d::UnitZ();
+    double d_lidar = 0.0; // gtsam::OrientedPlane3 convention: n^T * p + d = 0
+    Eigen::Vector3d centroid_lidar = Eigen::Vector3d::Zero();
+    double rmse_m = 0.0;
+    double span_m = 0.0;
+    double mean_intensity = 0.0;
+    int inlier_points = 0;
+    bool is_floor_candidate = false;
+
+    gtsam::Vector4 abcd() const
+    {
+        return gtsam::Vector4(normal_lidar.x(), normal_lidar.y(), normal_lidar.z(), d_lidar);
+    }
+};
+
+struct CylinderSectionObservation
+{
+    bool valid = false;
+    Eigen::Vector3d axis_lidar = Eigen::Vector3d::UnitX();
+    Eigen::Vector3d center_perp_lidar = Eigen::Vector3d::Zero(); // orthogonal to axis_lidar
+    double radius_m = 0.0;
+    double radial_rmse_m = 0.0;
+    double inlier_ratio = 0.0;
+    int occupied_sectors = 0;
+    int slice_points = 0;
+};
+
+/**
+ * @brief Build an orthonormal 3x2 basis B_perp whose columns are orthogonal to unit vector u.
+ */
+Eigen::Matrix<double, 3, 2> buildPerpBasis(const Eigen::Vector3d& u);
+
+/**
+ * @brief Convert local plane observation (n_L, d_L) with n_L^T p_L + d_L = 0
+ *        into world/map frame OrientedPlane3 given pose T_WL = world_T_lidar.
+ */
+gtsam::OrientedPlane3 localPlaneToWorld(const Eigen::Isometry3d& world_T_lidar,
+                                        const Eigen::Vector3d& normal_lidar,
+                                        double d_lidar);
+
+/**
+ * @brief Extract up to K=max_planes_per_frame crisp local planes using voxel PCA planarity
+ *        gating (< 0.04) and RANSAC/PCA refinement.
+ */
+std::vector<LocalPlaneObservation> extractLocalPlanes(
+    const pcl::PointCloud<pcl::PointXYZINormal>& cloud_lidar,
+    const StructuralPriorConfig& config,
+    const Eigen::Vector3d* gravity_down_lidar = nullptr);
+
+/**
+ * @brief Detect a circular cross-section normal to axis_hint_lidar using Kasa + nonlinear
+ *        circle refinement + 12-sector (210 deg) coverage and RMSE gating.
+ */
+bool detectCylinderSection(
+    const pcl::PointCloud<pcl::PointXYZINormal>& cloud_lidar,
+    const Eigen::Vector3d& axis_hint_lidar,
+    const StructuralPriorConfig& config,
+    CylinderSectionObservation& out);
+
+/**
+ * @brief Anchor-frame prior factor on a local-frame OrientedPlane3 landmark at its anchor pose.
+ */
+class LocalPlaneAnchorFactor : public gtsam::NoiseModelFactor1<gtsam::OrientedPlane3>
+{
+public:
+    using Base = gtsam::NoiseModelFactor1<gtsam::OrientedPlane3>;
+
+    LocalPlaneAnchorFactor() = default;
+
+    LocalPlaneAnchorFactor(const gtsam::Vector4& measured_abcd,
+                           const gtsam::SharedNoiseModel& noise_model,
+                           gtsam::Key plane_key);
+
+    ~LocalPlaneAnchorFactor() override = default;
+
+    gtsam::Vector evaluateError(
+        const gtsam::OrientedPlane3& a_plane,
+        boost::optional<gtsam::Matrix&> H = boost::none) const override;
+
+    gtsam::NonlinearFactor::shared_ptr clone() const override;
+
+    bool equals(const gtsam::NonlinearFactor& other, double tol = 1e-9) const override;
+
+private:
+    gtsam::OrientedPlane3 measured_p_;
+};
+
+/**
+ * @brief Anchor-parameterized relative OrientedPlane3 factor (Kaess ICRA 2015 Eq. 25).
+ *        The plane landmark P is expressed in anchorPoseKey's local LiDAR frame so Jacobians
+ *        scale with the local segment baseline (<= ~8 m) rather than global origin distance.
+ */
+class LocalPlane3Factor
+    : public gtsam::NoiseModelFactor3<gtsam::Pose3, gtsam::Pose3, gtsam::OrientedPlane3>
+{
+public:
+    using Base = gtsam::NoiseModelFactor3<gtsam::Pose3, gtsam::Pose3, gtsam::OrientedPlane3>;
+
+    LocalPlane3Factor() = default;
+
+    LocalPlane3Factor(const gtsam::Vector4& measured_abcd,
+                      const gtsam::SharedNoiseModel& noise_model,
+                      gtsam::Key pose_key,
+                      gtsam::Key anchor_pose_key,
+                      gtsam::Key plane_key);
+
+    ~LocalPlane3Factor() override = default;
+
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3& w_T_i,
+        const gtsam::Pose3& w_T_a,
+        const gtsam::OrientedPlane3& a_plane,
+        boost::optional<gtsam::Matrix&> H1 = boost::none,
+        boost::optional<gtsam::Matrix&> H2 = boost::none,
+        boost::optional<gtsam::Matrix&> H3 = boost::none) const override;
+
+    gtsam::NonlinearFactor::shared_ptr clone() const override;
+
+    bool equals(const gtsam::NonlinearFactor& other, double tol = 1e-9) const override;
+
+private:
+    gtsam::OrientedPlane3 measured_p_;
+};
+
+/**
+ * @brief 4-DoF CylinderSectionFactor constraining lateral/vertical axis offset (2D) and
+ *        axis pitch/yaw alignment (2D) between a segment root pose X(root) and current pose X(curr),
+ *        leaving axial translation and axial roll unconstrained (SE(2) x R invariant).
+ */
+class CylinderSectionFactor : public gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>
+{
+public:
+    using Base = gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>;
+
+    CylinderSectionFactor() = default;
+
+    CylinderSectionFactor(gtsam::Key root_pose_key,
+                          gtsam::Key curr_pose_key,
+                          const Eigen::Vector3d& c_root_lidar,
+                          const Eigen::Vector3d& c_curr_lidar,
+                          const Eigen::Vector3d& u_curr_lidar,
+                          const Eigen::Matrix<double, 3, 2>& B_perp_root,
+                          const gtsam::SharedNoiseModel& noise_model);
+
+    ~CylinderSectionFactor() override = default;
+
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3& root_pose,
+        const gtsam::Pose3& curr_pose,
+        boost::optional<gtsam::Matrix&> H1 = boost::none,
+        boost::optional<gtsam::Matrix&> H2 = boost::none) const override;
+
+    gtsam::NonlinearFactor::shared_ptr clone() const override;
+
+    bool equals(const gtsam::NonlinearFactor& other, double tol = 1e-9) const override;
+
+    const Eigen::Vector3d& rootCenter() const { return c_root_; }
+    const Eigen::Vector3d& currCenter() const { return c_curr_; }
+    const Eigen::Vector3d& currAxis() const { return u_curr_; }
+    const Eigen::Matrix<double, 3, 2>& basisPerp() const { return B_perp_; }
+
+private:
+    Eigen::Vector3d c_root_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d c_curr_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d u_curr_ = Eigen::Vector3d::UnitX();
+    Eigen::Matrix<double, 3, 2> B_perp_ = Eigen::Matrix<double, 3, 2>::Zero();
+};
+
+struct StructuralStepReport
+{
+    int planes_extracted = 0;
+    int plane_factors_added = 0;
+    int plane_landmarks_created = 0;
+    bool cylinder_detected = false;
+    int cylinder_factors_added = 0;
+    int cylinder_segments_created = 0;
+};
+
+/**
+ * @brief Stateful piecewise structural landmark manager for PgoBackend::processKeyframe().
+ */
+class StructuralPriorManager
+{
+public:
+    explicit StructuralPriorManager(const StructuralPriorConfig& config = StructuralPriorConfig())
+        : config_(config) {}
+
+    void setConfig(const StructuralPriorConfig& config) { config_ = config; }
+    const StructuralPriorConfig& config() const { return config_; }
+
+    /// Clear active tracks on session reset while preserving monotonic plane landmark IDs.
+    void resetSession();
+
+    StructuralStepReport processKeyframe(
+        std::size_t kf_id,
+        double arc_len_m,
+        const Eigen::Isometry3d& world_T_lidar,
+        const pcl::PointCloud<pcl::PointXYZINormal>::ConstPtr& cloud_lidar,
+        const GeometrySnapshot& geometry,
+        const Eigen::Vector3d* gravity_down_lidar,
+        bool quarantined,
+        const gtsam::ISAM2& isam,
+        gtsam::NonlinearFactorGraph& graph,
+        gtsam::Values& initial_estimates,
+        const gtsam::Values& optimized_estimates);
+
+    std::size_t totalPlaneLandmarksCreated() const { return next_plane_id_; }
+    std::size_t totalPlaneFactorsAdded() const { return total_plane_factors_; }
+    std::size_t totalCylinderFactorsAdded() const { return total_cylinder_factors_; }
+
+private:
+    struct BufferedPlaneObs
+    {
+        std::size_t kf_id = 0;
+        gtsam::Vector4 local_abcd = gtsam::Vector4::Zero();
+        double sigma_n_rad = 0.035;
+        double sigma_d_m = 0.04;
+    };
+
+    struct PlaneLandmarkTrack
+    {
+        std::size_t plane_id = 0;
+        std::size_t anchor_kf_id = 0;
+        bool initialized_in_graph = false;
+        Eigen::Vector3d normal_map = Eigen::Vector3d::UnitZ();
+        double d_map = 0.0;
+        double start_arc_len_m = 0.0;
+        double last_arc_len_m = 0.0;
+        std::size_t last_kf_id = 0;
+        std::vector<BufferedPlaneObs> buffered_obs;
+    };
+
+    struct CylinderSegmentTrack
+    {
+        bool active = false;
+        std::size_t segment_id = 0;
+        std::size_t root_kf_id = 0;
+        std::size_t last_kf_id = 0;
+        double start_arc_len_m = 0.0;
+        double radius_m = 0.0;
+        Eigen::Vector3d root_c_lidar = Eigen::Vector3d::Zero();
+        Eigen::Vector3d root_axis_lidar = Eigen::Vector3d::UnitX();
+        Eigen::Vector3d root_axis_map = Eigen::Vector3d::UnitX();
+        Eigen::Matrix<double, 3, 2> B_perp_root = Eigen::Matrix<double, 3, 2>::Zero();
+    };
+
+    StructuralPriorConfig config_;
+    std::vector<PlaneLandmarkTrack> active_planes_;
+    CylinderSegmentTrack cylinder_track_;
+    std::size_t next_plane_id_ = 0;
+    std::size_t next_cylinder_seg_id_ = 0;
+    std::size_t total_plane_factors_ = 0;
+    std::size_t total_cylinder_factors_ = 0;
+};
+
+} // namespace pgo
+
+#endif // FAST_LIO_STRUCTURAL_PRIORS_HPP
