@@ -11,6 +11,7 @@ preprocess:
     blind: 0.5
 
 mapping:
+    map_backend: "voxel_map"   # 默认为 "ikdtree"
     acc_cov: 0.5
     gyr_cov: 0.1
     b_acc_cov: 0.0001
@@ -144,14 +145,17 @@ pgo_backend:
     enable_mu_gravity_gating: true
     gravity_mu_thresh: 1.0
     gravity_mu_hard_cutoff: 50.0
+    gravity_att_deadzone_deg: 1.8
+    gravity_drift_confirm_frames: 3
     gravity_consensus_frames: 3
     gravity_consensus_max_spread_deg: 1.5
-    gravity_max_att_res_deg: 5.0
+    gravity_max_att_res_deg: 10.0
     enable_mu_loop_covariance: true
     loop_mu_min_thresh: 0.02
     loop_cauchy_kernel_c: 0.5
     loop_sigma_min: 0.05
     loop_sigma_max: 1.0
+    loop_rot_sigma_max: 0.20
     enable_scan_context_loop: false
     scan_context_dist_thresh: 0.35
     cross_session_stitch_cooldown_sec: 2.0

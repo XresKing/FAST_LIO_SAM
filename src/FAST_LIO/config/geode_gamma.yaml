@@ -12,6 +12,7 @@ preprocess:
     geode_negative_point_time_en: false
 
 mapping:
+    map_backend: "ikdtree"   # 默认为 "ikdtree"
     acc_cov: 0.1
     gyr_cov: 0.1
     b_acc_cov: 0.0001

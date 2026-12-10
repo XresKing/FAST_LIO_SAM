@@ -33,6 +33,7 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 #include "laserMapping.hpp"
+#include "ikdtree_map_backend.hpp"
 #include "subspace_projection.hpp"
 #include "voxel_select.hpp"
 #include "pgo_map_io.hpp"
@@ -163,6 +164,75 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
     nh_.param<bool>("feature_extract_enable", p_pre_ -> feature_enabled, false);
     nh_.param<bool>("runtime_pos_log_enable", runtime_pos_log_, 0);
     nh_.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en_, true);
+    nh_.param<std::string>("mapping/map_backend", map_backend_name_, "ikdtree");
+    if(map_backend_name_ != "ikdtree" && map_backend_name_ != "voxel_map")
+        throw std::invalid_argument("mapping/map_backend must be ikdtree or voxel_map");
+
+    nh_.param<double>("voxel_map/voxel_size", voxel_map_cfg_.voxel_size, 0.8);
+    nh_.param<int>("voxel_map/max_layer", voxel_map_cfg_.max_layer, 2);
+    nh_.param<std::vector<int>>("voxel_map/min_points_for_plane",
+                                voxel_map_cfg_.min_points_for_plane,
+                                std::vector<int>{6, 5, 5});
+    nh_.param<int>("voxel_map/max_points_size", voxel_map_cfg_.max_points_size, 50);
+    nh_.param<int>("voxel_map/refit_stride", voxel_map_cfg_.refit_stride, 8);
+    nh_.param<bool>("voxel_map/use_dense_insert", voxel_map_cfg_.use_dense_insert, true);
+    int max_insert_pts_int = 4000;
+    nh_.param<int>("voxel_map/max_insert_points", max_insert_pts_int, 4000);
+    voxel_map_cfg_.max_insert_points =
+        max_insert_pts_int > 0 ? static_cast<size_t>(max_insert_pts_int) : 0;
+    nh_.param<std::vector<double>>("voxel_map/plane_eval_thresh",
+                                   voxel_map_cfg_.plane_eval_thresh,
+                                   std::vector<double>{0.01, 0.008, 0.005});
+    nh_.param<std::vector<double>>("voxel_map/plane_min_lambda2",
+                                   voxel_map_cfg_.plane_min_lambda2,
+                                   std::vector<double>{0.003, 0.0015, 0.0005});
+    nh_.param<double>("voxel_map/plane_flatness_ratio",
+                      voxel_map_cfg_.plane_flatness_ratio, 0.08);
+    nh_.param<bool>("voxel_map/enable_plane_merging",
+                    voxel_map_cfg_.enable_plane_merging, true);
+    nh_.param<double>("voxel_map/merge_angle_deg",
+                      voxel_map_cfg_.merge_angle_deg, 5.0);
+    nh_.param<double>("voxel_map/merge_dist_m",
+                      voxel_map_cfg_.merge_dist_m, 0.06);
+    nh_.param<int>("voxel_map/max_merged_points",
+                   voxel_map_cfg_.max_merged_points, 300);
+    nh_.param<double>("voxel_map/lidar_range_sigma",
+                      voxel_map_cfg_.lidar_range_sigma, 0.02);
+    nh_.param<double>("voxel_map/lidar_bearing_sigma_deg",
+                      voxel_map_cfg_.lidar_bearing_sigma_deg, 0.05);
+    nh_.param<double>("voxel_map/meas_sigma_floor",
+                      voxel_map_cfg_.meas_sigma_floor, 0.015);
+    nh_.param<double>("voxel_map/min_incidence_cos",
+                      voxel_map_cfg_.min_incidence_cos, 0.12);
+    nh_.param<double>("voxel_map/weight_clamp_min",
+                      voxel_map_cfg_.weight_clamp_min, 0.05);
+    nh_.param<double>("voxel_map/weight_clamp_max",
+                      voxel_map_cfg_.weight_clamp_max, 2.0);
+    nh_.param<double>("voxel_map/match_sigma_multiplier",
+                      voxel_map_cfg_.match_sigma_multiplier, 3.0);
+    nh_.param<double>("voxel_map/max_match_residual",
+                      voxel_map_cfg_.max_match_residual, 0.50);
+    nh_.param<double>("voxel_map/neighbor_boundary_ratio",
+                      voxel_map_cfg_.neighbor_boundary_ratio, 0.25);
+    nh_.param<bool>("voxel_map/fallback_6_neighbors",
+                    voxel_map_cfg_.fallback_6_neighbors, false);
+    nh_.param<double>("voxel_map/local_map_half_len",
+                      voxel_map_cfg_.local_map_half_len, 150.0);
+    int max_root_voxels_int = 30000;
+    nh_.param<int>("voxel_map/max_root_voxels", max_root_voxels_int, 30000);
+    voxel_map_cfg_.max_root_voxels =
+        max_root_voxels_int > 0 ? static_cast<size_t>(max_root_voxels_int) : 0;
+    nh_.param<int>("voxel_map/evict_interval_frames",
+                   voxel_map_cfg_.evict_interval_frames, 20);
+    nh_.param<double>("voxel_map/max_insert_pose_cov_trace",
+                      voxel_map_cfg_.max_insert_pose_cov_trace, 0.0);
+    nh_.param<double>("voxel_map/mu_freeze_thresh",
+                      voxel_map_cfg_.mu_freeze_thresh, 0.8);
+    nh_.param<double>("voxel_map/mu_cov_inflate_min_ratio",
+                      voxel_map_cfg_.mu_cov_inflate_min_ratio, 0.1);
+    if(voxel_map_cfg_.voxel_size <= 0.0 ||
+       voxel_map_cfg_.max_layer < 0 || voxel_map_cfg_.max_layer > 3)
+        throw std::invalid_argument("voxel_map/voxel_size must be > 0 and max_layer in [0, 3]");
     nh_.param<bool>("pcd_save/pcd_save_en", pcd_save_en_, false);
     nh_.param<bool>("pcd_save/pgo_pcd_save_en", pgo_pcd_save_en_, false);
     nh_.param<std::string>("pcd_save/pgo_pcd_save_path", pgo_pcd_save_path_, root_dir_ + "PCD/pgo_map.pcd");
@@ -368,6 +438,10 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.gravity_mu_thresh, 1.0);
     nh_.param<double>("pgo_backend/gravity_mu_hard_cutoff",
                       pgo_config_.gravity_mu_hard_cutoff, 0.0);
+    nh_.param<double>("pgo_backend/gravity_att_deadzone_deg",
+                      pgo_config_.gravity_att_deadzone_deg, 1.8);
+    nh_.param<int>("pgo_backend/gravity_drift_confirm_frames",
+                   pgo_config_.gravity_drift_confirm_frames, 3);
     nh_.param<int>("pgo_backend/gravity_consensus_frames",
                    pgo_config_.gravity_consensus_frames, 1);
     nh_.param<double>("pgo_backend/gravity_consensus_max_spread_deg",
@@ -384,6 +458,8 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.loop_sigma_min, 0.05);
     nh_.param<double>("pgo_backend/loop_sigma_max",
                       pgo_config_.loop_sigma_max, 1.0);
+    nh_.param<double>("pgo_backend/loop_rot_sigma_max",
+                      pgo_config_.loop_rot_sigma_max, 0.20);
     nh_.param<bool>("pgo_backend/enable_scan_context_loop",
                     pgo_config_.enable_scan_context_loop, false);
     nh_.param<double>("pgo_backend/scan_context_dist_thresh",
@@ -545,6 +621,21 @@ void LaserMapper::initializeComponents()
     fill(epsi, epsi + 23, 0.001);
     kf_.init_dyn_share(get_f, df_dx, df_dw, hShareModelWrapper,
                        num_max_iterations_, epsi);
+
+    if(map_backend_name_ == "voxel_map")
+    {
+        map_backend_ = std::make_unique<fast_lio::VoxelPlaneMapBackend>(voxel_map_cfg_);
+    }
+    else
+    {
+        fast_lio::IkdTreeBackendConfig ikd_cfg;
+        ikd_cfg.filter_size_map_min = filter_size_map_min_;
+        ikd_cfg.cube_len = cube_len_;
+        ikd_cfg.det_range = det_range_;
+        ikd_cfg.mov_threshold = mov_threshold_;
+        map_backend_ = std::make_unique<fast_lio::IkdTreeMapBackend>(ikd_cfg);
+    }
+    FL_INFO("CONFIG", "map_backend", "backend=" << map_backend_->name());
 
 }
 
@@ -842,70 +933,12 @@ void LaserMapper::RGBpointBodyLidarToIMU(PointType const* const pi,
     po -> intensity = pi -> intensity;
 }
 
-void LaserMapper::pointsCacheCollect()
-{
-    PointVector points_history;
-    ikdtree_.acquire_removed_points(points_history);
-    // for (const auto &point : points_history) featsArray_->push_back(point);
-}
-
 void LaserMapper::laserMapFovSegment(const V3D& pos_LiD)
 {
-    cub_needrm_.clear();
-    kdtree_delete_counter_ = 0;
     kdtree_delete_time_ = 0.0;
-    if(!Localmap_Initialized_)
-    {
-        for(int i = 0; i < 3; i++)
-        {
-            LocalMap_Points_.vertex_min[i] = pos_LiD(i) - cube_len_ / 2.0;
-            LocalMap_Points_.vertex_max[i] = pos_LiD(i) + cube_len_ / 2.0;
-        }
-        Localmap_Initialized_ = true;
-        return;
-    }
-    float dist_to_map_edge[3][2];
-    bool need_move = false;
-    for(int i = 0; i < 3; i++)
-    {
-        dist_to_map_edge[i][0] = fabs(pos_LiD(i) - LocalMap_Points_.vertex_min[i]);
-        dist_to_map_edge[i][1] = fabs(pos_LiD(i) - LocalMap_Points_.vertex_max[i]);
-        if(dist_to_map_edge[i][0] <= mov_threshold_ * det_range_ ||
-           dist_to_map_edge[i][1] <= mov_threshold_ * det_range_)
-            need_move = true;
-    }
-    if(!need_move)
-        return;
-    BoxPointType New_LocalMap_Points, tmp_boxpoints;
-    New_LocalMap_Points = LocalMap_Points_;
-    float mov_dist =
-        max((cube_len_ - 2.0 * mov_threshold_ * det_range_) * 0.5 * 0.9,
-            double(det_range_ * (mov_threshold_ - 1)));
-    for(int i = 0; i < 3; i++)
-    {
-        tmp_boxpoints = LocalMap_Points_;
-        if(dist_to_map_edge[i][0] <= mov_threshold_ * det_range_)
-        {
-            New_LocalMap_Points.vertex_max[i] -= mov_dist;
-            New_LocalMap_Points.vertex_min[i] -= mov_dist;
-            tmp_boxpoints.vertex_min[i] = LocalMap_Points_.vertex_max[i] - mov_dist;
-            cub_needrm_.push_back(tmp_boxpoints);
-        }
-        else if(dist_to_map_edge[i][1] <= mov_threshold_ * det_range_)
-        {
-            New_LocalMap_Points.vertex_max[i] += mov_dist;
-            New_LocalMap_Points.vertex_min[i] += mov_dist;
-            tmp_boxpoints.vertex_max[i] = LocalMap_Points_.vertex_min[i] + mov_dist;
-            cub_needrm_.push_back(tmp_boxpoints);
-        }
-    }
-    LocalMap_Points_ = New_LocalMap_Points;
-
-    pointsCacheCollect();
-    double delete_begin = omp_get_wtime();
-    if(cub_needrm_.size() > 0)
-        kdtree_delete_counter_ = ikdtree_.Delete_Point_Boxes(cub_needrm_);
-    kdtree_delete_time_ = omp_get_wtime() - delete_begin;
+    kdtree_delete_counter_ =
+        map_backend_->segmentFov(pos_LiD, static_cast<uint32_t>(frontend_frame_id_),
+                                 kdtree_delete_time_);
 }
 
 bool LaserMapper::tryResumeMapWrites()
@@ -1124,67 +1157,35 @@ bool LaserMapper::syncPackages(MeasureGroup& meas)
 
 int LaserMapper::mapIncremental()
 {
-    PointVector PointToAdd;
-    PointVector PointNoNeedDownsample;
-    PointToAdd.reserve(feats_down_size_);
-    PointNoNeedDownsample.reserve(feats_down_size_);
+    feats_down_world_->resize(feats_down_size_);
     for(int i = 0; i < feats_down_size_; i++)
     {
         /* transform to world frame */
-        pointBodyToWorld(&(feats_down_body_ -> points[i]),
-                         &(feats_down_world_ -> points[i]));
-        /* decide if need add to map */
-        if(!Nearest_Points_[i].empty() && flg_EKF_inited_)
-        {
-            const PointVector& points_near = Nearest_Points_[i];
-            bool need_add = true;
-            BoxPointType Box_of_Point;
-            PointType downsample_result, mid_point;
-            mid_point.x =
-                floor(feats_down_world_ -> points[i].x / filter_size_map_min_) *
-                    filter_size_map_min_ +
-                0.5 * filter_size_map_min_;
-            mid_point.y =
-                floor(feats_down_world_ -> points[i].y / filter_size_map_min_) *
-                    filter_size_map_min_ +
-                0.5 * filter_size_map_min_;
-            mid_point.z =
-                floor(feats_down_world_ -> points[i].z / filter_size_map_min_) *
-                    filter_size_map_min_ +
-                0.5 * filter_size_map_min_;
-            float dist = calc_dist(feats_down_world_ -> points[i], mid_point);
-            if(fabs(points_near[0].x - mid_point.x) > 0.5 * filter_size_map_min_ &&
-               fabs(points_near[0].y - mid_point.y) > 0.5 * filter_size_map_min_ &&
-               fabs(points_near[0].z - mid_point.z) > 0.5 * filter_size_map_min_)
-            {
-                PointNoNeedDownsample.push_back(feats_down_world_ -> points[i]);
-                continue;
-            }
-            for(int readd_i = 0; readd_i < NUM_MATCH_POINTS; readd_i++)
-            {
-                if(points_near.size() < NUM_MATCH_POINTS)
-                    break;
-                if(calc_dist(points_near[readd_i], mid_point) < dist)
-                {
-                    need_add = false;
-                    break;
-                }
-            }
-            if(need_add)
-                PointToAdd.push_back(feats_down_world_ -> points[i]);
-        }
-        else
-        {
-            PointToAdd.push_back(feats_down_world_ -> points[i]);
-        }
+        pointBodyToWorld(&(feats_down_body_->points[i]),
+                         &(feats_down_world_->points[i]));
     }
 
-    double st_time = omp_get_wtime();
-    const int voxel_ops = ikdtree_.Add_Points(PointToAdd, true);
-    ikdtree_.Add_Points(PointNoNeedDownsample, false);
-    add_point_size_ = PointToAdd.size() + PointNoNeedDownsample.size();
-    kdtree_incremental_time_ = omp_get_wtime() - st_time;
-    return (DOWNSAMPLE_SWITCH ? voxel_ops : PointToAdd.size()) + PointNoNeedDownsample.size();
+    fast_lio::MapInsertContext insert_ctx;
+    insert_ctx.R_wi = state_point_.rot.toRotationMatrix();
+    insert_ctx.t_wi = state_point_.pos;
+    insert_ctx.R_il = state_point_.offset_R_L_I.toRotationMatrix();
+    insert_ctx.t_il = state_point_.offset_T_L_I;
+    insert_ctx.P_pose_post = P_pose_post_;
+    insert_ctx.dense_body = feats_undistort_.get();
+    insert_ctx.mu_valid = geometry_snapshot_.mu_valid;
+    insert_ctx.mu_min = geometry_snapshot_.mu_valid
+        ? std::max(0.0, geometry_snapshot_.mu.minCoeff())
+        : 1.0;
+    insert_ctx.weak_trans_dir_world = geometry_snapshot_.valid
+        ? Eigen::Vector3d(state_point_.rot.toRotationMatrix() *
+                          geometry_snapshot_.V_t_imu.col(0))
+        : Eigen::Vector3d::Zero();
+    insert_ctx.frame_id = static_cast<uint32_t>(frontend_frame_id_);
+    insert_ctx.ekf_inited = flg_EKF_inited_;
+
+    return map_backend_->insertPoints(
+        *feats_down_body_, *feats_down_world_, insert_ctx,
+        add_point_size_, kdtree_incremental_time_);
 }
 
 void LaserMapper::logMapWrite(const char* stage, int points, int matched, bool crop_called,
@@ -1373,6 +1374,15 @@ void LaserMapper::hShareModel(
     corr_normvect_ -> resize(feats_down_size_);
     total_residual_ = 0.0;
 
+    fast_lio::MapMatchContext match_ctx;
+    match_ctx.R_wi = s.rot.toRotationMatrix();
+    match_ctx.t_wi = s.pos;
+    match_ctx.R_il = s.offset_R_L_I.toRotationMatrix();
+    match_ctx.t_il = s.offset_T_L_I;
+    match_ctx.P_pose_curr = P_pose_honest_;
+    match_ctx.converge = ekfom_data.converge;
+    match_ctx.laser_point_cov = LASER_POINT_COV;
+
 /** closest surface search and residual computation **/
 #ifdef MP_EN
     omp_set_num_threads(MP_PROC_NUM);
@@ -1391,46 +1401,27 @@ void LaserMapper::hShareModel(
         point_world.z = p_global(2);
         point_world.intensity = point_body.intensity;
 
-        vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
-
-        auto& points_near = Nearest_Points_[i];
-
-        if(ekfom_data.converge)
+        const fast_lio::MapMatchResult match =
+            map_backend_->matchPoint(static_cast<size_t>(i), p_body, p_global, match_ctx);
+        if(match.valid)
         {
-            /** Find the closest surfaces in the map **/
-            ikdtree_.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near,
-                                    pointSearchSqDis);
-            point_selected_surf_[i] =
-                points_near.size() < NUM_MATCH_POINTS
-                    ? false
-                    : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
+            point_selected_surf_[i] = true;
+            normvec_->points[i].x = static_cast<float>(match.normal(0));
+            normvec_->points[i].y = static_cast<float>(match.normal(1));
+            normvec_->points[i].z = static_cast<float>(match.normal(2));
+            normvec_->points[i].intensity = static_cast<float>(match.pd2);
+            res_last_[i] = static_cast<float>(std::abs(match.pd2));
+            point_match_weight_[i] = match.weight;
         }
-
-        if(!point_selected_surf_[i])
-            continue;
-
-        VF(4)
-        pabcd;
-        point_selected_surf_[i] = false;
-        if(esti_plane(pabcd, points_near, 0.1f))
+        else
         {
-            float pd2 = pabcd(0) * point_world.x + pabcd(1) * point_world.y +
-                        pabcd(2) * point_world.z + pabcd(3);
-            float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm());
-
-            if(s > 0.9)
-            {
-                point_selected_surf_[i] = true;
-                normvec_ -> points[i].x = pabcd(0);
-                normvec_ -> points[i].y = pabcd(1);
-                normvec_ -> points[i].z = pabcd(2);
-                normvec_ -> points[i].intensity = pd2;
-                res_last_[i] = abs(pd2);
-            }
+            point_selected_surf_[i] = false;
+            point_match_weight_[i] = 1.0;
         }
     }
 
     effct_feat_num_ = 0;
+    match_is_weighted_ = (map_backend_name_ == "voxel_map");
 
     for(int i = 0; i < feats_down_size_; i++)
     {
@@ -1438,6 +1429,7 @@ void LaserMapper::hShareModel(
         {
             laserCloudOri_ -> points[effct_feat_num_] = feats_down_body_ -> points[i];
             corr_normvect_ -> points[effct_feat_num_] = normvec_ -> points[i];
+            corr_match_weight_[effct_feat_num_] = point_match_weight_[i];
             total_residual_ += res_last_[i];
             effct_feat_num_++;
         }
@@ -1460,6 +1452,7 @@ void LaserMapper::hShareModel(
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num_, 12); // 23
     ekfom_data.h.resize(effct_feat_num_);
+    double weight_sq_sum = 0.0;
 
     for(int i = 0; i < effct_feat_num_; i++)
     {
@@ -1493,6 +1486,14 @@ void LaserMapper::hShareModel(
 
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
+
+        if(match_is_weighted_)
+        {
+            const double w_i = corr_match_weight_[i];
+            ekfom_data.h_x.row(i) *= w_i;
+            ekfom_data.h(i) *= w_i;
+            weight_sq_sum += w_i * w_i;
+        }
     }
     /****
       [Degeneracy-Aware modification BEGIN: Degeneracy-Aware Subspace
@@ -1532,8 +1533,12 @@ void LaserMapper::hShareModel(
         pending_geo_stats_.valid = true;
         pending_geo_stats_.legacy_geometry = legacy_geometry;
         pending_geo_stats_.effct_feat_num = effct_feat_num_;
+        pending_geo_stats_.geom_weight_sum =
+            match_is_weighted_ ? std::max(weight_sq_sum, 1e-9)
+                               : static_cast<double>(effct_feat_num_);
         pending_geo_stats_.L_char = L_char;
-        pending_geo_stats_.mean_res = ekfom_data.h.cwiseAbs().mean();
+        pending_geo_stats_.mean_res =
+            match_is_weighted_ ? res_mean_last_ : ekfom_data.h.cwiseAbs().mean();
         pending_geo_stats_.G_pose = G_pose;
         pending_geo_stats_.R_wi = R_wi;
         pending_geo_stats_.pos = s.pos;
@@ -1576,9 +1581,13 @@ void LaserMapper::finalizeGeometryAnalysis()
     T.bottomRightCorner<3, 3>() = degen::I3 / L_char;
     T_mat.bottomRightCorner<3, 3>() = degen::I3;
 
+    const double geom_norm =
+        pending_geo_stats_.geom_weight_sum > 0.0
+            ? pending_geo_stats_.geom_weight_sum
+            : static_cast<double>(eff_num);
     Eigen::Matrix<double, 6, 6> A_meas = (T_mat.transpose() * G_pose * T_mat) / LASER_POINT_COV;
     A_meas = 0.5 * (A_meas + A_meas.transpose());
-    Eigen::Matrix<double, 6, 6> A_geom = (T.transpose() * G_pose * T) / eff_num;
+    Eigen::Matrix<double, 6, 6> A_geom = (T.transpose() * G_pose * T) / geom_norm;
     A_geom = 0.5 * (A_geom + A_geom.transpose());
 
     const Eigen::Matrix3d A_tt = A_geom.topLeftCorner<3, 3>();
@@ -2208,7 +2217,7 @@ void LaserMapper::applyPendingBackendReset()
     state_point_ = kf_.get_x();
     pos_lid_ = state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
 
-    KD_TREE<PointType>::PointVector clean_odom_pts;
+    PointVector clean_odom_pts;
     if(cmd.clean_map_points)
     {
         clean_odom_pts.reserve(cmd.clean_map_points->size());
@@ -2225,8 +2234,7 @@ void LaserMapper::applyPendingBackendReset()
             clean_odom_pts.push_back(out_pt);
         }
     }
-    ikdtree_.ResetTree(clean_odom_pts);
-    Localmap_Initialized_ = false;
+    map_backend_->reset(clean_odom_pts);
     const double reset_imu_stamp = std::max(target_stamp, cmd.stamp);
     p_imu_->resetAfterTakeover(
         reset_imu_stamp, grav_odom, reset_x.rot.toRotationMatrix(), cmd.safe_ba, cmd.safe_bg);
@@ -2714,8 +2722,8 @@ void LaserMapper::run()
             downSizeFilterSurf_.filter(*feats_down_body_);
             t1 = omp_get_wtime();
             feats_down_size_ = feats_down_body_ -> points.size();
-            /*** initialize the map kdtree ***/
-            if(ikdtree_.Root_Node == nullptr)
+            /*** initialize the frontend map backend ***/
+            if(!map_backend_->isInitialized())
             {
                 if(inspect_writes && (!finite_prediction || !std::isfinite(lidar_end_time_) || map_seeded_))
                     observe_scan(0, 0, false);
@@ -2727,22 +2735,30 @@ void LaserMapper::run()
                         laserMapFovSegment(predicted_lidar_pos);
                         crop_called = true;
                     }
-                    ikdtree_.set_downsample_param(filter_size_map_min_);
                     feats_down_world_ -> resize(feats_down_size_);
                     for(int i = 0; i < feats_down_size_; i++)
                     {
                         pointBodyToWorld(&(feats_down_body_ -> points[i]),
                                          &(feats_down_world_ -> points[i]));
                     }
-                    ikdtree_.Build(feats_down_world_ -> points);
+                    fast_lio::MapInsertContext boot_ctx;
+                    boot_ctx.R_wi = state_point_.rot.toRotationMatrix();
+                    boot_ctx.t_wi = state_point_.pos;
+                    boot_ctx.R_il = state_point_.offset_R_L_I.toRotationMatrix();
+                    boot_ctx.t_il = state_point_.offset_T_L_I;
+                    boot_ctx.P_pose_post = Eigen::Matrix<double, 6, 6>::Zero();
+                    boot_ctx.dense_body = feats_undistort_.get();
+                    boot_ctx.frame_id = static_cast<uint32_t>(frontend_frame_id_);
+                    boot_ctx.ekf_inited = flg_EKF_inited_;
+                    map_backend_->initialize(*feats_down_body_, *feats_down_world_, boot_ctx);
                     if(inspect_writes) map_seeded_ = true;
                     seeded_points = feats_down_size_;
                 }
                 logMapWrite("bootstrap", feats_down_size_, 0, crop_called, seeded_points, 0);
                 continue;
             }
-            int featsFromMapNum = ikdtree_.validnum();
-            kdtree_size_st_ = ikdtree_.size();
+            int featsFromMapNum = static_cast<int>(map_backend_->validCount());
+            kdtree_size_st_ = static_cast<int>(map_backend_->totalSize());
 
             // cout<<"[ mapping ]: In num: "<<feats_undistort->points.size()<<"
             // downsamp "<<feats_down_size<<" Map num: "<<featsFromMapNum<<"effect
@@ -2769,6 +2785,8 @@ void LaserMapper::run()
 
             res_last_.resize(feats_down_size_, 0.0f);
             point_selected_surf_.resize(feats_down_size_, true);
+            point_match_weight_.resize(feats_down_size_, 1.0);
+            corr_match_weight_.resize(feats_down_size_, 1.0);
             normvec_ -> resize(feats_down_size_);
             feats_down_world_ -> resize(feats_down_size_);
 
@@ -2784,14 +2802,10 @@ void LaserMapper::run()
 
             if(0) // If you need to see map point, change to "if(1)"
             {
-                PointVector().swap(ikdtree_.PCL_Storage);
-                ikdtree_.flatten(ikdtree_.Root_Node, ikdtree_.PCL_Storage, NOT_RECORD);
-                featsFromMap_ -> clear();
-                featsFromMap_ -> points = ikdtree_.PCL_Storage;
+                map_backend_->extractMapPoints(*featsFromMap_);
             }
 
-            pointSearchInd_surf_.resize(feats_down_size_);
-            Nearest_Points_.resize(feats_down_size_);
+            map_backend_->prepareMatchBatch(static_cast<size_t>(feats_down_size_));
             int rematch_num = 0;
             bool nearest_search_en = true; //
 
@@ -3010,7 +3024,7 @@ void LaserMapper::run()
             if(runtime_pos_log_)
             {
                 frame_num++;
-                kdtree_size_end_ = ikdtree_.size();
+                kdtree_size_end_ = static_cast<int>(map_backend_->totalSize());
                 aver_time_consu = aver_time_consu * (frame_num - 1) / frame_num +
                                   (t5 - t0) / frame_num;
                 aver_time_icp = aver_time_icp * (frame_num - 1) / frame_num +

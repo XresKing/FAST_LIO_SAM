@@ -388,6 +388,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const bool saved_grav_init = gravity_reference_initialized_;
     const gtsam::Unit3 saved_grav_ref = gravity_reference_map_;
     const std::vector<Eigen::Vector3d> saved_grav_buf = gravity_consensus_buffer_;
+    const int saved_grav_drift_streak = gravity_drift_streak_;
+    const bool saved_grav_drift_active = gravity_drift_active_;
     const pgo::StructuralPriorManager saved_structural_priors = structural_priors_;
     const std::size_t saved_loop_count = loop_constraints_.size();
     const bool saved_has_entry_anchor = has_active_entry_anchor_;
@@ -561,6 +563,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                     gravity_reference_map_ = gtsam::Unit3(sum.normalized());
                     gravity_reference_initialized_ = true;
                     gravity_consensus_buffer_.clear();
+        gravity_drift_streak_ = 0;
+        gravity_drift_active_ = false;
                 }
             }
         }
@@ -609,16 +613,44 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 if(mu_att >= 0.0)
                 {
                     gravity_mu_att = mu_att;
-                    if(config_.gravity_mu_hard_cutoff > 0.0 &&
-                       mu_att > config_.gravity_mu_hard_cutoff)
+                    const double scale = std::sqrt(
+                        1.0 + mu_att / std::max(1e-6, config_.gravity_mu_thresh));
+                    const double mu_sigma = std::min(45.0 / degen::kRad2Deg, sigma_0 * scale);
+                    const double deadzone =
+                        (std::isfinite(config_.gravity_att_deadzone_deg) && config_.gravity_att_deadzone_deg > 0.0)
+                            ? config_.gravity_att_deadzone_deg
+                            : 0.0;
+                    const int confirm_n = std::max(1, config_.gravity_drift_confirm_frames);
+                    if(deadzone > 0.0)
+                    {
+                        if(att_res_deg > deadzone)
+                        {
+                            ++gravity_drift_streak_;
+                            if(gravity_drift_streak_ >= confirm_n)
+                                gravity_drift_active_ = true;
+                        }
+                        else
+                        {
+                            gravity_drift_streak_ = 0;
+                            if(att_res_deg <= 0.5 * deadzone)
+                                gravity_drift_active_ = false;
+                        }
+                    }
+                    if(deadzone > 0.0 && gravity_drift_active_)
+                    {
+                        // Sustained global tilt drift confirmed across multiple quiet keyframes:
+                        // single-scan local mu_att cannot certify absence of global pitch drift,
+                        // so bypass the local mu hard cutoff and apply base gravity sigma_0.
+                        sigma = sigma_0;
+                    }
+                    else if(config_.gravity_mu_hard_cutoff > 0.0 &&
+                            mu_att > config_.gravity_mu_hard_cutoff)
                     {
                         skip_by_mu = true;
                     }
                     else
                     {
-                        const double scale = std::sqrt(
-                            1.0 + mu_att / std::max(1e-6, config_.gravity_mu_thresh));
-                        sigma = std::min(45.0 / degen::kRad2Deg, sigma_0 * scale);
+                        sigma = mu_sigma;
                     }
                 }
             }
@@ -778,6 +810,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         gravity_reference_initialized_ = saved_grav_init;
         gravity_reference_map_ = saved_grav_ref;
         gravity_consensus_buffer_ = saved_grav_buf;
+        gravity_drift_streak_ = saved_grav_drift_streak;
+        gravity_drift_active_ = saved_grav_drift_active;
         structural_priors_ = saved_structural_priors;
         if(loop_constraints_.size() > saved_loop_count)
             loop_constraints_.resize(saved_loop_count);
@@ -1155,25 +1189,79 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
         {
             pgo::Matrix6 H_reg = best_constraint.hessian;
             H_reg.diagonal().array() += 1e-9;
-            Eigen::SelfAdjointEigenSolver<pgo::Matrix6> es_h(H_reg);
-            if(es_h.info() == Eigen::Success && es_h.eigenvalues().allFinite() &&
-               es_h.eigenvalues()(5) > 1e-9)
+            if(gravity_drift_active_)
             {
-                const double s_min2 = std::max(1e-6, config_.loop_sigma_min * config_.loop_sigma_min);
-                const double s_max2 = std::max(s_min2, config_.loop_sigma_max * config_.loop_sigma_max);
-                const double strong_var = std::clamp(
-                    std::max(s_min2, best_constraint.fitness_score), s_min2, s_max2);
-                const double lam_max = es_h.eigenvalues()(5);
-                Eigen::Matrix<double, 6, 1> eig_vars;
-                for(int k = 0; k < 6; ++k)
+                // Confirmed global tilt-drift recovery mode: decouple rotation (rad^-2) and
+                // translation (m^-2) 3x3 blocks so lever-arm scaling in H_rr never saturates
+                // vertical translation variance to loop_sigma_max during long-corridor closure.
+                const Eigen::Matrix3d H_rr =
+                    0.5 * (H_reg.topLeftCorner<3, 3>() + H_reg.topLeftCorner<3, 3>().transpose());
+                const Eigen::Matrix3d H_tt =
+                    0.5 * (H_reg.bottomRightCorner<3, 3>() + H_reg.bottomRightCorner<3, 3>().transpose());
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_r(H_rr);
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_t(H_tt);
+                if(es_r.info() == Eigen::Success && es_r.eigenvalues().allFinite() &&
+                   es_r.eigenvalues()(2) > 1e-9 &&
+                   es_t.info() == Eigen::Success && es_t.eigenvalues().allFinite() &&
+                   es_t.eigenvalues()(2) > 1e-9)
                 {
-                    const double lam_k = std::max(1e-9, es_h.eigenvalues()(k));
-                    const double var_k = strong_var * (lam_max / lam_k);
-                    eig_vars(k) = std::clamp(var_k, s_min2, s_max2);
+                    const double s_min = std::max(1e-3, config_.loop_sigma_min);
+                    const double s_max_t = std::max(s_min, config_.loop_sigma_max);
+                    const double s_max_r_cfg =
+                        (std::isfinite(config_.loop_rot_sigma_max) && config_.loop_rot_sigma_max > 0.0)
+                            ? config_.loop_rot_sigma_max
+                            : s_max_t;
+                    const double s_max_r = std::min(s_max_t, std::max(s_min, s_max_r_cfg));
+                    const double s_min2 = s_min * s_min;
+                    const double s_max_t2 = s_max_t * s_max_t;
+                    const double s_max_r2 = s_max_r * s_max_r;
+                    const double strong_var_t = std::clamp(
+                        std::max(s_min2, best_constraint.fitness_score), s_min2, s_max_t2);
+                    const double strong_var_r = std::clamp(
+                        std::max(s_min2, best_constraint.fitness_score), s_min2, s_max_r2);
+                    const double lam_r_max = es_r.eigenvalues()(2);
+                    const double lam_t_max = es_t.eigenvalues()(2);
+                    Eigen::Vector3d eig_vars_r;
+                    Eigen::Vector3d eig_vars_t;
+                    for(int k = 0; k < 3; ++k)
+                    {
+                        const double lr = std::max(1e-9, es_r.eigenvalues()(k));
+                        const double lt = std::max(1e-9, es_t.eigenvalues()(k));
+                        eig_vars_r(k) = std::clamp(strong_var_r * (lam_r_max / lr), s_min2, s_max_r2);
+                        eig_vars_t(k) = std::clamp(strong_var_t * (lam_t_max / lt), s_min2, s_max_t2);
+                    }
+                    loop_cov.setZero();
+                    loop_cov.topLeftCorner<3, 3>() =
+                        es_r.eigenvectors() * eig_vars_r.asDiagonal() * es_r.eigenvectors().transpose();
+                    loop_cov.bottomRightCorner<3, 3>() =
+                        es_t.eigenvectors() * eig_vars_t.asDiagonal() * es_t.eigenvectors().transpose();
+                    loop_cov = (0.5 * (loop_cov + loop_cov.transpose())).eval();
                 }
-                loop_cov = es_h.eigenvectors() * eig_vars.asDiagonal() *
-                           es_h.eigenvectors().transpose();
-                loop_cov = (0.5 * (loop_cov + loop_cov.transpose())).eval();
+            }
+            else
+            {
+                // Nominal mode (no sustained global drift): keep bit-identical 0.4.1 loop covariance
+                // so well-constrained sequences (e.g. exp01/exp06) experience zero accuracy regression.
+                Eigen::SelfAdjointEigenSolver<pgo::Matrix6> es_h(H_reg);
+                if(es_h.info() == Eigen::Success && es_h.eigenvalues().allFinite() &&
+                   es_h.eigenvalues()(5) > 1e-9)
+                {
+                    const double s_min2 = std::max(1e-6, config_.loop_sigma_min * config_.loop_sigma_min);
+                    const double s_max2 = std::max(s_min2, config_.loop_sigma_max * config_.loop_sigma_max);
+                    const double strong_var = std::clamp(
+                        std::max(s_min2, best_constraint.fitness_score), s_min2, s_max2);
+                    const double lam_max = es_h.eigenvalues()(5);
+                    Eigen::Matrix<double, 6, 1> eig_vars;
+                    for(int k = 0; k < 6; ++k)
+                    {
+                        const double lam_k = std::max(1e-9, es_h.eigenvalues()(k));
+                        const double var_k = strong_var * (lam_max / lam_k);
+                        eig_vars(k) = std::clamp(var_k, s_min2, s_max2);
+                    }
+                    loop_cov = es_h.eigenvectors() * eig_vars.asDiagonal() *
+                               es_h.eigenvectors().transpose();
+                    loop_cov = (0.5 * (loop_cov + loop_cov.transpose())).eval();
+                }
             }
         }
     }
@@ -1194,11 +1282,24 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
             {
                 const gtsam::SharedNoiseModel gauss =
                     gtsam::noiseModel::Gaussian::Covariance(loop_cov);
-                noise = config_.loop_cauchy_kernel_c > 0.0
-                    ? gtsam::noiseModel::Robust::Create(
-                          gtsam::noiseModel::mEstimator::Cauchy::Create(config_.loop_cauchy_kernel_c),
-                          gauss)
-                    : gauss;
+                if(config_.loop_cauchy_kernel_c > 0.0)
+                {
+                    // In sustained drift-recovery mode, use Huber (constant influence) so verified
+                    // loops closing multi-meter Z drift are not attenuated by redescending Cauchy.
+                    // In nominal mode, preserve original Cauchy(c) verbatim for stable-bag accuracy.
+                    noise = gravity_drift_active_
+                        ? gtsam::noiseModel::Robust::Create(
+                              gtsam::noiseModel::mEstimator::Huber::Create(
+                                  std::max(1.0, config_.loop_cauchy_kernel_c * 2.69)),
+                              gauss)
+                        : gtsam::noiseModel::Robust::Create(
+                              gtsam::noiseModel::mEstimator::Cauchy::Create(config_.loop_cauchy_kernel_c),
+                              gauss);
+                }
+                else
+                {
+                    noise = gauss;
+                }
             }
             else
             {
@@ -2607,6 +2708,8 @@ bool PgoBackend::tryCrossSessionStitchLocked(
                 gtsam::Unit3(wA_T_wB.linear() * gravity_reference_map_.unitVector());
         }
         gravity_consensus_buffer_.clear();
+        gravity_drift_streak_ = 0;
+        gravity_drift_active_ = false;
         next_keyframe_id_.store(max_unified_id + 1);
         archived_sessions_.erase(archived_sessions_.begin() + archived_idx);
         updateMapToOdomCorrection();

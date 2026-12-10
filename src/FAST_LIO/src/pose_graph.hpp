@@ -179,6 +179,8 @@ struct PgoConfig {
     bool enable_mu_gravity_gating = false;
     double gravity_mu_thresh = 1.0;
     double gravity_mu_hard_cutoff = 0.0;
+    double gravity_att_deadzone_deg = 1.8;
+    int gravity_drift_confirm_frames = 3;
     int gravity_consensus_frames = 1;
     double gravity_consensus_max_spread_deg = 1.5;
     double gravity_max_att_res_deg = 0.0;
@@ -188,6 +190,7 @@ struct PgoConfig {
     double loop_cauchy_kernel_c = 0.5;
     double loop_sigma_min = 0.05;
     double loop_sigma_max = 1.0;
+    double loop_rot_sigma_max = 0.20;
     bool enable_scan_context_loop = false;
     double scan_context_dist_thresh = 0.35;
 
@@ -420,6 +423,8 @@ private:
     bool gravity_reference_initialized_ = false;
     gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
     std::vector<Eigen::Vector3d> gravity_consensus_buffer_;
+    int gravity_drift_streak_ = 0;
+    bool gravity_drift_active_ = false;
     bool has_latest_marginal_cov_ = false;
     pgo::Matrix6 latest_marginal_cov_ = pgo::Matrix6::Zero();
     bool has_active_entry_anchor_ = false;

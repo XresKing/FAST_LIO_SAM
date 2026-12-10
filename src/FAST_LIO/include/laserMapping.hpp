@@ -51,7 +51,8 @@
 #include "pose_graph.hpp"
 #include "preprocess.h"
 #include "use-ikfom.hpp"
-#include <ikd-Tree/ikd_Tree.h>
+#include "frontend_map_backend.hpp"
+#include "voxel_plane_map.hpp"
 
 #define INIT_TIME (0.1)
 #define LASER_POINT_COV (0.001)
@@ -261,16 +262,11 @@ private:
     void laserMapFovSegment(const V3D& pos_LiD);
 
     /**
-   * @brief 将新特征点根据局部地图分辨率筛选后增量插入 ikd-Tree
+   * @brief 将新特征点根据局部地图分辨率筛选后增量插入前端局部地图
    */
     int mapIncremental();
     void logMapWrite(const char* stage, int points, int matched, bool crop_allowed,
                      int bootstrap_points, int incremental_ops);
-
-    /**
-   * @brief 收集并记录 ikd-Tree 中被删除的点云缓存
-   */
-    void pointsCacheCollect();
 
     // =========================================================================
     // 观测模型与状态更新适配
@@ -477,12 +473,13 @@ private:
     std::vector<double> extrinT_{0.0, 0.0, 0.0};
     std::vector<double> extrinR_{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
 
-    // 局部地图空间划分
-    BoxPointType LocalMap_Points_;
-    bool Localmap_Initialized_ = false;
-    std::vector<BoxPointType> cub_needrm_;
-    std::vector<PointVector> Nearest_Points_;
-    std::vector<std::vector<int>> pointSearchInd_surf_;
+    // 前端地图后端抽象（ikd-Tree / 概率体素平面图）
+    std::string map_backend_name_ = "ikdtree";
+    fast_lio::VoxelMapConfig voxel_map_cfg_;
+    std::unique_ptr<fast_lio::FrontendMapBackend> map_backend_;
+    std::vector<double> point_match_weight_;
+    std::vector<double> corr_match_weight_;
+    bool match_is_weighted_ = false;
 
     // 点云缓存与降采样滤波器
     PointCloudXYZI::Ptr featsFromMap_;
@@ -497,7 +494,6 @@ private:
 
     pcl::VoxelGrid<PointType> downSizeFilterSurf_;
     pcl::VoxelGrid<PointType> downSizeFilterMap_;
-    KD_TREE<PointType> ikdtree_;
 
     // 几何标定与外参状态
     V3D euler_cur_{0.0, 0.0, 0.0};
@@ -552,6 +548,7 @@ private:
         bool valid = false;
         bool legacy_geometry = false;
         int effct_feat_num = 0;
+        double geom_weight_sum = 0.0;
         double L_char = 1.0;
         double mean_res = 0.0;
         Eigen::Matrix<double, 6, 6> G_pose = Eigen::Matrix<double, 6, 6>::Zero();

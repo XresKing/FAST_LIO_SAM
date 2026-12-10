@@ -86,7 +86,7 @@ catkin_package(
   INCLUDE_DIRS
 )
 
-add_executable(fastlio_mapping src/laserMapping_node.cpp src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
+add_executable(fastlio_mapping src/laserMapping_node.cpp src/laserMapping.cpp src/ikdtree_map_backend.cpp src/voxel_plane_map.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
  src/degenerate_aware_module.cpp
  src/c1_keyframe.cpp
  src/dynamic_keyframe.cpp
@@ -170,6 +170,16 @@ if(CATKIN_ENABLE_TESTING)
       target_link_libraries(test_pgo_measurements gtest_main)
     elseif(TARGET GTest::Main)
       target_link_libraries(test_pgo_measurements GTest::Main)
+    endif()
+  endif()
+  catkin_add_gtest(test_voxel_plane_map test/test_voxel_plane_map.cpp src/voxel_plane_map.cpp)
+  if(TARGET test_voxel_plane_map)
+    add_dependencies(test_voxel_plane_map ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+    target_link_libraries(test_voxel_plane_map ${catkin_LIBRARIES} ${PCL_LIBRARIES})
+    if(TARGET gtest_main)
+      target_link_libraries(test_voxel_plane_map gtest_main)
+    elseif(TARGET GTest::Main)
+      target_link_libraries(test_voxel_plane_map GTest::Main)
     endif()
   endif()
 endif()

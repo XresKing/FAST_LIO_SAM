@@ -953,4 +953,58 @@ TEST(StructuralPriors, LocalPlaneFactorJacobiansAndFarOriginStability)
         EXPECT_NO_THROW(isam.update(gk, vk)) << "Failed at step " << k;
     }
 }
+
+TEST(PgoDiagnostics, GravityDriftBeyondDeadzoneOverridesLocalMuCutoff)
+{
+    char pattern[] = "/tmp/fastlio_grav_drift_test_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.gravity_att_deadzone_deg = 1.8;
+    config.gravity_drift_confirm_frames = 3;
+    config.gravity_consensus_frames = 3;
+    config.gravity_consensus_max_spread_deg = 1.5;
+    config.gravity_max_att_res_deg = 10.0;
+    config.diagnostics_directory = directory;
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        // 0..2: quiet level consensus
+        // 3: isolated spike (2.5 deg) -> streak=1 < 3 -> MUST stay silenced (stable bag protection)
+        // 4: returns to 0.2 deg -> streak resets to 0 -> silenced
+        // 5, 6, 7: sustained 3-frame drift (3.0 deg) with high mu_att=200 -> frame 7 confirms drift & inserts at 3.0 deg!
+        const double pitches_deg[8] = {0.0, 0.0, 0.0, 2.5, 0.2, 3.0, 3.0, 3.0};
+        for(int i = 0; i < 8; ++i)
+        {
+            auto kf = keyframe(1.0 + i, pitches_deg[i] * M_PI / 180.0);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 9u);
+    EXPECT_EQ(gravity[4][4], "0"); // Frame 3: isolated spike -> silenced
+    EXPECT_EQ(gravity[5][4], "0"); // Frame 4: quiet level -> silenced & resets streak
+    EXPECT_EQ(gravity[6][4], "0"); // Frame 5: streak=1 -> still silenced
+    EXPECT_EQ(gravity[7][4], "0"); // Frame 6: streak=2 -> still silenced
+    EXPECT_EQ(gravity[8][4], "1"); // Frame 7: streak=3 -> confirmed sustained drift, overrides mu cutoff!
+    const double used_sigma_deg = std::stod(gravity[8][24]) * 180.0 / M_PI;
+    EXPECT_NEAR(used_sigma_deg, 3.0, 0.05);
+    std::filesystem::remove_all(directory);
+}
 }
