@@ -1,13 +1,12 @@
 <?xml version="1.0"?>
 <package>
   <name>fast_lio</name>
-  <version>0.4.1</version>
+  <version>0.5.0</version>
 
   <description>
-    This is a modified version of LOAM which is original algorithm
-    is described in the following paper:
-    J. Zhang and S. Singh. LOAM: Lidar Odometry and Mapping in Real-time.
-      Robotics: Science and Systems Conference (RSS). Berkeley, CA, July 2014.
+    FAST_LIO_SAM: Degeneracy-aware LiDAR-Inertial SLAM with dual ikd-Tree / VoxelMap++
+    frontend backends, mu-unified observability supervision, GTSAM iSAM2 pose graph
+    optimization, and piecewise structural priors.
   </description>
 
   <maintainer email="dev@livoxtech.com">claydergc</maintainer>
@@ -40,8 +39,6 @@
   <run_depend>livox_ros_driver2</run_depend>
   <run_depend>message_runtime</run_depend>
 
-  <test_depend>rostest</test_depend>
-  <test_depend>rosbag</test_depend>
 
   <export>
   </export>

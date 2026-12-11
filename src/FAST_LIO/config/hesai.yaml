@@ -1,33 +1,45 @@
+# FAST_LIO_SAM v0.5.0 configuration (hesai.yaml)
+
 common:
-    lid_topic:  "/hesai/pandar"
-    imu_topic:  "/alphasense/imu"
-    time_sync_en: false         # ONLY turn on when external time synchronization is really not possible
-    time_offset_lidar_to_imu: 0.0 # Time offset between lidar and IMU calibrated by other algorithms, e.g. LI-Init (can be found in README).
-                                  # This param will take effect no matter what time_sync_en is. So if the time offset is not known exactly, please set as 0.0
+    lid_topic: "/hesai/pandar"
+    imu_topic: "/alphasense/imu"
+    time_sync_en: false         # Enable only when external hardware time sync is unavailable
+    time_offset_lidar_to_imu: 0.0
 
 preprocess:
-    lidar_type: 5                # Hesai PointCloud2 with absolute per-point timestamp
+    lidar_type: 5              # 1: Livox, 2: Velodyne, 3: Ouster, 4: Marsim, 5: Hesai
     scan_line: 32
     blind: 0.5
 
 mapping:
+    map_backend: "ikdtree"       # "ikdtree" (general/outdoor/curved) or "voxel_map" (structured indoor/corridor)
     acc_cov: 0.5
     gyr_cov: 0.1
     b_acc_cov: 0.0001
     b_gyr_cov: 0.0001
-    fov_degree:    360
-    det_range:     100.0
-    extrinsic_est_en:  false      # Set from a calibrated XT-32-to-Alphasense transform
-    extrinsic_T: [ -0.001, -0.00855, 0.055 ] # Replace with the calibrated LiDAR pose in the IMU frame
+    fov_degree: 360
+    det_range: 100.0
+    extrinsic_est_en: false      # Online LiDAR-IMU extrinsic estimation
+    extrinsic_T: [ -0.001, -0.00855, 0.055 ]
     extrinsic_R: [ 0, -1, 0,
-                   -1, 0, 0,
-                   0, 0, -1]
+                  -1, 0, 0,
+                  0, 0, -1 ]
+
+# Active only when mapping/map_backend is "voxel_map" (VoxelMap++ probabilistic plane map)
+voxel_map:
+    voxel_size: 0.8
+    max_layer: 2
+    plane_flatness_ratio: 0.08
+    enable_plane_merging: true
+    local_map_half_len: 150.0
+    max_root_voxels: 30000
+    mu_freeze_thresh: 0.8
 
 publish:
-    path_en:  true
-    scan_publish_en:  true       # false: close all the point cloud output
-    dense_publish_en: true       # false: low down the points number in a global-frame point clouds scan.
-    scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
+    path_en: true
+    scan_publish_en: true
+    dense_publish_en: true
+    scan_bodyframe_pub_en: false
 
 logging:
     color_en: true
@@ -37,129 +49,92 @@ logging:
 
 pcd_save:
     pcd_save_en: false
-    pgo_pcd_save_en: true       # Save final optimized PGO map on normal mapper exit
-    pgo_pcd_save_path: "/home/sd-ub/SLAM/fastlio_ws/src/FAST_LIO/PCD/pgo_map.pcd"
-    interval: -1                 # how many LiDAR frames saved in each pcd file; 
-                                 # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+    pgo_pcd_save_en: false      # Save final PGO-optimized map on clean shutdown
+    # pgo_pcd_save_path: ""     # Optional absolute path; defaults to <FAST_LIO>/PCD/pgo_map.pcd
+    interval: -1
 
+# Frontend mu-unified observability supervision
 degeneracy_aware_feature:
-    degeneracy_aware_subspace_projection: true  # Diagnostic compatibility only; no Jacobian attenuation
     diagnostics_en: true
-    lambda_thresh: 0.015       # 两个分项未配置时的回退值
-    lambda_thresh_trans: 0.075 # 命中约 23%，当弱提示用
-    lambda_thresh_rot: 0.0460   # 走廊段 p75=0.0204，想只在最差几段报警可改小到 0.02
-    lambda_safe_norm: 0.05    # Historical diagnostics parameter; it does not modify the IESKF update
-    mu_thresh: 0.3            # 信息增益比门限：mu<0.3 即「LiDAR 提供的信息不到先验的 3 成」
-    legacy_h_attenuation_en: false  # 旧的衰减 H 列路线，默认关
-    mu_ieskf_decouple_en: false      # Phase 3: mu-门控不可观子空间偏置解耦闭环（不畸变H杠杆臂与重力）
-    mu_pose_thresh: 0.0
-    mu_min_weight: 0.10
+    debug_en: false
+    mu_thresh: 0.3              # Information-gain ratio threshold (LiDAR vs prior)
+    mu_ieskf_decouple_en: true  # Tighten bias prior along degenerate mu eigenmodes
     mu_bias_thresh: 0.20
-    mu_vel_thresh: 0.0
-    debug_en: true            
-    path_to_logs: ""          # 默认 Log/run_<wall_us>_<pid>_<suffix>/degeneracy_log.csv
-    acc_quiet_thresh: 0.35    # m/s^2  低动态窗口判据，手持用；无人机可放宽到 0.8
-    acc_std_thresh: 0.25      # m/s^2
-    gyr_quiet_thresh: 0.15    # rad/s
+    mu_min_weight: 0.10
+    acc_quiet_thresh: 0.35      # m/s^2 quiet-window gate
+    acc_std_thresh: 0.25        # m/s^2
+    gyr_quiet_thresh: 0.15      # rad/s
 
+# Backend GTSAM iSAM2 Pose Graph Optimization
 pgo_backend:
     enable: true
     keyframe_distance: 1.0
     keyframe_angle_deg: 10.0
     keyframe_max_interval: 2.0
+    keyframe_min_interval: 0.3
     keyframe_voxel_leaf: 0.1
+    publish_global_map: true
+    global_map_voxel_leaf: 0.1
+    map_publish_interval: 1.0
 
+    # Dynamic keyframe selection (mu-driven)
+    dynamic_keyframe_en: true
+    normalize_by_effective_points: true
+    use_mu_dynamic_keyframe: true
+    info_distance_thresh: 0.45
+    reference_point_count: 300.0
+    mu_degen_thresh: 0.3
+    mu_grad_enter_thresh: 1.0
+    mu_grad_exit_thresh: 1.0
+    max_euclid_distance: 5.0
+    max_odom_cov_trace: 0.50
+    high_leverage_aux_info_thresh: 0.15
+
+    # mu-coupled anisotropic odometry covariance
+    enable_adaptive_covariance: true
+    enable_mu_coupled_covariance: true
+    odom_rotation_sigma: 0.01       # rad
+    odom_translation_sigma: 0.05    # m
+    odom_degeneracy_mu_floor: 0.5
+    odom_degeneracy_max_inflation: 25.0
+
+    # Directional mu-gated gravity factors with sustained-drift deadzone
+    enable_gravity_factors: true
+    enable_mu_gravity_gating: true
+    gravity_factor_sigma_deg: 3.0
+    gravity_mu_thresh: 1.0
+    gravity_mu_hard_cutoff: 50.0
+    gravity_att_deadzone_deg: 1.8
+    gravity_drift_confirm_frames: 3
+    gravity_consensus_frames: 3
+    gravity_consensus_max_spread_deg: 1.5
+    gravity_max_att_res_deg: 5.0
+    gravity_max_imu_age: 0.05
+    gravity_max_acc_norm_error: 0.35
+    gravity_max_acc_std: 0.25
+    gravity_max_gyr_norm: 0.15
+
+    # Loop closure (small_gicp + decoupled Hessian covariance)
     enable_loop_factors: true
-
+    enable_mu_loop_covariance: true
     loop_min_index_gap: 50
     loop_candidate_num: 5
     loop_submap_half_width: 10
     loop_min_time_gap: 30.0
     loop_search_radius: 15.0
-
     icp_max_iterations: 50
     icp_min_inliers: 150
     icp_min_inlier_ratio: 0.2
     icp_max_correspondence: 1.5
     icp_fitness_threshold: 0.25
     gicp_voxel_leaf: 0.3
-
-    publish_global_map: true
-    global_map_voxel_lear: 0.1
-    # Compare false/false, true/false, true/true on the same rosbag.
-    enable_adaptive_covariance: true
-    odom_rotation_sigma: 0.01       # rad, original fixed baseline
-    odom_translation_sigma: 0.05    # m, original fixed baseline
-    enable_gravity_factors: true
-    gravity_factor_sigma_deg: 3.0   # conservative: reuses frontend IMU data
-    odom_degeneracy_lambda_floor: 0.04
-    odom_degeneracy_max_inflation: 25.0  # variance multiplier, capped after conversion
-    gravity_max_imu_age: 0.05       # s, age of latest IMU sample at keyframe time
-    gravity_max_acc_norm_error: 0.35 # m/s^2
-    gravity_max_acc_std: 0.25       # m/s^2
-    gravity_max_gyr_norm: 0.15      # rad/s
-
-    # M2: Information-Theoretic Dynamic Keyframe Gate
-    dynamic_keyframe_en: true
-    keyframe_min_interval: 0.3
-    enable_covisibility_factors: false # Opt in only after validating independent cross-frame constraints
-    enable_robust_odom: false # Dynamic keyframes must not silently replace the odometry loss
-    covisibility_min_interval: 2.0
-    covisibility_max_registrations: 1
-    map_publish_interval: 1.0
-    diagnostic_full_graph_interval: 50
-    info_distance_thresh: 0.45
-    reference_point_count: 300.0
-    entropy_low_thresh: 0.15
-    entropy_high_thresh: 3.50
-    grad_enter_thresh: 0.15
-    grad_exit_thresh: 0.15
-    max_euclid_distance: 5.0
-    max_odom_cov_trace: 0.50
-    high_leverage_aux_info_thresh: 0.15
-
-    # M3-M5: Subspace NIS Quarantine, Inertial Takeover & Hot Reset / Stitching
-    inertial_takeover_en: false
-    takeover_min_healthy_matches: 15
-    takeover_recovery_healthy_streak: 3
-    takeover_convergence_radius_m: 2.5
-    takeover_exit_lambda_thresh: 0.03
-    takeover_cauchy_kernel_c: 0.5
-    takeover_recovery_submap_keyframes: 12
-
-    # v0.3.0 mu-Unified Supervision
-    enable_mu_coupled_covariance: true
-    odom_degeneracy_mu_floor: 0.5
-    enable_mu_gravity_gating: true
-    gravity_mu_thresh: 1.0
-    gravity_mu_hard_cutoff: 50.0
-    gravity_consensus_frames: 3
-    gravity_consensus_max_spread_deg: 1.5
-    gravity_max_att_res_deg: 5.0
-    enable_mu_loop_covariance: true
     loop_mu_min_thresh: 0.02
     loop_cauchy_kernel_c: 0.5
     loop_sigma_min: 0.05
     loop_sigma_max: 1.0
-    enable_scan_context_loop: false
-    scan_context_dist_thresh: 0.35
-    cross_session_stitch_cooldown_sec: 2.0
-    cross_session_max_attempts: 20
-    normalize_by_effective_points: true
-    use_mu_dynamic_keyframe: true
-    mu_degen_thresh: 0.3
-    mu_grad_enter_thresh: 1.0
-    mu_grad_exit_thresh: 1.0
-    takeover_use_mu_subspace: true
-    takeover_mu_thresh: 0.3
-    takeover_enable_mu_starvation_guard: true
-    takeover_mu_starvation_thresh: 0.02
-    takeover_mu_starvation_max_matches: 22
-    takeover_exit_min_points: 30
-    takeover_max_reset_defer_sec: 0.5
-    takeover_post_reset_warmup_scans: 5
+    loop_rot_sigma_max: 0.20
 
-    # v0.4.0 mu-Gated Structural Priors (Piecewise Local Planes + Circular Cross-Section)
+    # mu-gated structural priors (piecewise local planes + circular cross-section)
     enable_plane_priors: true
     max_planes_per_frame: 4
     plane_voxel_leaf_m: 0.6
@@ -178,6 +153,7 @@ pgo_backend:
     plane_mu_thresh: 1.0
     plane_mu_hard_cutoff: 1.5
     plane_floor_sigma_scale: 2.5
+
     enable_cylinder_priors: true
     cylinder_slice_half_width_m: 0.8
     cylinder_min_points: 40

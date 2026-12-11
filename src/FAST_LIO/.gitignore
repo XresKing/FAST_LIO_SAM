@@ -1,12 +1,8 @@
-build
+build/
 Log/*.png
 Log/*.txt
 Log/*.csv
 Log/*.pdf
-.vscode/c_cpp_properties.json
-.vscode/settings.json
+Log/run_*
 PCD/*.pcd
-Log/*
-tools/*
-test/*
-!test/test_offline_recovery_factor.cpp
+.vscode/

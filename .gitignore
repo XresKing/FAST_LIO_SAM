@@ -1,22 +1,38 @@
+# Catkin / build artifacts
 build/
 devel/
-.cache/
+logs/
+.catkin_tools/
+.catkin_workspace
+compile_commands.json
+Testing/
+
+# Local data / outputs
 bags/
 docs/
-logs/
-slam_keynote_assets/
+*.bag
+*.log
+*.pcd
 
+# IDE / Agent / Local scratch
 .cache/
 .vscode/
 .claude/
-.catkin_tools/
-.catkin_workspace
+.codex-local/
+.clinerules
+memory-bank/
+slam_keynote_assets/
+slam_keynote.html
+rules.md
+fangan.md
+slam.md
+v0_3_5.md
+hilti_eval.py
 
+# Compiled / Python caches
 *.o
 *.so
 *.a
 *.pyc
 *.swp
-*.bag
-*.log
-*.pcd
+__pycache__/

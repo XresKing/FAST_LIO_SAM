@@ -406,6 +406,10 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                     pgo_config_.publish_global_map, false);
     nh_.param<double>("pgo_backend/global_map_voxel_lear",
                       pgo_config_.global_map_voxel_lear, 0.1);
+    if (nh_.hasParam("pgo_backend/global_map_voxel_leaf")) {
+        nh_.getParam("pgo_backend/global_map_voxel_leaf",
+                     pgo_config_.global_map_voxel_lear);
+    }
     nh_.param<bool>("pgo_backend/enable_gravity_factors",
                     pgo_config_.enable_gravity_factors, false);
     nh_.param<double>("pgo_backend/gravity_factor_sigma_deg",
