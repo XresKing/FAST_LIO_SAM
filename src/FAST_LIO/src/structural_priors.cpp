@@ -1,5 +1,6 @@
 #include "structural_priors.hpp"
 
+#include <gtsam/linear/LossFunctions.h>
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
@@ -21,6 +22,22 @@ inline Eigen::Matrix3d skewSymmetric(const Eigen::Vector3d& v)
           v.z(),    0.0, -v.x(),
          -v.y(),  v.x(),    0.0;
     return m;
+}
+
+gtsam::SharedNoiseModel makePlaneObsNoise(
+    const double sigma_n_rad,
+    const double sigma_d_m,
+    const double dcs_c)
+{
+    const gtsam::Vector3 sigmas(sigma_n_rad, sigma_n_rad, sigma_d_m);
+    const gtsam::SharedNoiseModel gauss = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+    if(std::isfinite(dcs_c) && dcs_c > 0.0)
+    {
+        return gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::DCS::Create(dcs_c),
+            gauss);
+    }
+    return gauss;
 }
 
 struct VoxelKey
@@ -788,6 +805,31 @@ void StructuralPriorManager::resetSession()
     cylinder_track_ = CylinderSegmentTrack{};
 }
 
+RollPitchSupportSummary StructuralPriorManager::currentRollPitchSupport(const std::size_t kf_id) const
+{
+    RollPitchSupportSummary summary;
+    double span_sum = 0.0;
+    for(const auto& tr : active_planes_)
+    {
+        if(kf_id > tr.last_kf_id &&
+           static_cast<int>(kf_id - tr.last_kf_id) > config_.plane_max_gap_keyframes)
+        {
+            continue;
+        }
+        ++summary.active_tracks;
+        if(tr.initialized_in_graph)
+        {
+            ++summary.initialized_tracks;
+            span_sum += std::max(0.0, tr.last_arc_len_m - tr.start_arc_len_m);
+        }
+    }
+    if(summary.initialized_tracks > 0)
+    {
+        summary.mean_track_span_m = span_sum / static_cast<double>(summary.initialized_tracks);
+    }
+    return summary;
+}
+
 StructuralStepReport StructuralPriorManager::processKeyframe(
     const std::size_t kf_id,
     const double arc_len_m,
@@ -799,7 +841,9 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
     const gtsam::ISAM2& isam,
     gtsam::NonlinearFactorGraph& graph,
     gtsam::Values& initial_estimates,
-    const gtsam::Values& optimized_estimates)
+    const gtsam::Values& optimized_estimates,
+    const bool gravity_drift_active,
+    const MeasuredGravityHint* measured_gravity)
 {
     StructuralStepReport report;
     if(quarantined || !cloud_lidar || cloud_lidar->empty() || !world_T_lidar.matrix().allFinite())
@@ -853,8 +897,13 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                 const double d_w = pred_world.distance();
 
                 const double floor_scale = obs.is_floor_candidate ? config_.plane_floor_sigma_scale : 1.0;
-                const double sigma_n = (config_.plane_normal_sigma_deg * kDeg2Rad) * mu_scale * floor_scale;
-                const double sigma_d = config_.plane_dist_sigma_m * mu_scale * floor_scale;
+                const double drift_scale =
+                    (gravity_drift_active && std::isfinite(config_.plane_drift_sigma_scale) &&
+                     config_.plane_drift_sigma_scale > 1.0)
+                        ? config_.plane_drift_sigma_scale
+                        : 1.0;
+                const double sigma_n = (config_.plane_normal_sigma_deg * kDeg2Rad) * mu_scale * floor_scale * drift_scale;
+                const double sigma_d = config_.plane_dist_sigma_m * mu_scale * floor_scale * drift_scale;
 
                 int best_idx = -1;
                 double best_d_err = config_.plane_max_dist_m;
@@ -891,12 +940,62 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                 }
 
                 BufferedPlaneObs bobs{kf_id, obs.abcd(), sigma_n, sigma_d};
+                const bool have_meas_grav = config_.enable_plane_gravity_invariance &&
+                    measured_gravity != nullptr && measured_gravity->valid &&
+                    measured_gravity->down_lidar.allFinite() &&
+                    measured_gravity->down_lidar.norm() > 1e-6;
+                const Eigen::Vector3d g_meas_dir = have_meas_grav
+                    ? measured_gravity->down_lidar.normalized()
+                    : Eigen::Vector3d::UnitZ();
+                const double g_meas_sigma = have_meas_grav
+                    ? std::max(0.0, measured_gravity->sigma_rad)
+                    : 0.0;
+                const Eigen::Vector3d n_obs_dir = obs.normal_lidar.normalized();
+
                 if(best_idx >= 0)
                 {
                     track_used[static_cast<std::size_t>(best_idx)] = 1u;
                     PlaneLandmarkTrack& tr = active_planes_[static_cast<std::size_t>(best_idx)];
                     tr.last_kf_id = kf_id;
                     tr.last_arc_len_m = arc_len_m;
+
+                    // Zero-Manhattan cross-frame gravity angle invariance (only inflates normal sigma on bending/mismatch)
+                    double grav_inv_scale = 1.0;
+                    if(have_meas_grav)
+                    {
+                        const double theta_k = std::acos(std::clamp(n_obs_dir.dot(g_meas_dir), -1.0, 1.0));
+                        if(!tr.has_anchor_grav_angle)
+                        {
+                            tr.has_anchor_grav_angle = true;
+                            tr.anchor_grav_angle_rad = theta_k;
+                            tr.anchor_grav_sigma_rad = g_meas_sigma;
+                        }
+                        else
+                        {
+                            const double delta_theta = std::abs(theta_k - tr.anchor_grav_angle_rad);
+                            const double base_sigma_rad =
+                                std::max(0.0, config_.plane_gravity_base_sigma_deg) * kDeg2Rad;
+                            const double envelope = std::sqrt(
+                                tr.anchor_grav_sigma_rad * tr.anchor_grav_sigma_rad +
+                                g_meas_sigma * g_meas_sigma +
+                                base_sigma_rad * base_sigma_rad);
+                            const double scale_rad =
+                                std::max(1e-3, config_.plane_gravity_scale_deg * kDeg2Rad);
+                            const double excess = std::max(0.0, delta_theta - envelope) / scale_rad;
+                            const double max_inf = std::max(1.0, config_.plane_gravity_max_inflate);
+                            grav_inv_scale = std::min(max_inf, std::sqrt(1.0 + excess * excess));
+                            ++report.plane_grav_inv_checks;
+                            ++total_plane_grav_inv_checks_;
+                            report.plane_max_delta_theta_g_deg =
+                                std::max(report.plane_max_delta_theta_g_deg, delta_theta / kDeg2Rad);
+                            if(grav_inv_scale > 1.001)
+                            {
+                                ++report.plane_grav_inv_inflated;
+                                ++total_plane_grav_inv_inflated_;
+                            }
+                        }
+                    }
+                    bobs.sigma_n_rad *= grav_inv_scale;
 
                     if(!tr.initialized_in_graph)
                     {
@@ -922,14 +1021,16 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                                 initial_estimates.insert(p_sym, init_a_p);
                                 for(const auto& bo : tr.buffered_obs)
                                 {
-                                    gtsam::Vector3 sigmas(bo.sigma_n_rad, bo.sigma_n_rad, bo.sigma_d_m);
-                                    const auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
                                     if(bo.kf_id == tr.anchor_kf_id)
                                     {
+                                        gtsam::Vector3 sigmas(bo.sigma_n_rad, bo.sigma_n_rad, bo.sigma_d_m);
+                                        const auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
                                         graph.add(LocalPlaneAnchorFactor(bo.local_abcd, noise, p_sym));
                                     }
                                     else
                                     {
+                                        const auto noise = makePlaneObsNoise(
+                                            bo.sigma_n_rad, bo.sigma_d_m, config_.plane_dcs_c);
                                         graph.add(LocalPlane3Factor(
                                             bo.local_abcd, noise, gtsam::Symbol('x', bo.kf_id), anchor_sym, p_sym));
                                     }
@@ -966,15 +1067,20 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                         if(pred_curr.normal().unitVector().dot(obs.normal_lidar.normalized()) < 0.5)
                             continue;
                         const gtsam::Vector3 err = pred_curr.errorVector(gtsam::OrientedPlane3(obs.abcd()));
-                        const double irls = std::sqrt(1.0 + std::pow(err(2) / std::max(0.05, sigma_d), 2.0));
-                        gtsam::Vector3 sigmas(sigma_n * irls, sigma_n * irls, sigma_d * irls);
-                        const auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+                        const double irls_d = std::sqrt(1.0 + std::pow(err(2) / std::max(0.05, sigma_d), 2.0));
+                        const bool use_dcs = std::isfinite(config_.plane_dcs_c) && config_.plane_dcs_c > 0.0;
+                        const double sigma_n_inv = sigma_n * grav_inv_scale;
+                        const double obs_sn = use_dcs ? sigma_n_inv : (sigma_n_inv * irls_d);
+                        const double obs_sd = use_dcs ? sigma_d : (sigma_d * irls_d);
                         if(kf_id == tr.anchor_kf_id)
                         {
+                            const auto noise = gtsam::noiseModel::Diagonal::Sigmas(
+                                gtsam::Vector3(obs_sn, obs_sn, obs_sd));
                             graph.add(LocalPlaneAnchorFactor(obs.abcd(), noise, p_sym));
                         }
                         else
                         {
+                            const auto noise = makePlaneObsNoise(obs_sn, obs_sd, config_.plane_dcs_c);
                             graph.add(LocalPlane3Factor(obs.abcd(), noise, curr_sym, anchor_sym, p_sym));
                         }
                         ++report.plane_factors_added;
@@ -992,6 +1098,12 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                     tr.start_arc_len_m = arc_len_m;
                     tr.last_arc_len_m = arc_len_m;
                     tr.last_kf_id = kf_id;
+                    if(have_meas_grav)
+                    {
+                        tr.has_anchor_grav_angle = true;
+                        tr.anchor_grav_angle_rad = std::acos(std::clamp(n_obs_dir.dot(g_meas_dir), -1.0, 1.0));
+                        tr.anchor_grav_sigma_rad = g_meas_sigma;
+                    }
                     tr.buffered_obs.push_back(bobs);
                     if(static_cast<int>(tr.buffered_obs.size()) >= std::max(1, config_.plane_min_track_obs))
                     {

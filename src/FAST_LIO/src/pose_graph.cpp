@@ -229,9 +229,11 @@ void PgoBackend::stop()
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
-                  << total_estimates << ',' << loop_constraints_.size() << '\n';
+                  << total_estimates << ',' << loop_constraints_.size() << ','
+                  << structural_priors_.totalPlaneGravInvChecks() << ','
+                  << structural_priors_.totalPlaneGravInvInflated() << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
@@ -390,6 +392,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const std::vector<Eigen::Vector3d> saved_grav_buf = gravity_consensus_buffer_;
     const int saved_grav_drift_streak = gravity_drift_streak_;
     const bool saved_grav_drift_active = gravity_drift_active_;
+    const double saved_grav_att_res_ema = gravity_att_res_ema_deg_;
     const pgo::StructuralPriorManager saved_structural_priors = structural_priors_;
     const std::size_t saved_loop_count = loop_constraints_.size();
     const bool saved_has_entry_anchor = has_active_entry_anchor_;
@@ -528,6 +531,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     bool inserted_gravity = false;
     double gravity_sigma_used = config_.gravity_factor_sigma_deg / degen::kRad2Deg;
     double gravity_mu_att = std::numeric_limits<double>::quiet_NaN();
+    double gravity_arb_u_used = 0.0;
     if(!gravity_reference_initialized_ && valid_gravity)
     {
         const Eigen::Vector3d meas_down_map = (current_initial_pose.rotation().rotate(
@@ -563,8 +567,9 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                     gravity_reference_map_ = gtsam::Unit3(sum.normalized());
                     gravity_reference_initialized_ = true;
                     gravity_consensus_buffer_.clear();
-        gravity_drift_streak_ = 0;
-        gravity_drift_active_ = false;
+                    gravity_drift_streak_ = 0;
+                    gravity_drift_active_ = false;
+                    gravity_att_res_ema_deg_ = 0.0;
                 }
             }
         }
@@ -616,41 +621,95 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                     const double scale = std::sqrt(
                         1.0 + mu_att / std::max(1e-6, config_.gravity_mu_thresh));
                     const double mu_sigma = std::min(45.0 / degen::kRad2Deg, sigma_0 * scale);
-                    const double deadzone =
-                        (std::isfinite(config_.gravity_att_deadzone_deg) && config_.gravity_att_deadzone_deg > 0.0)
-                            ? config_.gravity_att_deadzone_deg
-                            : 0.0;
-                    const int confirm_n = std::max(1, config_.gravity_drift_confirm_frames);
-                    if(deadzone > 0.0)
+                    if(config_.enable_prior_arbitration)
                     {
-                        if(att_res_deg > deadzone)
+                        const double alpha = std::clamp(config_.gravity_arb_ema_alpha, 0.05, 1.0);
+                        gravity_att_res_ema_deg_ =
+                            alpha * att_res_deg + (1.0 - alpha) * gravity_att_res_ema_deg_;
+                        const double lo = std::max(0.0, config_.gravity_arb_deadzone_lo_deg);
+                        const double hi = std::max(lo + 0.1, config_.gravity_arb_deadzone_hi_deg);
+                        const int confirm_n = std::max(2, config_.gravity_drift_confirm_frames);
+
+                        if(att_res_deg > lo)
                         {
                             ++gravity_drift_streak_;
-                            if(gravity_drift_streak_ >= confirm_n)
-                                gravity_drift_active_ = true;
                         }
                         else
                         {
                             gravity_drift_streak_ = 0;
-                            if(att_res_deg <= 0.5 * deadzone)
+                            if(att_res_deg <= 0.5 * lo)
                                 gravity_drift_active_ = false;
                         }
-                    }
-                    if(deadzone > 0.0 && gravity_drift_active_)
-                    {
-                        // Sustained global tilt drift confirmed across multiple quiet keyframes:
-                        // single-scan local mu_att cannot certify absence of global pitch drift,
-                        // so bypass the local mu hard cutoff and apply base gravity sigma_0.
-                        sigma = sigma_0;
-                    }
-                    else if(config_.gravity_mu_hard_cutoff > 0.0 &&
-                            mu_att > config_.gravity_mu_hard_cutoff)
-                    {
-                        skip_by_mu = true;
+
+                        double arb_u = 0.0;
+                        if(gravity_drift_active_)
+                        {
+                            arb_u = 1.0;
+                        }
+                        else if(gravity_drift_streak_ >= 2)
+                        {
+                            const double streak_ramp = std::min(
+                                1.0, static_cast<double>(gravity_drift_streak_ - 1) /
+                                         static_cast<double>(confirm_n - 1));
+                            const double eff_res = std::max(att_res_deg, gravity_att_res_ema_deg_);
+                            const double t = std::clamp((eff_res - lo) / (hi - lo), 0.0, 1.0);
+                            const double u_res = t * t * (3.0 - 2.0 * t);
+                            arb_u = streak_ramp * u_res;
+                            if(gravity_drift_streak_ >= confirm_n || arb_u >= 0.5)
+                                gravity_drift_active_ = true;
+                        }
+                        gravity_arb_u_used = arb_u;
+
+                        const bool over_cutoff = (config_.gravity_mu_hard_cutoff > 0.0 &&
+                                                  mu_att > config_.gravity_mu_hard_cutoff);
+                        const double info_mu = over_cutoff ? 0.0 : (1.0 / (mu_sigma * mu_sigma));
+                        const double info_0 = 1.0 / (sigma_0 * sigma_0);
+                        const double info_arb = (1.0 - arb_u) * info_mu + arb_u * info_0;
+                        if(info_arb <= 0.0)
+                        {
+                            skip_by_mu = true;
+                        }
+                        else
+                        {
+                            sigma = std::min(45.0 / degen::kRad2Deg, 1.0 / std::sqrt(info_arb));
+                        }
                     }
                     else
                     {
-                        sigma = mu_sigma;
+                        const double deadzone =
+                            (std::isfinite(config_.gravity_att_deadzone_deg) && config_.gravity_att_deadzone_deg > 0.0)
+                                ? config_.gravity_att_deadzone_deg
+                                : 0.0;
+                        const int confirm_n = std::max(1, config_.gravity_drift_confirm_frames);
+                        if(deadzone > 0.0)
+                        {
+                            if(att_res_deg > deadzone)
+                            {
+                                ++gravity_drift_streak_;
+                                if(gravity_drift_streak_ >= confirm_n)
+                                    gravity_drift_active_ = true;
+                            }
+                            else
+                            {
+                                gravity_drift_streak_ = 0;
+                                if(att_res_deg <= 0.5 * deadzone)
+                                    gravity_drift_active_ = false;
+                            }
+                        }
+                        if(deadzone > 0.0 && gravity_drift_active_)
+                        {
+                            sigma = sigma_0;
+                            gravity_arb_u_used = 1.0;
+                        }
+                        else if(config_.gravity_mu_hard_cutoff > 0.0 &&
+                                mu_att > config_.gravity_mu_hard_cutoff)
+                        {
+                            skip_by_mu = true;
+                        }
+                        else
+                        {
+                            sigma = mu_sigma;
+                        }
                     }
                 }
             }
@@ -685,7 +744,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         for(int i = 0; i < 3; ++i) gravity_log_ << ',' << measured(i);
         for(int i = 0; i < 3; ++i) gravity_log_ << ',' << reference(i);
         gravity_log_ << ',' << gravity_sigma_used << ','
-                     << gravity_reference_initialized_ << ',' << gravity_mu_att << '\n';
+                     << gravity_reference_initialized_ << ',' << gravity_mu_att << ','
+                     << gravity_att_res_ema_deg_ << ',' << gravity_arb_u_used << '\n';
         diagnostic::check(gravity_log_, "gravity.csv");
     }
     initial_estimates_.insert(current_symbol, current_initial_pose);
@@ -708,6 +768,37 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         gravity_down_lidar = -gravity.acceleration_lidar.normalized();
         gravity_down_ptr = &gravity_down_lidar;
     }
+    pgo::MeasuredGravityHint med_grav_hint;
+    if(gravity.valid &&
+       gravity.frame_id == keyframe.frontend_frame_id && gravity.samples >= 2 &&
+       std::isfinite(config_.gravity_max_imu_age) && config_.gravity_max_imu_age > 0.0 &&
+       std::isfinite(keyframe.stamp) && std::isfinite(gravity.stamp) &&
+       std::abs(gravity.stamp - keyframe.stamp) < 1e-6 &&
+       std::isfinite(gravity.first_imu_stamp) && std::isfinite(gravity.last_imu_stamp) &&
+       gravity.first_imu_stamp <= gravity.last_imu_stamp &&
+       gravity.last_imu_stamp - gravity.first_imu_stamp <= 0.5 &&
+       gravity.last_imu_stamp <= keyframe.stamp + 1e-6 &&
+       keyframe.stamp - gravity.last_imu_stamp <= config_.gravity_max_imu_age &&
+       gravity.acceleration_lidar.allFinite() && gravity.acceleration_lidar.norm() > 1e-6 &&
+       std::isfinite(gravity.acc_norm_mean) && std::isfinite(gravity.acc_norm_std) &&
+       std::isfinite(gravity.gyr_norm_max) && gravity.acc_norm_std >= 0.0 && gravity.gyr_norm_max >= 0.0 &&
+       std::isfinite(config_.plane_gravity_max_acc_err) && config_.plane_gravity_max_acc_err > 0.0 &&
+       std::isfinite(config_.plane_gravity_max_acc_std) && config_.plane_gravity_max_acc_std > 0.0 &&
+       std::isfinite(config_.plane_gravity_max_gyr_norm) && config_.plane_gravity_max_gyr_norm > 0.0)
+    {
+        const double acc_err_mean = std::abs(gravity.acc_norm_mean - G_m_s2);
+        const double acc_err_vec = std::abs(gravity.acceleration_lidar.norm() - G_m_s2);
+        const double acc_err = std::max(acc_err_mean, acc_err_vec);
+        if(acc_err <= config_.plane_gravity_max_acc_err &&
+           gravity.acc_norm_std <= config_.plane_gravity_max_acc_std &&
+           gravity.gyr_norm_max <= config_.plane_gravity_max_gyr_norm)
+        {
+            med_grav_hint.valid = true;
+            med_grav_hint.down_lidar = -gravity.acceleration_lidar.normalized();
+            med_grav_hint.sigma_rad = std::asin(std::clamp(
+                (acc_err + gravity.acc_norm_std) / G_m_s2, 0.0, 0.5));
+        }
+    }
     (void)structural_priors_.processKeyframe(
         keyframe.id,
         arc_len_m_,
@@ -719,7 +810,9 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         isam_,
         graph_,
         initial_estimates_,
-        optimized_estimates_);
+        optimized_estimates_,
+        gravity_drift_active_,
+        &med_grav_hint);
 
     drainCompletedLoopBatches(nullptr);
 
@@ -812,6 +905,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         gravity_consensus_buffer_ = saved_grav_buf;
         gravity_drift_streak_ = saved_grav_drift_streak;
         gravity_drift_active_ = saved_grav_drift_active;
+        gravity_att_res_ema_deg_ = saved_grav_att_res_ema;
         structural_priors_ = saved_structural_priors;
         if(loop_constraints_.size() > saved_loop_count)
             loop_constraints_.resize(saved_loop_count);
@@ -1794,7 +1888,7 @@ void PgoBackend::initializeDiagnostics()
         loop_log_ << '\n';
     }
     if(diagnostic::open(gravity_log_, prefix + "gravity.csv"))
-        gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized,mu_att\n";
+        gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized,mu_att,att_res_ema_deg,arb_u\n";
     if(diagnostic::open(residual_log_, prefix + "factor_residuals.csv"))
         residual_log_ << "batch,phase,factor_index,type,from_id,to_id,dim,e0,e1,e2,e3,e4,e5,whitened_squared_norm\n";
 }
@@ -2710,6 +2804,7 @@ bool PgoBackend::tryCrossSessionStitchLocked(
         gravity_consensus_buffer_.clear();
         gravity_drift_streak_ = 0;
         gravity_drift_active_ = false;
+        gravity_att_res_ema_deg_ = 0.0;
         next_keyframe_id_.store(max_unified_id + 1);
         archived_sessions_.erase(archived_sessions_.begin() + archived_idx);
         updateMapToOdomCorrection();

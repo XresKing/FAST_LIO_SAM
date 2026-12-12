@@ -446,6 +446,26 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.gravity_att_deadzone_deg, 1.8);
     nh_.param<int>("pgo_backend/gravity_drift_confirm_frames",
                    pgo_config_.gravity_drift_confirm_frames, 3);
+    nh_.param<bool>("pgo_backend/enable_prior_arbitration",
+                    pgo_config_.enable_prior_arbitration, false);
+    nh_.param<double>("pgo_backend/gravity_arbitration_struct_sigma_scale",
+                      pgo_config_.gravity_arbitration_struct_sigma_scale, 2.0);
+    nh_.param<int>("pgo_backend/gravity_arbitration_min_plane_tracks",
+                   pgo_config_.gravity_arbitration_min_plane_tracks, 2);
+    nh_.param<double>("pgo_backend/gravity_arbitration_strong_drift_ratio",
+                      pgo_config_.gravity_arbitration_strong_drift_ratio, 2.0);
+    nh_.param<double>("pgo_backend/gravity_arb_deadzone_lo_deg",
+                      pgo_config_.gravity_arb_deadzone_lo_deg, 1.8);
+    nh_.param<double>("pgo_backend/gravity_arb_deadzone_hi_deg",
+                      pgo_config_.gravity_arb_deadzone_hi_deg, 2.6);
+    nh_.param<double>("pgo_backend/gravity_arb_ema_alpha",
+                      pgo_config_.gravity_arb_ema_alpha, 0.5);
+    nh_.param<double>("pgo_backend/plane_gravity_max_acc_err",
+                      pgo_config_.plane_gravity_max_acc_err, 0.8);
+    nh_.param<double>("pgo_backend/plane_gravity_max_acc_std",
+                      pgo_config_.plane_gravity_max_acc_std, 0.8);
+    nh_.param<double>("pgo_backend/plane_gravity_max_gyr_norm",
+                      pgo_config_.plane_gravity_max_gyr_norm, 0.5);
     nh_.param<int>("pgo_backend/gravity_consensus_frames",
                    pgo_config_.gravity_consensus_frames, 1);
     nh_.param<double>("pgo_backend/gravity_consensus_max_spread_deg",
@@ -508,6 +528,18 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.structural.plane_mu_hard_cutoff, 1.5);
     nh_.param<double>("pgo_backend/plane_floor_sigma_scale",
                       pgo_config_.structural.plane_floor_sigma_scale, 2.5);
+    nh_.param<double>("pgo_backend/plane_dcs_c",
+                      pgo_config_.structural.plane_dcs_c, 0.0);
+    nh_.param<double>("pgo_backend/plane_drift_sigma_scale",
+                      pgo_config_.structural.plane_drift_sigma_scale, 1.0);
+    nh_.param<bool>("pgo_backend/enable_plane_gravity_invariance",
+                    pgo_config_.structural.enable_plane_gravity_invariance, false);
+    nh_.param<double>("pgo_backend/plane_gravity_base_sigma_deg",
+                      pgo_config_.structural.plane_gravity_base_sigma_deg, 1.5);
+    nh_.param<double>("pgo_backend/plane_gravity_scale_deg",
+                      pgo_config_.structural.plane_gravity_scale_deg, 2.0);
+    nh_.param<double>("pgo_backend/plane_gravity_max_inflate",
+                      pgo_config_.structural.plane_gravity_max_inflate, 4.0);
     nh_.param<bool>("pgo_backend/enable_cylinder_priors",
                     pgo_config_.structural.enable_cylinder_priors, false);
     nh_.param<double>("pgo_backend/cylinder_slice_half_width_m",

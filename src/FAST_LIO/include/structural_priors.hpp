@@ -47,6 +47,12 @@ struct StructuralPriorConfig
     double plane_mu_thresh = 1.0;
     double plane_mu_hard_cutoff = 1.5;
     double plane_floor_sigma_scale = 2.5;
+    double plane_dcs_c = 0.0;
+    double plane_drift_sigma_scale = 1.0;
+    bool enable_plane_gravity_invariance = false;
+    double plane_gravity_base_sigma_deg = 1.5;
+    double plane_gravity_scale_deg = 2.0;
+    double plane_gravity_max_inflate = 4.0;
 
     bool enable_cylinder_priors = false;
     double cylinder_slice_half_width_m = 0.8;
@@ -236,11 +242,28 @@ private:
     Eigen::Matrix<double, 3, 2> B_perp_ = Eigen::Matrix<double, 3, 2>::Zero();
 };
 
+struct MeasuredGravityHint
+{
+    bool valid = false;
+    Eigen::Vector3d down_lidar = Eigen::Vector3d::UnitZ();
+    double sigma_rad = 0.0;
+};
+
+struct RollPitchSupportSummary
+{
+    int active_tracks = 0;
+    int initialized_tracks = 0;
+    double mean_track_span_m = 0.0;
+};
+
 struct StructuralStepReport
 {
     int planes_extracted = 0;
     int plane_factors_added = 0;
     int plane_landmarks_created = 0;
+    int plane_grav_inv_checks = 0;
+    int plane_grav_inv_inflated = 0;
+    double plane_max_delta_theta_g_deg = 0.0;
     bool cylinder_detected = false;
     int cylinder_factors_added = 0;
     int cylinder_segments_created = 0;
@@ -261,6 +284,8 @@ public:
     /// Clear active tracks on session reset while preserving monotonic plane landmark IDs.
     void resetSession();
 
+    RollPitchSupportSummary currentRollPitchSupport(std::size_t kf_id) const;
+
     StructuralStepReport processKeyframe(
         std::size_t kf_id,
         double arc_len_m,
@@ -272,10 +297,14 @@ public:
         const gtsam::ISAM2& isam,
         gtsam::NonlinearFactorGraph& graph,
         gtsam::Values& initial_estimates,
-        const gtsam::Values& optimized_estimates);
+        const gtsam::Values& optimized_estimates,
+        bool gravity_drift_active = false,
+        const MeasuredGravityHint* measured_gravity = nullptr);
 
     std::size_t totalPlaneLandmarksCreated() const { return next_plane_id_; }
     std::size_t totalPlaneFactorsAdded() const { return total_plane_factors_; }
+    std::size_t totalPlaneGravInvChecks() const { return total_plane_grav_inv_checks_; }
+    std::size_t totalPlaneGravInvInflated() const { return total_plane_grav_inv_inflated_; }
     std::size_t totalCylinderFactorsAdded() const { return total_cylinder_factors_; }
 
 private:
@@ -297,6 +326,9 @@ private:
         double start_arc_len_m = 0.0;
         double last_arc_len_m = 0.0;
         std::size_t last_kf_id = 0;
+        bool has_anchor_grav_angle = false;
+        double anchor_grav_angle_rad = 0.0;
+        double anchor_grav_sigma_rad = 0.0;
         std::vector<BufferedPlaneObs> buffered_obs;
     };
 
@@ -320,6 +352,8 @@ private:
     std::size_t next_plane_id_ = 0;
     std::size_t next_cylinder_seg_id_ = 0;
     std::size_t total_plane_factors_ = 0;
+    std::size_t total_plane_grav_inv_checks_ = 0;
+    std::size_t total_plane_grav_inv_inflated_ = 0;
     std::size_t total_cylinder_factors_ = 0;
 };
 

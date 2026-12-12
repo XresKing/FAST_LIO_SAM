@@ -1,4 +1,4 @@
-# FAST_LIO_SAM (v0.5.0)
+# FAST_LIO_SAM (v0.5.1)
 
 基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` / `VoxelMap++` 双前端地图后端**、**异步 `small_gicp` 分块协方差回环检测**、**持续漂移死区门控方向性重力因子**，以及**分段局部平面与圆管截面结构化先验因子**。
 
@@ -12,11 +12,11 @@
 2. **全局 $\mu$-统一可观性监督（Frontend & Backend）**
    - 前端计算 LiDAR 测量信息相对先验信息的广义特征值信息增益比 $\mu \in \mathbb{R}^6$，通过 `mu_ieskf_decouple_en` 在退化子空间收紧偏置先验，抑制退化轴偏置泄漏而不畸变正常方向。
    - 后端将同一 $\mu$ 谱贯通至 **动态关键帧门控**（`use_mu_dynamic_keyframe`）、**各向异性 6×6 里程计协方差耦合**（`enable_mu_coupled_covariance`）、**方向性重力准入** 与 **结构先验门控**。
-3. **持续姿态漂移死区门控重力因子 + 分块回环协方差**
-   - 正常低误差区间内避免频繁引入重力噪声，当连续 `gravity_drift_confirm_frames` 帧姿态残差超过 `gravity_att_deadzone_deg` 死区时自动放宽局部 $\mu$ 截断，有效抑制长走廊纵向弯曲漂移。
+3. **连续一致性仲裁重力因子 + 分块回环协方差**
+   - 在 `enable_prior_arbitration` 下采用带多帧确认与迟滞锁存的连续 Smoothstep 信息量仲裁（`gravity_arb_deadzone_lo_deg` / `gravity_arb_deadzone_hi_deg`），正常低误差区间严格拦截单帧动态尖峰并保留局部 $\mu$ 截断保护；确认持续姿态漂移后平滑过渡至基础先验权重，抑制长走廊纵向弯曲漂移。
    - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy 鲁棒核，并对 GTSAM TBB 调度序列化与原子回滚保护，防止高频回环下出现欠定线性系统崩溃。
-4. **$\mu$-门控分段结构化先验（`OrientedPlane3Factor` & `CylinderSectionFactor`）**
-   - 按轨迹弧长分段提取并追踪局部大跨度墙面/地面平面地标与圆管截面轴线地标，仅在可观性满足门控区间时向因子图注入弱方向约束，压制走廊/隧道长期姿态与横向漂移。
+4. **$\mu$-门控与跨帧重力不变性校准的分段结构先验（`OrientedPlane3Factor` & `CylinderSectionFactor`）**
+   - 按轨迹弧长分段提取并追踪局部大跨度墙面/地面平面地标与圆管截面轴线地标，在平面侧引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 校准（`enable_plane_gravity_invariance`，不假设 $0^\circ/90^\circ$，仅在弯曲/失配超出物理包络时放松法向约束）与原生 GTSAM 3-DoF `DCS(plane_dcs_c)` 鲁棒核，压制隧道与走廊长期姿态漂移而不误伤真实斜墙/斜坡。
 
 ---
 
@@ -131,8 +131,8 @@ rosbag play --clock <your_bag.bag>
 | `voxel_map` | `voxel_size`, `max_layer`, `plane_flatness_ratio`, `enable_plane_merging`, `local_map_half_len`, `max_root_voxels`, `mu_freeze_thresh` | VoxelMap++ 体素尺寸、八叉树层数、共面合并、滑窗范围与退化冻结阈值（仅 `map_backend: "voxel_map"` 时生效） |
 | `degeneracy_aware_feature` | `diagnostics_en`, `mu_thresh`, `mu_ieskf_decouple_en`, `mu_bias_thresh`, `mu_min_weight` | 前端 $\mu$ 诊断日志与退化子空间偏置先验收紧 |
 | `pgo_backend`（基础/动态关键帧） | `enable`, `keyframe_distance`, `keyframe_angle_deg`, `dynamic_keyframe_en`, `use_mu_dynamic_keyframe`, `global_map_voxel_leaf` | PGO 总开关、$\mu$-驱动动态关键帧插入与全局地图降采样叶尺寸 |
-| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `gravity_att_deadzone_deg`, `gravity_drift_confirm_frames`, `enable_loop_factors`, `enable_mu_loop_covariance`, `loop_rot_sigma_max` | 耦合里程计噪声、持续漂移重力死区门控与分块协方差 `small_gicp` 回环 |
-| `pgo_backend`（结构先验） | `enable_plane_priors`, `plane_mu_thresh`, `plane_mu_hard_cutoff`, `enable_cylinder_priors`, `cylinder_mu_thresh`, `cylinder_mu_hard_cutoff` | 分段局部平面与圆管截面先验开关及 $\mu$ 门控区间 |
+| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `enable_prior_arbitration`, `gravity_arb_deadzone_lo_deg`, `gravity_arb_deadzone_hi_deg`, `gravity_drift_confirm_frames`, `enable_loop_factors`, `enable_mu_loop_covariance`, `loop_rot_sigma_max` | 耦合里程计噪声、持续漂移连续 Smoothstep 重力仲裁门控与分块协方差 `small_gicp` 回环 |
+| `pgo_backend`（结构先验） | `enable_plane_priors`, `plane_mu_thresh`, `plane_mu_hard_cutoff`, `plane_dcs_c`, `enable_plane_gravity_invariance`, `enable_cylinder_priors`, `cylinder_mu_thresh`, `cylinder_mu_hard_cutoff` | 分段局部平面（DCS 鲁棒核 + 跨帧 $\Delta\theta_g$ 校准）与圆管截面先验开关及 $\mu$ 门控区间 |
 | `pcd_save` | `pcd_save_en`, `pgo_pcd_save_en`, `pgo_pcd_save_path` | 是否在退出时导出前端或 PGO 优化后全局点云（默认关闭；未填路径时输出至 `src/FAST_LIO/PCD/pgo_map.pcd`） |
 
 ---
@@ -158,6 +158,7 @@ rosbag play --clock <your_bag.bag>
 - **`0.4.0`**：新增 $\mu$-门控分段局部平面与圆管截面结构先验因子、锚点局部平面与 PGO 原子回滚保护
 - **`0.4.1`**：抽象前端地图后端并实现 VoxelMap++ 概率体素平面图；新增持续姿态漂移重力死区门控与分块回环旋转协方差，修复长走廊弯曲漂移
 - **`0.5.0`**：全面精简与统一全部 9 份传感器 YAML 配置（移除冗余/废弃参数与硬编码路径）、剥离非主功能测试/离线脚本，整理发布文档并构建完整里程碑主分支
+- **`v0.5.1`**：实现竞争先验双侧仲裁（S8 v2）：平面侧引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 与原生 GTSAM 3-DoF DCS 降权，重力侧引入带确认与迟滞锁存的连续 Smoothstep 信息量仲裁
 
 ---
 
