@@ -48,11 +48,16 @@ struct StructuralPriorConfig
     double plane_mu_hard_cutoff = 1.5;
     double plane_floor_sigma_scale = 2.5;
     double plane_dcs_c = 0.0;
-    double plane_drift_sigma_scale = 1.0;
     bool enable_plane_gravity_invariance = false;
     double plane_gravity_base_sigma_deg = 1.5;
     double plane_gravity_scale_deg = 2.0;
     double plane_gravity_max_inflate = 4.0;
+    bool enable_inter_segment_plane_bridge = false;
+    double plane_bridge_max_angle_deg = 3.5;
+    double plane_bridge_max_dist_m = 0.10;
+    double plane_bridge_normal_sigma_deg = 1.5;
+    double plane_bridge_dist_sigma_m = 0.05;
+    double plane_bridge_dcs_c = 1.5;
 
     bool enable_cylinder_priors = false;
     double cylinder_slice_half_width_m = 0.8;
@@ -199,6 +204,42 @@ private:
 };
 
 /**
+ * @brief Coplanarity bridge factor between two consecutive anchored plane segments P1(a1) and P2(a2).
+ *        Transforms P1 from anchor a1 to anchor a2 using only the local relative baseline a1_T_a2,
+ *        propagating global roll/pitch/offset gauge across segments without far-origin conditioning loss.
+ */
+class InterSegmentPlaneFactor
+    : public gtsam::NoiseModelFactor4<gtsam::Pose3, gtsam::OrientedPlane3, gtsam::Pose3, gtsam::OrientedPlane3>
+{
+public:
+    using Base = gtsam::NoiseModelFactor4<gtsam::Pose3, gtsam::OrientedPlane3, gtsam::Pose3, gtsam::OrientedPlane3>;
+
+    InterSegmentPlaneFactor() = default;
+
+    InterSegmentPlaneFactor(gtsam::Key anchor1_pose_key,
+                            gtsam::Key plane1_key,
+                            gtsam::Key anchor2_pose_key,
+                            gtsam::Key plane2_key,
+                            const gtsam::SharedNoiseModel& noise_model);
+
+    ~InterSegmentPlaneFactor() override = default;
+
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3& w_T_a1,
+        const gtsam::OrientedPlane3& a1_plane,
+        const gtsam::Pose3& w_T_a2,
+        const gtsam::OrientedPlane3& a2_plane,
+        boost::optional<gtsam::Matrix&> H1 = boost::none,
+        boost::optional<gtsam::Matrix&> H2 = boost::none,
+        boost::optional<gtsam::Matrix&> H3 = boost::none,
+        boost::optional<gtsam::Matrix&> H4 = boost::none) const override;
+
+    gtsam::NonlinearFactor::shared_ptr clone() const override;
+
+    bool equals(const gtsam::NonlinearFactor& other, double tol = 1e-9) const override;
+};
+
+/**
  * @brief 4-DoF CylinderSectionFactor constraining lateral/vertical axis offset (2D) and
  *        axis pitch/yaw alignment (2D) between a segment root pose X(root) and current pose X(curr),
  *        leaving axial translation and axial roll unconstrained (SE(2) x R invariant).
@@ -254,6 +295,9 @@ struct RollPitchSupportSummary
     int active_tracks = 0;
     int initialized_tracks = 0;
     double mean_track_span_m = 0.0;
+    double median_plane_norm_res = 0.0;
+    double grav_inconsistent_ratio = 0.0;
+    bool has_residual_stats = false;
 };
 
 struct StructuralStepReport
@@ -261,6 +305,7 @@ struct StructuralStepReport
     int planes_extracted = 0;
     int plane_factors_added = 0;
     int plane_landmarks_created = 0;
+    int plane_bridges_added = 0;
     int plane_grav_inv_checks = 0;
     int plane_grav_inv_inflated = 0;
     double plane_max_delta_theta_g_deg = 0.0;
@@ -298,11 +343,11 @@ public:
         gtsam::NonlinearFactorGraph& graph,
         gtsam::Values& initial_estimates,
         const gtsam::Values& optimized_estimates,
-        bool gravity_drift_active = false,
         const MeasuredGravityHint* measured_gravity = nullptr);
 
     std::size_t totalPlaneLandmarksCreated() const { return next_plane_id_; }
     std::size_t totalPlaneFactorsAdded() const { return total_plane_factors_; }
+    std::size_t totalPlaneBridgesAdded() const { return total_plane_bridges_; }
     std::size_t totalPlaneGravInvChecks() const { return total_plane_grav_inv_checks_; }
     std::size_t totalPlaneGravInvInflated() const { return total_plane_grav_inv_inflated_; }
     std::size_t totalCylinderFactorsAdded() const { return total_cylinder_factors_; }
@@ -329,8 +374,27 @@ private:
         bool has_anchor_grav_angle = false;
         double anchor_grav_angle_rad = 0.0;
         double anchor_grav_sigma_rad = 0.0;
+        bool is_floor_candidate = false;
+        bool has_bridged_successor = false;
+        bool has_parent_bridge = false;
+        std::size_t parent_plane_id = 0;
+        std::size_t parent_anchor_kf_id = 0;
+        bool parent_has_grav_angle = false;
+        double parent_grav_angle_rad = 0.0;
+        double parent_grav_sigma_rad = 0.0;
+        double bridge_mu_scale = 1.0;
+        Eigen::Vector3d anchor_centroid_lidar = Eigen::Vector3d::Zero();
         std::vector<BufferedPlaneObs> buffered_obs;
     };
+
+    bool tryAddInterSegmentBridge(
+        const PlaneLandmarkTrack& child,
+        const gtsam::OrientedPlane3& child_init_plane,
+        const gtsam::ISAM2& isam,
+        gtsam::NonlinearFactorGraph& graph,
+        const gtsam::Values& initial_estimates,
+        const gtsam::Values& optimized_estimates,
+        StructuralStepReport& report);
 
     struct CylinderSegmentTrack
     {
@@ -352,9 +416,13 @@ private:
     std::size_t next_plane_id_ = 0;
     std::size_t next_cylinder_seg_id_ = 0;
     std::size_t total_plane_factors_ = 0;
+    std::size_t total_plane_bridges_ = 0;
     std::size_t total_plane_grav_inv_checks_ = 0;
     std::size_t total_plane_grav_inv_inflated_ = 0;
     std::size_t total_cylinder_factors_ = 0;
+    double last_median_plane_norm_res_ = 0.0;
+    double last_grav_inconsistent_ratio_ = 0.0;
+    bool last_has_residual_stats_ = false;
 };
 
 } // namespace pgo

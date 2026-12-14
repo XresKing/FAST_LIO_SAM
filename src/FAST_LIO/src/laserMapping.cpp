@@ -454,6 +454,8 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                    pgo_config_.gravity_arbitration_min_plane_tracks, 2);
     nh_.param<double>("pgo_backend/gravity_arbitration_strong_drift_ratio",
                       pgo_config_.gravity_arbitration_strong_drift_ratio, 2.0);
+    nh_.param<double>("pgo_backend/gravity_arb_max_struct_norm_res",
+                      pgo_config_.gravity_arb_max_struct_norm_res, 0.8);
     nh_.param<double>("pgo_backend/gravity_arb_deadzone_lo_deg",
                       pgo_config_.gravity_arb_deadzone_lo_deg, 1.8);
     nh_.param<double>("pgo_backend/gravity_arb_deadzone_hi_deg",
@@ -530,8 +532,6 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.structural.plane_floor_sigma_scale, 2.5);
     nh_.param<double>("pgo_backend/plane_dcs_c",
                       pgo_config_.structural.plane_dcs_c, 0.0);
-    nh_.param<double>("pgo_backend/plane_drift_sigma_scale",
-                      pgo_config_.structural.plane_drift_sigma_scale, 1.0);
     nh_.param<bool>("pgo_backend/enable_plane_gravity_invariance",
                     pgo_config_.structural.enable_plane_gravity_invariance, false);
     nh_.param<double>("pgo_backend/plane_gravity_base_sigma_deg",
@@ -540,6 +540,18 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.structural.plane_gravity_scale_deg, 2.0);
     nh_.param<double>("pgo_backend/plane_gravity_max_inflate",
                       pgo_config_.structural.plane_gravity_max_inflate, 4.0);
+    nh_.param<bool>("pgo_backend/enable_inter_segment_plane_bridge",
+                    pgo_config_.structural.enable_inter_segment_plane_bridge, false);
+    nh_.param<double>("pgo_backend/plane_bridge_max_angle_deg",
+                      pgo_config_.structural.plane_bridge_max_angle_deg, 3.5);
+    nh_.param<double>("pgo_backend/plane_bridge_max_dist_m",
+                      pgo_config_.structural.plane_bridge_max_dist_m, 0.10);
+    nh_.param<double>("pgo_backend/plane_bridge_normal_sigma_deg",
+                      pgo_config_.structural.plane_bridge_normal_sigma_deg, 1.5);
+    nh_.param<double>("pgo_backend/plane_bridge_dist_sigma_m",
+                      pgo_config_.structural.plane_bridge_dist_sigma_m, 0.05);
+    nh_.param<double>("pgo_backend/plane_bridge_dcs_c",
+                      pgo_config_.structural.plane_bridge_dcs_c, 1.5);
     nh_.param<bool>("pgo_backend/enable_cylinder_priors",
                     pgo_config_.structural.enable_cylinder_priors, false);
     nh_.param<double>("pgo_backend/cylinder_slice_half_width_m",

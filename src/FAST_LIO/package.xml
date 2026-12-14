@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package>
   <name>fast_lio</name>
-  <version>0.5.1</version>
+  <version>0.5.2</version>
 
   <description>
     FAST_LIO_SAM: Degeneracy-aware LiDAR-Inertial SLAM with dual ikd-Tree / VoxelMap++
@@ -39,6 +39,8 @@
   <run_depend>livox_ros_driver2</run_depend>
   <run_depend>message_runtime</run_depend>
 
+  <test_depend>rostest</test_depend>
+  <test_depend>rosbag</test_depend>
 
   <export>
   </export>

@@ -185,6 +185,7 @@ struct PgoConfig {
     double gravity_arbitration_struct_sigma_scale = 2.0;
     int gravity_arbitration_min_plane_tracks = 2;
     double gravity_arbitration_strong_drift_ratio = 2.0;
+    double gravity_arb_max_struct_norm_res = 0.8;
     double gravity_arb_deadzone_lo_deg = 1.2;
     double gravity_arb_deadzone_hi_deg = 3.0;
     double gravity_arb_ema_alpha = 0.5;
@@ -436,6 +437,7 @@ private:
     int gravity_drift_streak_ = 0;
     bool gravity_drift_active_ = false;
     double gravity_att_res_ema_deg_ = 0.0;
+    double gravity_drift_score_ = 0.0;
     bool has_latest_marginal_cov_ = false;
     pgo::Matrix6 latest_marginal_cov_ = pgo::Matrix6::Zero();
     bool has_active_entry_anchor_ = false;

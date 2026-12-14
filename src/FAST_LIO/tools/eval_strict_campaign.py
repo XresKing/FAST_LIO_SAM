@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""Strict hard-assertion benchmark & ablation runner for FAST_LIO_SAM.
+
+Enforces first-class health & completeness gates on every single run:
+  - event_failed_count == 0
+  - indeterminant_count == 0
+  - reset_count == 0
+  - kf_coverage_ratio >= 0.99 (vs sequence reference keyframe/frame count)
+  - duration_coverage_ratio >= 0.98 (vs bag duration)
+Invalid runs are explicitly flagged valid=False and excluded from summary means.
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from xmlrpc.client import ServerProxy
+
+import genpy
+import numpy as np
+import rosbag
+import yaml
+
+WS_ROOT = Path(__file__).resolve().parents[3]
+FASTLIO_DIR = WS_ROOT / "src/FAST_LIO"
+TOOLS_DIR = FASTLIO_DIR / "tools/geode"
+CONFIG_DIR = FASTLIO_DIR / "config"
+MAPPER = WS_ROOT / "devel/lib/fast_lio/fastlio_mapping"
+TIME_LOG_SRC = FASTLIO_DIR / "Log/fast_lio_time_log.csv"
+sys.path.insert(0, str(TOOLS_DIR))
+
+from batch_report import associate, evaluate_pair, imu_trajectory  # noqa: E402
+from eval_map_entropy import evaluate_mme, load_pcd_xyz  # noqa: E402
+from evaluate_trajectories import (  # noqa: E402
+    align_se3,
+    convert_platform_trajectory,
+    independent_se3_rmse,
+    interpolate_truth,
+    read_truth,
+    read_tum,
+)
+from export_trajectories import export_run, read_csv  # noqa: E402
+
+DEFAULT_BAGS_ROOT = Path(os.environ.get("FASTLIO_BAGS_ROOT", "/path/to/bags"))
+
+
+def build_sequences(bags_root):
+    geode_traj = bags_root / "GEODE/traj-20261118T020737Z-1-001/traj"
+    # (platform, bag_path, gt_path, transform_name, gap, sparse, rate)
+    return {
+        "Shield_tunnel1_gamma": (
+            "gamma", bags_root / "GEODE/Shield_tunnel1_gamma.bag",
+            geode_traj / "metro_tunnel/Shield_tunnel1.txt", "gamma-leica", 0.75, False, 2.5,
+        ),
+        "Shield_tunnel6_gamma": (
+            "gamma", bags_root / "GEODE/Shield_tunnel6_gamma.bag",
+            geode_traj / "metro_tunnel/Shield_tunnel6.txt", "gamma-leica", 0.75, False, 2.5,
+        ),
+        "Tunneling_tunnel1_gamma": (
+            "gamma", bags_root / "GEODE/Tunneling_tunnel1_gamma.bag",
+            geode_traj / "metro_tunnel/Tunneling_tunnel1.txt", "gamma-leica", 0.75, False, 2.5,
+        ),
+        "Tunneling_tunnel4_gamma": (
+            "gamma", bags_root / "GEODE/Tunneling_tunnel4_gamma.bag",
+            geode_traj / "metro_tunnel/Tunneling_tunnel4.txt", "gamma-leica", 0.75, False, 2.5,
+        ),
+        "Tunneling_tunnel5_gamma": (
+            "gamma", bags_root / "GEODE/Tunneling_tunnel5_gamma.bag",
+            geode_traj / "metro_tunnel/Tunneling_tunnel5.txt", "gamma-leica", 0.75, False, 2.5,
+        ),
+        "exp07_long_corridor": (
+            "hesai", bags_root / "exp/exp07_long_corridor.bag",
+            bags_root / "exp/exp07_long_corridor.txt", "none", 2.2, True, 2.0,
+        ),
+        "hallway": (
+            "mid360", bags_root / "hallway.bag",
+            None, "none", 0.1, False, 2.5,
+        ),
+        "exp01_construction_ground_level": (
+            "hesai", bags_root / "exp/exp01_construction_ground_level.bag",
+            bags_root / "exp/exp01_construction_ground_level.txt", "none", 2.2, True, 2.0,
+        ),
+        "exp06_construction_upper_level_3": (
+            "hesai", bags_root / "exp/exp06_construction_upper_level_3.bag",
+            bags_root / "exp/exp06_construction_upper_level_3.txt", "none", 2.2, True, 2.0,
+        ),
+        "Offroad1_alpha": (
+            "alpha", bags_root / "GEODE/Offroad1_alpha.bag",
+            geode_traj / "offroad/Offroad1.txt", "alpha-gnss", 0.1, False, 2.5,
+        ),
+    }
+
+E1_CORE_SEQS = [
+    "Shield_tunnel1_gamma",
+    "Shield_tunnel6_gamma",
+    "Tunneling_tunnel1_gamma",
+    "Tunneling_tunnel4_gamma",
+    "Tunneling_tunnel5_gamma",
+    "exp07_long_corridor",
+    "hallway",
+]
+E1_CTRL_SEQS = [
+    "exp01_construction_ground_level",
+    "exp06_construction_upper_level_3",
+    "Offroad1_alpha",
+]
+E2_SEQS = [
+    "Shield_tunnel6_gamma",
+    "Tunneling_tunnel1_gamma",
+    "Tunneling_tunnel4_gamma",
+    "Tunneling_tunnel5_gamma",
+    "exp07_long_corridor",
+    "hallway",
+]
+
+MODE_OVERRIDES = {
+    "baseline": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "pgo": {},
+    },
+    "ikd_noloop_nostruct": {
+        "pgo_enable": True,
+        "pgo": {
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "ikd_noloop": {
+        "pgo_enable": True,
+        "pgo": {
+            "enable_loop_factors": False,
+        },
+    },
+    "ikd_loop": {
+        "pgo_enable": True,
+        "pgo": {
+            "enable_loop_factors": True,
+            "enable_plane_priors": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "ikd_full": {
+        "pgo_enable": True,
+        "pgo": {},
+    },
+    "vox_full": {
+        "pgo_enable": True,
+        "backend": "voxel_map",
+        "pgo": {},
+    },
+    "e2_arb_off": {
+        "pgo_enable": True,
+        "pgo": {"enable_prior_arbitration": False},
+    },
+    "e2_inv_off": {
+        "pgo_enable": True,
+        "pgo": {"enable_plane_gravity_invariance": False},
+    },
+    "e2_dcs_0": {
+        "pgo_enable": True,
+        "pgo": {"plane_dcs_c": 0.0},
+    },
+    "e2_dcs_3": {
+        "pgo_enable": True,
+        "pgo": {"plane_dcs_c": 3.0},
+    },
+    "p3_bridge_off": {
+        "pgo_enable": True,
+        "pgo": {"enable_inter_segment_plane_bridge": False},
+    },
+}
+
+
+def stop_proc(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    for sig, grace in ((signal.SIGINT, 8), (signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+        try:
+            os.killpg(proc.pid, sig)
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+        except ProcessLookupError:
+            return
+
+
+def wait_for(pred, timeout, msg):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = pred()
+        if res:
+            return res
+        time.sleep(0.25)
+    raise RuntimeError(msg)
+
+
+def _try_pid(srv):
+    try:
+        return srv.getPid("/strict_runner")[0] == 1
+    except Exception:
+        return False
+
+
+def last_frame(path):
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        header = stream.readline().decode().strip().split(",")
+        data_start = stream.tell()
+        stream.seek(max(data_start, path.stat().st_size - 8192))
+        if stream.tell() != data_start:
+            stream.readline()
+        lines = stream.read().splitlines(keepends=True)
+    for line in reversed(lines):
+        if not line.endswith(b"\n"):
+            continue
+        fields = line.decode().strip().split(",")
+        if len(fields) == len(header):
+            return int(fields[header.index("frame_id")]), float(fields[header.index("t")])
+    return None
+
+
+def hallway_bend_metrics(xyz):
+    x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    out = {}
+    for label, y_lo, y_hi in (("outbound", -18.0, 10.0), ("return", -50.0, -18.0)):
+        m = (y >= y_lo) & (y < y_hi)
+        if np.count_nonzero(m) < 1000:
+            continue
+        xs, zs = x[m], z[m]
+        bins = np.linspace(-180.0, 0.0, 10)
+        vals, ctrs = [], []
+        for i in range(9):
+            bm = (xs >= bins[i]) & (xs < bins[i + 1])
+            if np.count_nonzero(bm) > 200:
+                vals.append(float(np.percentile(zs[bm], 10)))
+                ctrs.append(0.5 * (bins[i] + bins[i + 1]))
+        if len(vals) >= 4:
+            coef = np.polyfit(ctrs, vals, 1)
+            resid = np.asarray(vals) - np.polyval(coef, ctrs)
+            out[f"hallway_{label}_slope_deg"] = round(float(math.degrees(math.atan(coef[0]))), 2)
+            out[f"hallway_{label}_bend_pp_m"] = round(float(resid.max() - resid.min()), 2)
+    return out
+
+
+def analyze_mapper_log(log_path):
+    if not log_path.is_file():
+        return {"event_failed_count": 999999, "indeterminant_count": 999999, "reset_count": 999999}
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", log_path.read_text(errors="replace"))
+    return {
+        "event_failed_count": len(re.findall(r"event=failed", txt)),
+        "indeterminant_count": len(re.findall(r"IndeterminantLinearSystem", txt)),
+        "reset_count": len(re.findall(r"event=(?:reset|hot_reset|takeover_triggered)", txt)),
+    }
+
+
+def analyze_gravity_csv(gp):
+    if not gp.is_file():
+        return {}
+    rows = list(csv.DictReader(gp.open()))
+    ins = [r for r in rows if r.get("inserted") == "1"]
+    arb_us = [
+        float(r["arb_u"]) for r in rows
+        if r.get("arb_u") not in (None, "", "nan", "-nan") and float(r["arb_u"]) > 0.0
+    ]
+    capped = [r for r in rows if r.get("arb_capped") == "1"]
+    emas = [
+        float(r["att_res_ema_deg"]) for r in rows
+        if r.get("att_res_ema_deg") not in (None, "", "nan", "-nan")
+    ]
+    sigmas = [
+        math.degrees(float(r["sigma_rad"])) for r in ins
+        if r.get("sigma_rad") and np.isfinite(float(r["sigma_rad"]))
+    ]
+    out = {
+        "grav_inserted": len(ins),
+        "arb_u_gt0_cnt": len(arb_us),
+        "arb_u_max": round(max(arb_us), 3) if arb_us else 0.0,
+        "arb_capped_cnt": len(capped),
+    }
+    if emas:
+        out["att_res_ema_deg_p50_p90_max"] = [round(float(np.percentile(emas, p)), 2) for p in (50, 90, 100)]
+    if sigmas:
+        out["grav_sigma_deg_p10_p50_p90"] = [round(float(np.percentile(sigmas, p)), 2) for p in (10, 50, 90)]
+    return out
+
+
+def analyze_plane_residuals(fp):
+    if not fp.is_file():
+        return {}
+    seen = set()
+    w_bef, ang_bef, dist_bef = [], [], []
+    for r in csv.DictReader(fp.open()):
+        if r.get("phase") != "before" or r.get("type") != "plane":
+            continue
+        try:
+            fidx = int(r["factor_index"])
+            if fidx in seen:
+                continue
+            seen.add(fidx)
+            e0, e1 = float(r["e0"]), float(r["e1"])
+            e2 = float(r["e2"]) if r["e2"] not in ("", "nan", "NaN") else 0.0
+            w2 = float(r["whitened_squared_norm"])
+            if np.isfinite(e0) and np.isfinite(e1) and np.isfinite(w2):
+                ang_bef.append(math.degrees(math.hypot(e0, e1)))
+                dist_bef.append(abs(e2))
+                w_bef.append(math.sqrt(max(0.0, w2)))
+        except (KeyError, ValueError):
+            continue
+    out = {"plane_inc_factors": len(w_bef)}
+    if w_bef:
+        out["plane_w_before_p50_p90"] = [round(float(np.percentile(w_bef, p)), 4) for p in (50, 90)]
+        out["plane_ang_deg_before_p50_p90"] = [round(float(np.percentile(ang_bef, p)), 3) for p in (50, 90)]
+    return out
+
+
+def export_baseline_odom_tum(bag_path, out_tum):
+    rows = []
+    with rosbag.Bag(str(bag_path)) as bag:
+        for _, msg, _ in bag.read_messages(topics=["/Odometry"]):
+            t = msg.header.stamp.to_sec()
+            p = msg.pose.pose.position
+            q = msg.pose.pose.orientation
+            rows.append([t, p.x, p.y, p.z, q.x, q.y, q.z, q.w])
+    if not rows:
+        raise RuntimeError("No /Odometry messages recorded for baseline")
+    with out_tum.open("w") as f:
+        for row in rows:
+            f.write(" ".join(f"{v:.12f}" for v in row) + "\n")
+    return len(rows), float(rows[0][0]), float(rows[-1][0])
+
+
+def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
+    platform, bag_path, gt_path, transform_name, gap, sparse, rate = sequences[seq_name]
+    mode_spec = MODE_OVERRIDES[mode_name]
+    backend = mode_spec.get("backend", "ikdtree")
+    pgo_enable = mode_spec.get("pgo_enable", True)
+    tag = f"{mode_name}__r{run_idx}"
+    out_dir = out_root / f"{seq_name}__{backend}__{tag}"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg_map = {
+        "hesai": "hesai.yaml",
+        "alpha": "geode_alpha.yaml",
+        "gamma": "geode_gamma.yaml",
+        "mid360": "mid360.yaml",
+    }
+    params = yaml.safe_load((CONFIG_DIR / cfg_map[platform]).read_text())
+    params.update(
+        use_sim_time=(platform != "hesai"),
+        feature_extract_enable=False,
+        point_filter_num=2,
+        max_iteration=3,
+        filter_size_surf=0.5,
+        filter_size_map=0.5,
+        cube_side_length=1000,
+        runtime_pos_log_enable=False,
+    )
+    params["mapping"]["map_backend"] = backend
+    params["publish"].update(path_en=False, scan_publish_en=False, dense_publish_en=False, scan_bodyframe_pub_en=False)
+    params["logging"].update(verbose_en=False, color_en=False)
+
+    tmp_pcd = Path(f"/tmp/strict_mme_{seq_name}_{mode_name}_r{run_idx}.pcd") if seq_name == "hallway" else None
+    pcd_target = (FASTLIO_DIR / "PCD/scans.pcd") if (seq_name == "hallway" and not pgo_enable) else tmp_pcd
+    if pcd_target and pcd_target.exists():
+        pcd_target.unlink()
+    params["pcd_save"].update(
+        pcd_save_en=(pcd_target is not None and not pgo_enable),
+        pgo_pcd_save_en=(pcd_target is not None and pgo_enable),
+        pgo_pcd_save_path=str(pcd_target) if pcd_target else "/tmp/unused_strict.pcd",
+    )
+    if not pgo_enable:
+        params["degeneracy_aware_feature"].update(
+            diagnostics_en=False,
+            debug_en=False,
+            mu_ieskf_decouple_en=mode_spec.get("mu_decouple", False),
+            degeneracy_aware_subspace_projection=mode_spec.get("subspace", False),
+        )
+        params["pgo_backend"].update(enable=False)
+    else:
+        params["degeneracy_aware_feature"].update(diagnostics_en=True, debug_en=False, mu_ieskf_decouple_en=True)
+        params["pgo_backend"].update(enable=True, publish_global_map=False, **mode_spec.get("pgo", {}))
+
+    lidar_topic = params["common"]["lid_topic"]
+    imu_topic = params["common"]["imu_topic"]
+    with rosbag.Bag(str(bag_path)) as bag:
+        bag_start, bag_end = bag.get_start_time(), bag.get_end_time()
+        bag_dur = round(bag_end - bag_start, 2)
+        final_lidar = None
+        for _, msg, _ in bag.read_messages(topics=[lidar_topic], start_time=genpy.Time.from_sec(bag_end - 2.0)):
+            final_lidar = msg
+        target_t = final_lidar.header.stamp.to_sec()
+
+    (out_dir / "parameters.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(
+        os.environ,
+        ROS_MASTER_URI=f"http://127.0.0.1:{port}",
+        ROS_IP="127.0.0.1",
+        ROS_HOSTNAME="127.0.0.1",
+        ROS_LOG_DIR=str(out_dir / "ros"),
+    )
+
+    core = recorder = mapper = player = None
+    run_dir = None
+    odom_bag = out_dir / "baseline_odom.bag"
+    try:
+        with (out_dir / "master.log").open("wb") as ml:
+            core = subprocess.Popen(
+                ["roscore", "-p", str(port)],
+                env=env, stdin=subprocess.DEVNULL, stdout=ml, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        srv = ServerProxy(env["ROS_MASTER_URI"])
+        wait_for(lambda: _try_pid(srv), 15, "roscore failed")
+        subprocess.run(["rosparam", "load", str(out_dir / "parameters.yaml")], env=env, check=True, timeout=20)
+
+        if not pgo_enable:
+            with (out_dir / "recorder.log").open("wb") as rl:
+                recorder = subprocess.Popen(
+                    ["rosbag", "record", "-O", str(odom_bag), "/Odometry"],
+                    env=env, stdin=subprocess.DEVNULL, stdout=rl, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            time.sleep(1.0)
+
+        with (out_dir / "mapper.log").open("wb") as mpl:
+            mapper = subprocess.Popen(
+                ["stdbuf", "-oL", "-eL", str(MAPPER)],
+                env=env, stdin=subprocess.DEVNULL, stdout=mpl, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+
+        if pgo_enable:
+            def find_started():
+                if mapper.poll() is not None:
+                    raise RuntimeError(f"mapper exited early: {mapper.returncode}")
+                txt = re.sub(r"\x1b\[[0-9;]*m", "", (out_dir / "mapper.log").read_text(errors="replace"))
+                m = re.search(r"event=run_created\s+directory=([^\s]+)", txt)
+                return Path(m[1]) if m else None
+
+            run_dir = wait_for(find_started, 20, "mapper did not start")
+        else:
+            time.sleep(1.5)
+
+        with (out_dir / "player.log").open("wb") as pl:
+            player = subprocess.Popen(
+                ["rosbag", "play", "--quiet", "--clock", "--wait-for-subscribers", "-r", str(rate),
+                 "--bags", str(bag_path), "--topics", lidar_topic, imu_topic],
+                env=env, stdin=subprocess.DEVNULL, stdout=pl, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        deadline = time.monotonic() + max(180, 2.5 * bag_dur / rate + 90)
+        while player.poll() is None:
+            if mapper.poll() is not None:
+                raise RuntimeError(f"mapper crashed: {mapper.returncode}")
+            if time.monotonic() > deadline:
+                raise RuntimeError("playback timeout")
+            time.sleep(0.5)
+
+        if pgo_enable:
+            last_seen = None
+            idle_since = None
+            drain_deadline = time.monotonic() + 25.0
+            while time.monotonic() < drain_deadline:
+                cur = last_frame(run_dir / "degeneracy_log.csv")
+                if cur and cur[1] >= target_t - 0.65:
+                    break
+                if cur != last_seen:
+                    last_seen = cur
+                    idle_since = time.monotonic()
+                elif last_seen is not None and (time.monotonic() - idle_since) >= 2.5:
+                    break
+                time.sleep(0.25)
+        else:
+            time.sleep(3.0)
+
+        subprocess.run(
+            ["rosnode", "kill", "/laserMapping"], env=env, check=True,
+            timeout=30, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        mapper.wait(timeout=180)
+        if recorder is not None:
+            stop_proc(recorder)
+            recorder = None
+
+        health = analyze_mapper_log(out_dir / "mapper.log")
+        traj_dir = out_dir / "trajectories"
+        traj_dir.mkdir(parents=True, exist_ok=True)
+
+        if pgo_enable:
+            batch, kf_count = export_run(run_dir, traj_dir)
+            marker = read_csv(run_dir / "pgo_final.csv")[0]
+            if (run_dir / "gravity.csv").is_file():
+                shutil.copy2(run_dir / "gravity.csv", out_dir / "gravity.csv")
+            if (run_dir / "pgo_final.csv").is_file():
+                shutil.copy2(run_dir / "pgo_final.csv", out_dir / "pgo_final.csv")
+            grav_stats = analyze_gravity_csv(out_dir / "gravity.csv")
+            pln_stats = analyze_plane_residuals(run_dir / "factor_residuals.csv")
+            back_tum = read_tum(traj_dir / "pgo_final_lidar.tum")
+            first_stamp, last_stamp = float(back_tum[0, 0]), float(back_tum[-1, 0])
+            verified_loops = int(marker["verified_loops"])
+            inv_checks = int(marker.get("grav_inv_checks", 0))
+            inv_inflated = int(marker.get("grav_inv_inflated", 0))
+            plane_bridges = int(marker.get("plane_bridges", 0))
+            if mode_name == "ikd_noloop_nostruct" and health["event_failed_count"] == 0:
+                key = (seq_name, backend)
+                ref_kf_map[key] = max(ref_kf_map.get(key, 0), kf_count)
+        else:
+            tum_path = traj_dir / "baseline_imu.tum"
+            kf_count, first_stamp, last_stamp = export_baseline_odom_tum(odom_bag, tum_path)
+            if odom_bag.exists():
+                odom_bag.unlink()
+            grav_stats, pln_stats = {}, {}
+            verified_loops = 0
+            inv_checks = inv_inflated = plane_bridges = 0
+
+        dur_cov = round((last_stamp - first_stamp) / max(1e-3, bag_dur), 4)
+        ref_kf = ref_kf_map.get((seq_name, backend)) if pgo_enable else kf_count
+        kf_cov = round(kf_count / ref_kf, 4) if ref_kf else None
+
+        res = {
+            "sequence": seq_name,
+            "backend": backend,
+            "mode": mode_name,
+            "run": run_idx,
+            "status": "ok",
+            "keyframes": kf_count,
+            "ref_keyframes": ref_kf,
+            "kf_coverage_ratio": kf_cov,
+            "bag_dur_s": bag_dur,
+            "traj_dur_s": round(last_stamp - first_stamp, 2),
+            "duration_coverage_ratio": dur_cov,
+            "verified_loops": verified_loops,
+            "grav_inv_checks": inv_checks,
+            "grav_inv_inflated": inv_inflated,
+            "plane_bridges": plane_bridges,
+            **health,
+            **grav_stats,
+            **pln_stats,
+        }
+
+        if pcd_target and pcd_target.is_file():
+            xyz = load_pcd_xyz(pcd_target)
+            mme_res = evaluate_mme(xyz)
+            res.update({"mme_mean": mme_res["mme_mean"], "thickness_median_m": mme_res["thickness_median_m"]})
+            if seq_name == "hallway":
+                res.update(hallway_bend_metrics(xyz))
+
+        if gt_path is not None:
+            truth, _ = read_truth(gt_path)
+            if pgo_enable:
+                front = read_tum(traj_dir / "fastlio_frontend_lidar.tum")
+                back = read_tum(traj_dir / "pgo_final_lidar.tum")
+                raw_link = out_dir / "raw_logs"
+                raw_link.symlink_to(run_dir)
+                try:
+                    front_imu, back_imu = imu_trajectory(out_dir, front, back)
+                finally:
+                    raw_link.unlink(missing_ok=True)
+                if transform_name != "none":
+                    front_imu = convert_platform_trajectory(front_imu, transform_name)
+                    back_imu = convert_platform_trajectory(back_imu, transform_name)
+                metrics, _ = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
+                _, front_xyz, back_xyz, truth_xyz, _ = associate(front_imu, back_imu, truth, gap, sparse)
+                r_fe, _ = align_se3(front_xyz, truth_xyz)
+                r_be, _ = align_se3(back_xyz, truth_xyz)
+                cos_ang = np.clip(0.5 * (np.trace(r_fe.T @ r_be) - 1.0), -1.0, 1.0)
+                res.update({
+                    "matched": f"{metrics['matched']}/{metrics['eligible']}",
+                    "front_rmse_m": round(metrics["front"]["rmse"], 4),
+                    "back_indep_rmse_m": round(metrics["back_independent_rmse_m"], 4),
+                    "map_tilt_deg": round(float(math.degrees(math.acos(cos_ang))), 2),
+                })
+            else:
+                imu_track = read_tum(traj_dir / "baseline_imu.tum")
+                if transform_name != "none":
+                    imu_track = convert_platform_trajectory(imu_track, transform_name)
+                valid_m, est_xyz = interpolate_truth(imu_track, truth[:, 0], gap) if sparse else (None, None)
+                if sparse:
+                    truth_xyz = truth[valid_m, 1:4]
+                    est_xyz = est_xyz[valid_m]
+                    eligible = len(truth)
+                else:
+                    valid_m, truth_xyz = interpolate_truth(truth, imu_track[:, 0], gap)
+                    est_xyz = imu_track[valid_m, 1:4]
+                    truth_xyz = truth_xyz[valid_m]
+                    eligible = len(imu_track)
+                rmse = independent_se3_rmse(est_xyz, truth_xyz)
+                res.update({
+                    "matched": f"{int(np.count_nonzero(valid_m))}/{eligible}",
+                    "front_rmse_m": round(float(rmse), 4),
+                    "back_indep_rmse_m": round(float(rmse), 4),
+                    "map_tilt_deg": 0.0,
+                })
+
+        reasons = []
+        if res["event_failed_count"] != 0:
+            reasons.append(f"event_failed={res['event_failed_count']}")
+        if res["indeterminant_count"] != 0:
+            reasons.append(f"indeterminant={res['indeterminant_count']}")
+        if res["reset_count"] != 0:
+            reasons.append(f"reset={res['reset_count']}")
+        if res["duration_coverage_ratio"] < 0.98:
+            reasons.append(f"dur_cov={res['duration_coverage_ratio']}")
+        if pgo_enable and res["kf_coverage_ratio"] is not None and res["kf_coverage_ratio"] < 0.99:
+            reasons.append(f"kf_cov={res['kf_coverage_ratio']}")
+        res["valid"] = (len(reasons) == 0)
+        res["invalid_reasons"] = reasons
+    except Exception as exc:
+        res = {
+            "sequence": seq_name,
+            "backend": backend,
+            "mode": mode_name,
+            "run": run_idx,
+            "status": f"failed: {exc}",
+            "valid": False,
+            "invalid_reasons": [str(exc)],
+        }
+    finally:
+        for p in (player, recorder, mapper, core):
+            stop_proc(p)
+        if TIME_LOG_SRC.exists():
+            TIME_LOG_SRC.unlink()
+        if pcd_target and pcd_target.exists():
+            pcd_target.unlink()
+        if isinstance(run_dir, Path) and run_dir.exists():
+            shutil.rmtree(run_dir, ignore_errors=True)
+        shutil.rmtree(out_dir / "ros", ignore_errors=True)
+    (out_dir / "summary.json").write_text(json.dumps(res, indent=2) + "\n")
+    return res
+
+
+def build_jobs(part):
+    jobs = []
+    if part in ("e1_core", "e1_ctrl", "e1"):
+        seqs = []
+        if part in ("e1_core", "e1"):
+            seqs.extend(E1_CORE_SEQS)
+        if part in ("e1_ctrl", "e1"):
+            seqs.extend(E1_CTRL_SEQS)
+        for seq in seqs:
+            jobs.append((seq, "ikd_noloop_nostruct", 1))
+            jobs.append((seq, "baseline", 1))
+            jobs.append((seq, "ikd_noloop", 1))
+            for r in (1, 2):
+                jobs.append((seq, "ikd_loop", r))
+            for r in (1, 2):
+                jobs.append((seq, "ikd_full", r))
+            if seq == "hallway":
+                jobs.append((seq, "vox_full", 1))
+    elif part == "e2":
+        for seq in E2_SEQS:
+            for m in ("e2_arb_off", "e2_inv_off", "e2_dcs_0", "e2_dcs_3"):
+                jobs.append((seq, m, 1))
+    elif part in ("p3_core", "p3_ctrl", "p3"):
+        seqs = []
+        if part in ("p3_core", "p3"):
+            seqs.extend(E1_CORE_SEQS)
+        if part in ("p3_ctrl", "p3"):
+            seqs.extend(E1_CTRL_SEQS)
+        for seq in seqs:
+            jobs.append((seq, "ikd_noloop_nostruct", 1))
+            jobs.append((seq, "ikd_noloop", 1))
+            jobs.append((seq, "p3_bridge_off", 1))
+            for r in (1, 2):
+                jobs.append((seq, "ikd_full", r))
+    return jobs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--part", choices=["e1_core", "e1_ctrl", "e1", "e2", "p3_core", "p3_ctrl", "p3"], required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--bags-root", type=Path, default=DEFAULT_BAGS_ROOT,
+                        help="Root directory containing GEODE/, exp/, and hallway.bag datasets (or set FASTLIO_BAGS_ROOT).")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+    sequences = build_sequences(args.bags_root)
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    out_json = args.out / f"results_{args.part}.json"
+    results = []
+    done_keys = set()
+    ref_kf_map = {}
+
+    if args.resume and out_json.is_file():
+        results = json.loads(out_json.read_text())
+        for r in results:
+            if r.get("status") == "ok":
+                done_keys.add((r["sequence"], r["mode"], r["run"]))
+            if r.get("mode") == "ikd_noloop_nostruct" and r.get("valid"):
+                key = (r["sequence"], r.get("backend", "ikdtree"))
+                ref_kf_map[key] = max(ref_kf_map.get(key, 0), r["keyframes"])
+    # Also seed ref_kf_map from e1_core/e1 results if running e2 in same out dir
+    for sib in args.out.glob("results_*core*.json"):
+        for r in json.loads(sib.read_text()):
+            if r.get("mode") == "ikd_noloop_nostruct" and r.get("valid"):
+                key = (r["sequence"], r.get("backend", "ikdtree"))
+                ref_kf_map[key] = max(ref_kf_map.get(key, 0), r["keyframes"])
+
+    jobs = build_jobs(args.part)
+    for i, (seq, mode, ridx) in enumerate(jobs, 1):
+        if (seq, mode, ridx) in done_keys:
+            print(f"[{args.part} {i}/{len(jobs)}] SKIP {seq} {mode} r{ridx} (resumed)", flush=True)
+            continue
+        print(f"[{args.part} {i}/{len(jobs)}] START {seq} {mode} r{ridx}", flush=True)
+        res = run_single(seq, mode, ridx, args.out, ref_kf_map, sequences)
+        results = [x for x in results if (x.get("sequence"), x.get("mode"), x.get("run")) != (seq, mode, ridx)]
+        results.append(res)
+        out_json.write_text(json.dumps(results, indent=2) + "\n")
+        val = res.get("back_indep_rmse_m", res.get("hallway_outbound_bend_pp_m"))
+        print(
+            f"[{args.part} {i}/{len(jobs)}] END {seq} {mode} r{ridx}: valid={res.get('valid')} "
+            f"fail={res.get('event_failed_count')} kf_cov={res.get('kf_coverage_ratio')} dur_cov={res.get('duration_coverage_ratio')} "
+            f"val={val} tilt={res.get('map_tilt_deg')} arb={res.get('arb_u_gt0_cnt')}/cap={res.get('arb_capped_cnt')} "
+            f"inv={res.get('grav_inv_inflated')}/{res.get('grav_inv_checks')} br={res.get('plane_bridges')} loops={res.get('verified_loops')}",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

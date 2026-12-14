@@ -111,15 +111,16 @@ pgo_backend:
     gravity_arbitration_struct_sigma_scale: 2.0
     gravity_arbitration_min_plane_tracks: 2
     gravity_arbitration_strong_drift_ratio: 2.0
+    gravity_arb_max_struct_norm_res: 0.8
     gravity_arb_deadzone_lo_deg: 1.8
     gravity_arb_deadzone_hi_deg: 2.6
-    gravity_arb_ema_alpha: 0.5
+    gravity_arb_ema_alpha: 0.3
     plane_gravity_max_acc_err: 0.5
     plane_gravity_max_acc_std: 0.4
     plane_gravity_max_gyr_norm: 0.3
     gravity_consensus_frames: 3
     gravity_consensus_max_spread_deg: 1.5
-    gravity_max_att_res_deg: 5.0
+    gravity_max_att_res_deg: 15.0
     gravity_max_imu_age: 0.05
     gravity_max_acc_norm_error: 0.35
     gravity_max_acc_std: 0.25
@@ -165,11 +166,16 @@ pgo_backend:
     plane_mu_hard_cutoff: 1.5
     plane_floor_sigma_scale: 2.5
     plane_dcs_c: 1.5
-    plane_drift_sigma_scale: 1.0
     enable_plane_gravity_invariance: true
     plane_gravity_base_sigma_deg: 4.0
     plane_gravity_scale_deg: 2.5
     plane_gravity_max_inflate: 4.0
+    enable_inter_segment_plane_bridge: true
+    plane_bridge_max_angle_deg: 3.5
+    plane_bridge_max_dist_m: 0.10
+    plane_bridge_normal_sigma_deg: 1.5
+    plane_bridge_dist_sigma_m: 0.05
+    plane_bridge_dcs_c: 1.5
 
     enable_cylinder_priors: true
     cylinder_slice_half_width_m: 0.8

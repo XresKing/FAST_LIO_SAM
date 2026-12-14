@@ -1,22 +1,23 @@
-# FAST_LIO_SAM (v0.5.1)
+# FAST_LIO_SAM (v0.5.2)
 
-基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` / `VoxelMap++` 双前端地图后端**、**异步 `small_gicp` 分块协方差回环检测**、**持续漂移死区门控方向性重力因子**，以及**分段局部平面与圆管截面结构化先验因子**。
+基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**双向先验仲裁重力因子（S8 v3）**，以及**带跨帧重力不变性与跨段共面桥接的局部结构化先验因子**。
 
 ---
 
 ## 核心特性
 
-1. **双前端地图后端抽象（`mapping/map_backend`）**
-   - **`ikdtree`（默认通用模式）**：继承 FAST-LIO2 增量 k-d 树，在野外非结构化植被、起伏地形及大曲率光滑管壁等场景下具备最佳泛化鲁棒性。
-   - **`voxel_map`（VoxelMap++ 概率体素平面图）**：基于自适应多层级八叉树体素与概率平面协方差融合，与全局 $\mu$ 联动进行退化冻结与协方差膨胀；在室内走廊、建筑楼层与规整隧道中可显著降低 CPU 与峰值内存占用并提升点云建图锐度。
+1. **主用与工程可选地图后端（`mapping/map_backend`）**
+   - **`ikdtree`（统一主用默认后端）**：继承 FAST-LIO2 增量 k-d 树，在野外非结构化植被、起伏地形、大曲率光滑盾构管片以及全部统一严格基准中作为主用通用前端。
+   - **`voxel_map`（VoxelMap++ 概率体素平面图，工程可选后端）**：基于多层级八叉树体素与概率平面协方差融合的工程实现选项；在室内走廊、建筑楼层与规整隧道中可降低 CPU 与峰值内存占用，而在野外植被或低平面特征场景仍推荐使用主用 `ikdtree` 后端。
 2. **全局 $\mu$-统一可观性监督（Frontend & Backend）**
    - 前端计算 LiDAR 测量信息相对先验信息的广义特征值信息增益比 $\mu \in \mathbb{R}^6$，通过 `mu_ieskf_decouple_en` 在退化子空间收紧偏置先验，抑制退化轴偏置泄漏而不畸变正常方向。
    - 后端将同一 $\mu$ 谱贯通至 **动态关键帧门控**（`use_mu_dynamic_keyframe`）、**各向异性 6×6 里程计协方差耦合**（`enable_mu_coupled_covariance`）、**方向性重力准入** 与 **结构先验门控**。
-3. **连续一致性仲裁重力因子 + 分块回环协方差**
-   - 在 `enable_prior_arbitration` 下采用带多帧确认与迟滞锁存的连续 Smoothstep 信息量仲裁（`gravity_arb_deadzone_lo_deg` / `gravity_arb_deadzone_hi_deg`），正常低误差区间严格拦截单帧动态尖峰并保留局部 $\mu$ 截断保护；确认持续姿态漂移后平滑过渡至基础先验权重，抑制长走廊纵向弯曲漂移。
-   - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy 鲁棒核，并对 GTSAM TBB 调度序列化与原子回滚保护，防止高频回环下出现欠定线性系统崩溃。
-4. **$\mu$-门控与跨帧重力不变性校准的分段结构先验（`OrientedPlane3Factor` & `CylinderSectionFactor`）**
-   - 按轨迹弧长分段提取并追踪局部大跨度墙面/地面平面地标与圆管截面轴线地标，在平面侧引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 校准（`enable_plane_gravity_invariance`，不假设 $0^\circ/90^\circ$，仅在弯曲/失配超出物理包络时放松法向约束）与原生 GTSAM 3-DoF `DCS(plane_dcs_c)` 鲁棒核，压制隧道与走廊长期姿态漂移而不误伤真实斜墙/斜坡。
+3. **双向一致性仲裁重力因子（S8 v3）+ 分块回环协方差**
+   - 在 `enable_prior_arbitration` 下采用 **EMA 平滑残差驱动的真双向仲裁**：低误差区间拦截单帧动态尖峰并保留局部 $\mu$ 截断保护；当存在强自洽结构平面支撑（`gravity_arbitration_min_plane_tracks`、`gravity_arb_max_struct_norm_res`）且无有效回环时软限制重力绕过权重（`arb_u <= 1 / s_scale^2`），仅在强漂移或闭环确认后释放并由 `Huber(1.345)` 保护 `Pose3AttitudeFactor`。移除 `5°` 硬悬崖（统一设为 `gravity_max_att_res_deg: 15.0`），并在关闭回环时保持 `loop_constraints_` 严格隔离。
+   - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy/Huber 自适应核，并对 GTSAM TBB 调度序列化与原子回滚（含 EMA/streak 状态）保护。
+4. **$\mu$-门控、重力不变性校准与跨段共面桥接的结构先验**
+   - 按弧长分段提取并追踪局部锚定平面（`LocalPlaneAnchorFactor` + `LocalPlane3Factor`，局部质心物理点面距消除远原点杠杆放大）与圆管截面（4-DoF `CylinderSectionFactor`）；引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 校准（`enable_plane_gravity_invariance`，锚点保持未膨胀高斯噪声）与 3-DoF `DCS`。
+   - **跨段共面桥接因子 `InterSegmentPlaneFactor`**（`enable_inter_segment_plane_bridge`）：仅依赖段间局部相对位姿 $a_1 T_{a_2}$ 桥接连续分段平面地标，配合跨段 $\Delta\theta_g$ 守卫，在不引入全局远原点病态的前提下跨段传递滚动/俯仰与高度约束。
 
 ---
 
@@ -131,8 +132,8 @@ rosbag play --clock <your_bag.bag>
 | `voxel_map` | `voxel_size`, `max_layer`, `plane_flatness_ratio`, `enable_plane_merging`, `local_map_half_len`, `max_root_voxels`, `mu_freeze_thresh` | VoxelMap++ 体素尺寸、八叉树层数、共面合并、滑窗范围与退化冻结阈值（仅 `map_backend: "voxel_map"` 时生效） |
 | `degeneracy_aware_feature` | `diagnostics_en`, `mu_thresh`, `mu_ieskf_decouple_en`, `mu_bias_thresh`, `mu_min_weight` | 前端 $\mu$ 诊断日志与退化子空间偏置先验收紧 |
 | `pgo_backend`（基础/动态关键帧） | `enable`, `keyframe_distance`, `keyframe_angle_deg`, `dynamic_keyframe_en`, `use_mu_dynamic_keyframe`, `global_map_voxel_leaf` | PGO 总开关、$\mu$-驱动动态关键帧插入与全局地图降采样叶尺寸 |
-| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `enable_prior_arbitration`, `gravity_arb_deadzone_lo_deg`, `gravity_arb_deadzone_hi_deg`, `gravity_drift_confirm_frames`, `enable_loop_factors`, `enable_mu_loop_covariance`, `loop_rot_sigma_max` | 耦合里程计噪声、持续漂移连续 Smoothstep 重力仲裁门控与分块协方差 `small_gicp` 回环 |
-| `pgo_backend`（结构先验） | `enable_plane_priors`, `plane_mu_thresh`, `plane_mu_hard_cutoff`, `plane_dcs_c`, `enable_plane_gravity_invariance`, `enable_cylinder_priors`, `cylinder_mu_thresh`, `cylinder_mu_hard_cutoff` | 分段局部平面（DCS 鲁棒核 + 跨帧 $\Delta\theta_g$ 校准）与圆管截面先验开关及 $\mu$ 门控区间 |
+| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `enable_prior_arbitration`, `gravity_arbitration_min_plane_tracks`, `gravity_arb_max_struct_norm_res`, `gravity_arb_ema_alpha`, `gravity_max_att_res_deg`, `enable_loop_factors`, `enable_mu_loop_covariance` | 耦合里程计噪声、S8 v3 双向重力-结构一致性仲裁与分块协方差 `small_gicp` 回环 |
+| `pgo_backend`（结构先验与跨段桥接） | `enable_plane_priors`, `plane_dcs_c`, `enable_plane_gravity_invariance`, `enable_inter_segment_plane_bridge`, `plane_bridge_max_angle_deg`, `plane_bridge_max_dist_m`, `plane_bridge_dcs_c`, `enable_cylinder_priors` | 分段锚定平面（DCS + $\Delta\theta_g$ 校准）、`InterSegmentPlaneFactor` 跨段共面桥接与圆管截面先验开关 |
 | `pcd_save` | `pcd_save_en`, `pgo_pcd_save_en`, `pgo_pcd_save_path` | 是否在退出时导出前端或 PGO 优化后全局点云（默认关闭；未填路径时输出至 `src/FAST_LIO/PCD/pgo_map.pcd`） |
 
 ---
@@ -149,6 +150,41 @@ rosbag play --clock <your_bag.bag>
 
 ---
 
+## 精简单元测试与严格评测脚本使用说明
+
+本仓库 `master` 分支保留了核心 4 组 C++ 单元测试套件及严格门控批测脚本（零本机硬编码路径），用于验证因子 Jacobian、S8 双向仲裁、跨段桥接与全长退化数据集指标：
+
+### 1. 编译并运行核心 C++ 单元测试
+
+```bash
+source /opt/ros/noetic/setup.bash
+source <path_to_livox_ws>/devel/setup.bash
+cd <path_to_fastlio_ws>
+catkin build -j 2 fast_lio
+catkin build -j 2 fast_lio --catkin-make-args test_subspace_projection test_dynamic_keyframe test_pgo_measurements test_voxel_plane_map
+source devel/setup.bash
+for t in test_subspace_projection test_dynamic_keyframe test_pgo_measurements test_voxel_plane_map; do
+    ./devel/lib/fast_lio/$t || exit 1
+done
+```
+
+### 2. 运行严格门控批测脚本（`eval_strict_campaign.py`）
+
+脚本位于 [`src/FAST_LIO/tools/eval_strict_campaign.py`](src/FAST_LIO/tools/eval_strict_campaign.py)，对每次运行强制校验 5 项完整性硬断言（`event_failed_count == 0`、`indeterminant_count == 0`、`reset_count == 0`、`kf_coverage_ratio >= 0.99`、`duration_coverage_ratio >= 0.98`）：
+
+```bash
+source /opt/ros/noetic/setup.bash
+source <path_to_fastlio_ws>/devel/setup.bash
+# 支持 --part: e1_core / e1_ctrl / e1 / e2 / p3_core / p3_ctrl / p3，支持 --resume 断点续跑
+python3 src/FAST_LIO/tools/eval_strict_campaign.py \
+    --bags-root <path_to_bags_root> \
+    --part p3 \
+    --out /tmp/fastlio_strict_eval \
+    --resume
+```
+
+---
+
 ## 版本演进（`master` 里程碑）
 
 - **`0.0.1` – `0.0.4`**：实现前端特征值分解与退化量化分析、代码结构重构与风格规整
@@ -159,6 +195,7 @@ rosbag play --clock <your_bag.bag>
 - **`0.4.1`**：抽象前端地图后端并实现 VoxelMap++ 概率体素平面图；新增持续姿态漂移重力死区门控与分块回环旋转协方差，修复长走廊弯曲漂移
 - **`0.5.0`**：全面精简与统一全部 9 份传感器 YAML 配置（移除冗余/废弃参数与硬编码路径）、剥离非主功能测试/离线脚本，整理发布文档并构建完整里程碑主分支
 - **`v0.5.1`**：实现竞争先验双侧仲裁（S8 v2）：平面侧引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 与原生 GTSAM 3-DoF DCS 降权，重力侧引入带确认与迟滞锁存的连续 Smoothstep 信息量仲裁
+- **`v0.5.2`**：完成 S8 v3 双向先验仲裁重构（移除僵尸参数与 `5°` 硬悬崖、EMA 滞回、锚点规范保护、关闭回环记账隔离），新增 `InterSegmentPlaneFactor` 跨段共面桥接因子与质心局部点面距关联修复，并附带 4 组精简核心单元测试及严格门控批测脚本 `eval_strict_campaign.py`
 
 ---
 
