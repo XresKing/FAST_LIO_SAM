@@ -1317,6 +1317,7 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
     config.gravity_arbitration_min_plane_tracks = 2;
     config.gravity_arbitration_strong_drift_ratio = 2.0;
     config.gravity_arb_max_struct_norm_res = 0.8;
+    config.gravity_arb_min_chain_span_m = 2.0;
     config.gravity_arb_deadzone_lo_deg = 1.8;
     config.gravity_arb_deadzone_hi_deg = 2.6;
     config.gravity_arb_ema_alpha = 1.0; // exact deterministic tracking of att_res_deg
@@ -1362,13 +1363,13 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
         for(int i = 0; i < 14; ++i)
         {
             auto kf = keyframe(1.0 + i, pitches_deg[i] * M_PI / 180.0);
-            kf.odom_pose_lidar = Eigen::Translation3d(0.4 * i, 0.0, 0.0) *
+            kf.odom_pose_lidar = Eigen::Translation3d(1.0 * i, 0.0, 0.0) *
                 Eigen::AngleAxisd(pitches_deg[i] * M_PI / 180.0, Eigen::Vector3d::UnitY());
             kf.cloud_lidar = make_corridor();
             kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
             kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
             kf.geometry.mu_valid = true;
-            kf.geometry.mu.setConstant(i >= 3 ? 200.0 : 0.1);
+            kf.geometry.mu.setConstant(0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
             kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
@@ -1539,13 +1540,21 @@ TEST(ConfigHygiene, AllYamlPresetsContainWiredS8KeysAndNoDeadKeys)
         EXPECT_NE(content.find("gravity_arbitration_min_plane_tracks:"), std::string::npos) << name;
         EXPECT_NE(content.find("gravity_arbitration_strong_drift_ratio:"), std::string::npos) << name;
         EXPECT_NE(content.find("gravity_arb_max_struct_norm_res:"), std::string::npos) << name;
-        EXPECT_NE(content.find("gravity_max_att_res_deg: 15.0"), std::string::npos) << name;
+        EXPECT_NE(content.find("gravity_arb_min_chain_span_m:"), std::string::npos) << name;
+        EXPECT_NE(content.find("gravity_arb_loop_window_kfs:"), std::string::npos) << name;
+        EXPECT_NE(content.find("enable_bidirectional_plane_downweight:"), std::string::npos) << name;
+        EXPECT_NE(content.find("gravity_max_att_res_deg: 0.0"), std::string::npos) << name;
         EXPECT_NE(content.find("enable_inter_segment_plane_bridge:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_max_angle_deg:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_max_dist_m:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_normal_sigma_deg:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_dist_sigma_m:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_dcs_c:"), std::string::npos) << name;
+        EXPECT_NE(content.find("plane_bridge_max_chain_angle_deg:"), std::string::npos) << name;
+        EXPECT_NE(content.find("plane_bridge_max_parent_norm_res:"), std::string::npos) << name;
+        EXPECT_NE(content.find("plane_use_centroid_dist_matching:"), std::string::npos) << name;
+        EXPECT_NE(content.find("plane_bridge_use_uncertainty_scale:"), std::string::npos) << name;
+        EXPECT_NE(content.find("plane_bridge_require_multi_obs:"), std::string::npos) << name;
     }
 }
 
@@ -1678,6 +1687,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeConnectsStraightWallAndReject
         cfg.plane_bridge_normal_sigma_deg = 1.5;
         cfg.plane_bridge_dist_sigma_m = 0.05;
         cfg.plane_bridge_dcs_c = 1.5;
+        cfg.plane_bridge_use_uncertainty_scale = false;
         pgo::StructuralPriorManager manager(cfg);
 
         gtsam::ISAM2 isam;
@@ -1795,6 +1805,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeReducesMultiSegmentPitchDrift
         cfg.plane_dcs_c = 1.5;
         cfg.enable_inter_segment_plane_bridge = enable_bridge;
         cfg.plane_bridge_max_angle_deg = 6.0;
+        cfg.plane_bridge_max_chain_angle_deg = 8.0;
         cfg.plane_bridge_max_dist_m = 0.25;
         cfg.plane_bridge_normal_sigma_deg = 1.0;
         cfg.plane_bridge_dist_sigma_m = 0.04;
@@ -1856,5 +1867,675 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeReducesMultiSegmentPitchDrift
     EXPECT_GE(bridges_on, 4u);
     EXPECT_LT(std::abs(pitch_on), std::abs(pitch_off));
     EXPECT_LT(std::abs(z_on), std::abs(z_off));
+}
+
+TEST(PgoDiagnostics, ArbitrationDoesNotCapWithoutResidualStats)
+{
+    char pattern[] = "/tmp/fastlio_arb_nostats_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.gravity_arbitration_min_plane_tracks = 2;
+    config.gravity_arb_min_chain_span_m = 0.0;
+    config.gravity_arb_min_consistent_frames = 1;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_drift_confirm_frames = 3;
+    config.gravity_consensus_frames = 3;
+    config.structural.enable_plane_priors = true;
+    config.structural.plane_min_track_obs = 2;
+    config.structural.plane_residual_window_frames = 3;
+    config.structural.plane_max_gap_keyframes = 10;
+    config.diagnostics_directory = directory;
+
+    auto make_corridor = []() {
+        auto c = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -3.0; x <= 3.0; x += 0.25)
+            for(double z = -1.2; z <= 2.4; z += 0.25)
+            {
+                PointType l{}, r{};
+                l.x = static_cast<float>(x); l.y = 2.5f;  l.z = static_cast<float>(z);
+                r.x = static_cast<float>(x); r.y = -2.5f; r.z = static_cast<float>(z);
+                c->push_back(l);
+                c->push_back(r);
+            }
+        return c;
+    };
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int i = 0; i < 10; ++i)
+        {
+            const double pitch = (i >= 7) ? 2.5 : 0.0;
+            auto kf = keyframe(1.0 + i, pitch * M_PI / 180.0);
+            kf.odom_pose_lidar = Eigen::Translation3d(0.4 * i, 0.0, 0.0) *
+                Eigen::AngleAxisd(pitch * M_PI / 180.0, Eigen::Vector3d::UnitY());
+            // Keep initialized tracks present via frame 2, then send empty clouds on frames 3..9 so residual window expires
+            kf.cloud_lidar = (i <= 2) ? make_corridor() : boost::make_shared<pcl::PointCloud<PointType>>();
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(i >= 7 ? 200.0 : 0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 7 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 11u);
+    EXPECT_EQ(gravity[9][4], "1");   // frame 8 (streak=2)
+    EXPECT_EQ(gravity[9][31], "0");  // NO cap because residual window expired (no stats!)
+    EXPECT_EQ(gravity[10][4], "1");
+    EXPECT_EQ(gravity[10][31], "0");
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoDiagnostics, ArbitrationRejectsShortSpanTracks)
+{
+    char pattern[] = "/tmp/fastlio_arb_span_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.gravity_arbitration_min_plane_tracks = 2;
+    config.gravity_arb_min_chain_span_m = 4.0;
+    config.gravity_arb_min_consistent_frames = 1;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_drift_confirm_frames = 3;
+    config.gravity_consensus_frames = 3;
+    config.structural.enable_plane_priors = true;
+    config.structural.plane_min_track_obs = 2;
+    config.diagnostics_directory = directory;
+
+    auto make_corridor = []() {
+        auto c = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -3.0; x <= 3.0; x += 0.25)
+            for(double z = -1.2; z <= 2.4; z += 0.25)
+            {
+                PointType l{}, r{};
+                l.x = static_cast<float>(x); l.y = 2.5f;  l.z = static_cast<float>(z);
+                r.x = static_cast<float>(x); r.y = -2.5f; r.z = static_cast<float>(z);
+                c->push_back(l);
+                c->push_back(r);
+            }
+        return c;
+    };
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int i = 0; i < 8; ++i)
+        {
+            const double pitch = (i >= 5) ? 2.5 : 0.0;
+            auto kf = keyframe(1.0 + i, pitch * M_PI / 180.0);
+            // Total arc by i=7 is only 1.4 m (< 4.0 m min_chain_span_m)
+            kf.odom_pose_lidar = Eigen::Translation3d(0.2 * i, 0.0, 0.0) *
+                Eigen::AngleAxisd(pitch * M_PI / 180.0, Eigen::Vector3d::UnitY());
+            kf.cloud_lidar = make_corridor();
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(i >= 5 ? 200.0 : 0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 5 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 9u);
+    EXPECT_GE(std::stoi(gravity[7][29]), 2);  // tracks initialized
+    EXPECT_EQ(gravity[7][31], "0");           // short span -> NOT capped!
+    EXPECT_LT(std::stod(gravity[7][36]), 4.0);
+    std::filesystem::remove_all(directory);
+}
+
+TEST(StructuralPriorManagerTest, UninflatedResidualAvoidsCircularityAndArbDownweightsNonAnchorOnly)
+{
+    pgo::StructuralPriorConfig cfg;
+    cfg.enable_plane_priors = true;
+    cfg.plane_min_track_obs = 2;
+    cfg.plane_normal_sigma_deg = 2.0;
+    cfg.plane_dist_sigma_m = 0.04;
+    cfg.plane_dcs_c = 1.5;
+    cfg.enable_plane_gravity_invariance = true;
+    cfg.plane_gravity_base_sigma_deg = 1.0;
+    cfg.plane_gravity_scale_deg = 1.0;
+    cfg.plane_gravity_max_inflate = 4.0;
+    pgo::StructuralPriorManager manager(cfg);
+
+    auto make_wall = [](const Eigen::Vector3d& n_vec) {
+        Eigen::Vector3d n = n_vec.normalized();
+        Eigen::Vector3d u = Eigen::Vector3d::UnitX();
+        Eigen::Vector3d v = n.cross(u).normalized();
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr c(new pcl::PointCloud<pcl::PointXYZINormal>());
+        for(double s = -3.0; s <= 3.0; s += 0.25)
+            for(double t = -1.5; t <= 1.5; t += 0.25)
+            {
+                const Eigen::Vector3d p = (-2.5) * n + s * u + t * v;
+                pcl::PointXYZINormal pt{};
+                pt.x = static_cast<float>(p.x());
+                pt.y = static_cast<float>(p.y());
+                pt.z = static_cast<float>(p.z());
+                c->push_back(pt);
+            }
+        return c;
+    };
+
+    gtsam::ISAM2 isam;
+    gtsam::NonlinearFactorGraph g0, g1, g2;
+    gtsam::Values v0, v1, v2;
+    const auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector(6) << 0.01, 0.01, 0.01, 0.01, 0.01, 0.01).finished());
+    v0.insert(gtsam::Symbol('x', 0), gtsam::Pose3());
+    g0.add(gtsam::PriorFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gtsam::Pose3(), prior_noise));
+    pgo::GeometrySnapshot geo = geometry(1.0, 1);
+    geo.mu_valid = true;
+    geo.mu.setConstant(0.0);
+    const pgo::MeasuredGravityHint gh{true, Eigen::Vector3d(0.0, 0.0, 1.0), 0.005};
+    manager.processKeyframe(
+        0, 0.0, Eigen::Isometry3d::Identity(), make_wall(Eigen::Vector3d(0.0, 1.0, 0.0)),
+        geo, nullptr, false, isam, g0, v0, gtsam::Values(), &gh, 2.5);
+    isam.update(g0, v0);
+    gtsam::Values est = isam.calculateEstimate();
+
+    const double bend = 5.0 * M_PI / 180.0;
+    const gtsam::Pose3 gp1(gtsam::Rot3(), gtsam::Point3(1.0, 0.0, 0.0));
+    v1.insert(gtsam::Symbol('x', 1), gp1);
+    g1.add(gtsam::BetweenFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gtsam::Symbol('x', 1), gp1, prior_noise));
+    const Eigen::Isometry3d p1 = Eigen::Translation3d(1.0, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+    manager.processKeyframe(
+        1, 1.0, p1, make_wall(Eigen::Vector3d(0.0, std::cos(bend), std::sin(bend))),
+        geo, nullptr, false, isam, g1, v1, est, &gh, 2.5);
+
+    const double base_sn = 2.0 * M_PI / 180.0;
+    for(const auto& factor : g1)
+    {
+        if(auto* anc = dynamic_cast<const pgo::LocalPlaneAnchorFactor*>(factor.get()))
+        {
+            auto diag = boost::dynamic_pointer_cast<const gtsam::noiseModel::Diagonal>(anc->noiseModel());
+            ASSERT_NE(diag, nullptr);
+            EXPECT_NEAR(diag->sigmas()(0), base_sn, 1e-4); // anchor stays uninflated!
+        }
+        else if(auto* rel = dynamic_cast<const pgo::LocalPlane3Factor*>(factor.get()))
+        {
+            auto rob = boost::dynamic_pointer_cast<const gtsam::noiseModel::Robust>(rel->noiseModel());
+            ASSERT_NE(rob, nullptr);
+            auto diag = boost::dynamic_pointer_cast<const gtsam::noiseModel::Diagonal>(rob->noise());
+            ASSERT_NE(diag, nullptr);
+            EXPECT_GT(diag->sigmas()(0), base_sn * 4.0); // grav_inv * arb_scale(2.5)
+        }
+    }
+
+    isam.update(g1, v1);
+    est = isam.calculateEstimate();
+    const gtsam::Pose3 gp2(gtsam::Rot3(), gtsam::Point3(2.0, 0.0, 0.0));
+    v2.insert(gtsam::Symbol('x', 2), gp2);
+    g2.add(gtsam::BetweenFactor<gtsam::Pose3>(gtsam::Symbol('x', 1), gtsam::Symbol('x', 2), gp1.between(gp2), prior_noise));
+    const Eigen::Isometry3d p2 = Eigen::Translation3d(2.0, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+    manager.processKeyframe(
+        2, 2.0, p2, make_wall(Eigen::Vector3d(0.0, std::cos(bend), std::sin(bend))),
+        geo, nullptr, false, isam, g2, v2, est, &gh, 2.5);
+
+    // 5 deg / 2 deg = 2.5 -> uninflated residual must NOT shrink with grav_inv_scale/arb_scale!
+    EXPECT_GT(manager.currentRollPitchSupport(2).median_plane_norm_res, 1.5);
+}
+
+TEST(PgoDiagnostics, BidirectionalArbitrationDownweightsNoisyPlanes)
+{
+    char pattern[] = "/tmp/fastlio_arb_bidir_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.enable_bidirectional_plane_downweight = true;
+    config.plane_arb_gain = 1.0;
+    config.plane_arb_max_sigma_scale = 3.0;
+    config.gravity_arb_max_struct_norm_res = 0.8;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_consensus_frames = 3;
+    config.structural.enable_plane_priors = true;
+    config.structural.plane_min_track_obs = 2;
+    config.diagnostics_directory = directory;
+
+    auto make_wall_cloud = [](const double bend_deg) {
+        const double b = bend_deg * M_PI / 180.0;
+        const Eigen::Vector3d n(0.0, std::cos(b), std::sin(b));
+        const Eigen::Vector3d u = Eigen::Vector3d::UnitX();
+        const Eigen::Vector3d v = n.cross(u).normalized();
+        auto c = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double s = -3.0; s <= 3.0; s += 0.25)
+            for(double t = -1.5; t <= 1.5; t += 0.25)
+            {
+                const Eigen::Vector3d p = (-2.5) * n + s * u + t * v;
+                PointType pt{};
+                pt.x = static_cast<float>(p.x());
+                pt.y = static_cast<float>(p.y());
+                pt.z = static_cast<float>(p.z());
+                c->push_back(pt);
+            }
+        return c;
+    };
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        // Clean gravity (0.5 deg), but plane residual jumps by 5 deg (>0.8 norm res)
+        for(int i = 0; i < 6; ++i)
+        {
+            auto kf = keyframe(1.0 + i, 0.0);
+            kf.odom_pose_lidar = Eigen::Translation3d(0.8 * i, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+            kf.cloud_lidar = make_wall_cloud(i >= 2 ? 5.0 : 0.0);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * 0.1;
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 7u);
+    EXPECT_GT(std::stod(gravity[4][32]), 1.2); // plane_arb_scale > 1.0 when r_p >> r_g
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoDiagnostics, ArbitrationLoopOverrideExpiresOutsideWindow)
+{
+    char pattern[] = "/tmp/fastlio_arb_loopwin_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.gravity_arb_min_chain_span_m = 0.5;
+    config.gravity_arb_min_consistent_frames = 2;
+    config.gravity_arb_loop_window_kfs = 2;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_drift_confirm_frames = 3;
+    config.gravity_consensus_frames = 3;
+    config.enable_loop_factors = true;
+    config.loop_min_index_gap = 1;
+    config.loop_min_time_gap = 0.0;
+    config.loop_submap_half_width = 0;
+    config.keyframe_voxel_leaf = 0.0;
+    config.gicp_voxel_leaf = 0.25;
+    config.icp_min_inliers = 100;
+    config.structural.enable_plane_priors = true;
+    config.structural.plane_min_track_obs = 2;
+    config.diagnostics_directory = directory;
+
+    auto make_rich_corridor = []() {
+        auto c = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -3.0; x <= 3.0; x += 0.25)
+            for(double z = -1.2; z <= 2.4; z += 0.25)
+            {
+                PointType l{}, r{}, b{};
+                l.x = static_cast<float>(x); l.y = 2.5f;  l.z = static_cast<float>(z);
+                r.x = static_cast<float>(x); r.y = -2.5f; r.z = static_cast<float>(z);
+                b.x = 3.2f; b.y = static_cast<float>(x * 0.5); b.z = static_cast<float>(z);
+                c->push_back(l);
+                c->push_back(r);
+                c->push_back(b);
+            }
+        return c;
+    };
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int i = 0; i < 10; ++i)
+        {
+            const double pitch = (i >= 8) ? 2.5 : 0.0;
+            // Drive out to 2.4 then revisit near 0 at i=3 so a loop triggers early (source=3), then proceed
+            const double x = (i == 3) ? 0.5 : (0.8 * i);
+            auto kf = keyframe(1.0 + i, pitch * M_PI / 180.0);
+            kf.odom_pose_lidar = Eigen::Translation3d(x, 0.0, 0.0) *
+                Eigen::AngleAxisd(pitch * M_PI / 180.0, Eigen::Vector3d::UnitY());
+            kf.cloud_lidar = make_rich_corridor();
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(i >= 8 ? 200.0 : 0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 8 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+            if(i == 3) std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+        backend.stop();
+        PgoSnapshot snap;
+        ASSERT_TRUE(backend.getSnapShot(snap));
+        ASSERT_GE(snap.loop_constraints.size(), 1u);
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 11u);
+    // By frame 9 (i=9), loop window (<=2 KFs) has long expired -> cap RE-ENGAGES cleanly!
+    EXPECT_EQ(gravity[10][4], "1");
+    EXPECT_EQ(gravity[10][31], "1");
+    std::filesystem::remove_all(directory);
+}
+
+TEST(PgoDiagnostics, GravityActiveAbove15DegWithAdaptiveHuber)
+{
+    char pattern[] = "/tmp/fastlio_grav_gt15_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.gravity_max_att_res_deg = 0.0;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_drift_confirm_frames = 2;
+    config.gravity_consensus_frames = 3;
+    config.gravity_huber_k_base = 1.345;
+    config.gravity_huber_k_drift = 4.5;
+    config.odom_covariance.rotation_sigma = 0.15;
+    config.diagnostics_directory = directory;
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        const double pitches_deg[6] = {0.0, 0.0, 0.0, 25.0, 25.0, 25.0};
+        for(int i = 0; i < 6; ++i)
+        {
+            auto kf = keyframe(1.0 + i, pitches_deg[i] * M_PI / 180.0);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(i >= 3 ? 200.0 : 0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+        PgoSnapshot snap;
+        ASSERT_TRUE(backend.getSnapShot(snap));
+        ASSERT_EQ(snap.optimized_poses.size(), 6u);
+        // Gravity pulled the 25-deg pitched pose back near level
+        const Eigen::Vector3d down_final =
+            snap.optimized_poses.back().linear() * Eigen::Vector3d(0.0, 0.0, -1.0);
+        const double tilt_deg = std::acos(std::clamp(down_final.dot(Eigen::Vector3d(0.0, 0.0, -1.0)), -1.0, 1.0)) * 180.0 / M_PI;
+        EXPECT_LT(tilt_deg, 10.0);
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 7u);
+    EXPECT_EQ(gravity[5][4], "1"); // 25 deg NOT dropped by 15-deg cliff!
+    EXPECT_EQ(gravity[6][4], "1");
+    std::filesystem::remove_all(directory);
+}
+
+TEST(StructuralPriorManagerTest, InterSegmentBridgeMultiObsRejectsFalsePositiveAndScalesSigma)
+{
+    auto make_world_plane_cloud = [](const Eigen::Vector3d& n_w_raw, const double d_w, const Eigen::Isometry3d& pose) {
+        const Eigen::Vector3d n_w = n_w_raw.normalized();
+        Eigen::Vector3d ref = (std::abs(n_w.x()) < 0.8) ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitZ();
+        const Eigen::Vector3d u = ref.cross(n_w).normalized();
+        const Eigen::Vector3d v = n_w.cross(u).normalized();
+        const Eigen::Vector3d c_proj = pose.translation() - (n_w.dot(pose.translation()) + d_w) * n_w;
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr c(new pcl::PointCloud<pcl::PointXYZINormal>());
+        for(double s = -3.0; s <= 3.0; s += 0.25)
+            for(double t = -1.5; t <= 1.5; t += 0.25)
+            {
+                const Eigen::Vector3d pw = c_proj + s * u + t * v;
+                const Eigen::Vector3d pl = pose.inverse() * pw;
+                pcl::PointXYZINormal pt{};
+                pt.x = static_cast<float>(pl.x());
+                pt.y = static_cast<float>(pl.y());
+                pt.z = static_cast<float>(pl.z());
+                c->push_back(pt);
+            }
+        return c;
+    };
+
+    const auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector(6) << 0.01, 0.01, 0.01, 0.01, 0.01, 0.01).finished());
+    pgo::GeometrySnapshot geo = geometry(1.0, 1);
+    geo.mu_valid = true;
+    geo.mu.setConstant(0.0);
+
+    // Part A: Child seam frame k=3 matches parent (0 deg), but k=4 offsets by 0.45 m -> multi-obs gating rejects!
+    {
+        pgo::StructuralPriorConfig cfg;
+        cfg.enable_plane_priors = true;
+        cfg.plane_min_track_obs = 2;
+        cfg.plane_max_segment_arc_m = 4.0;
+        cfg.enable_inter_segment_plane_bridge = true;
+        cfg.plane_bridge_max_angle_deg = 3.5;
+        cfg.plane_bridge_max_dist_m = 0.15;
+        cfg.plane_bridge_require_multi_obs = true;
+        pgo::StructuralPriorManager manager(cfg);
+
+        gtsam::ISAM2 isam;
+        gtsam::Values est;
+        int rejected = 0;
+        for(int k = 0; k < 5; ++k)
+        {
+            const double arc = 1.5 * k;
+            const Eigen::Isometry3d pose = Eigen::Translation3d(arc, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+            const gtsam::Pose3 gp(gtsam::Rot3(), gtsam::Point3(arc, 0.0, 0.0));
+            gtsam::NonlinearFactorGraph gk;
+            gtsam::Values vk;
+            vk.insert(gtsam::Symbol('x', k), gp);
+            if(k == 0) gk.add(gtsam::PriorFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gp, prior_noise));
+            else gk.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), est.at<gtsam::Pose3>(gtsam::Symbol('x', k - 1)).between(gp), prior_noise));
+            // At k=3 d=-2.5 (seam matches), at k=4 bend 4 deg (within 6 deg track matching, outside 3.5 deg bridge!)
+            const double b = (k == 4) ? (4.5 * M_PI / 180.0) : 0.0;
+            const Eigen::Vector3d nw(0.0, std::cos(b), std::sin(b));
+            const auto rep = manager.processKeyframe(
+                k, arc, pose, make_world_plane_cloud(nw, -2.5, pose), geo, nullptr, false, isam, gk, vk, est, nullptr);
+            rejected += rep.plane_bridges_rejected_multi_obs;
+            isam.update(gk, vk);
+            est = isam.calculateEstimate();
+        }
+        EXPECT_EQ(manager.totalPlaneBridgesAdded(), 0u);
+        EXPECT_GE(rejected, 1);
+    }
+
+    // Part B: With plane_bridge_use_uncertainty_scale = true and loose odom uncertainty, bridge sn > base 1.5 deg!
+    {
+        pgo::StructuralPriorConfig cfg;
+        cfg.enable_plane_priors = true;
+        cfg.plane_min_track_obs = 2;
+        cfg.plane_max_segment_arc_m = 4.0;
+        cfg.enable_inter_segment_plane_bridge = true;
+        cfg.plane_bridge_max_angle_deg = 3.5;
+        cfg.plane_bridge_max_dist_m = 0.15;
+        cfg.plane_bridge_normal_sigma_deg = 1.5;
+        cfg.plane_bridge_dist_sigma_m = 0.05;
+        cfg.plane_bridge_use_uncertainty_scale = true;
+        pgo::StructuralPriorManager manager(cfg);
+
+        const auto loose_odom = gtsam::noiseModel::Diagonal::Sigmas(
+            (gtsam::Vector(6) << 0.05, 0.05, 0.05, 0.1, 0.1, 0.1).finished());
+        gtsam::ISAM2 isam;
+        gtsam::Values est;
+        double observed_sn_deg = 0.0;
+        for(int k = 0; k < 5; ++k)
+        {
+            const double arc = 2.0 * k; // k=0->3 spans 6.0 m > L0=4.0 m
+            const Eigen::Isometry3d pose = Eigen::Translation3d(arc, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+            const gtsam::Pose3 gp(gtsam::Rot3(), gtsam::Point3(arc, 0.0, 0.0));
+            gtsam::NonlinearFactorGraph gk;
+            gtsam::Values vk;
+            vk.insert(gtsam::Symbol('x', k), gp);
+            if(k == 0) gk.add(gtsam::PriorFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gp, prior_noise));
+            else gk.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), est.at<gtsam::Pose3>(gtsam::Symbol('x', k - 1)).between(gp), loose_odom));
+            (void)manager.processKeyframe(
+                k, arc, pose, make_world_plane_cloud(Eigen::Vector3d(0.0, 1.0, 0.0), -2.5, pose),
+                geo, nullptr, false, isam, gk, vk, est, nullptr);
+            for(const auto& fac : gk)
+            {
+                if(auto* br = dynamic_cast<const pgo::InterSegmentPlaneFactor*>(fac.get()))
+                {
+                    auto rob = boost::dynamic_pointer_cast<const gtsam::noiseModel::Robust>(br->noiseModel());
+                    ASSERT_NE(rob, nullptr);
+                    auto diag = boost::dynamic_pointer_cast<const gtsam::noiseModel::Diagonal>(rob->noise());
+                    ASSERT_NE(diag, nullptr);
+                    observed_sn_deg = diag->sigmas()(0) * 180.0 / M_PI;
+                }
+            }
+            isam.update(gk, vk);
+            est = isam.calculateEstimate();
+        }
+        EXPECT_EQ(manager.totalPlaneBridgesAdded(), 1u);
+        EXPECT_GT(observed_sn_deg, 1.7);
+    }
+}
+
+TEST(StructuralPriorManagerTest, InterSegmentBridgeRejectsCurvedChainAndNoisyParent)
+{
+    auto make_wall_at_pose = [](const double bend_deg, const Eigen::Isometry3d& pose) {
+        const double b = bend_deg * M_PI / 180.0;
+        const Eigen::Vector3d n_w(0.0, std::cos(b), std::sin(b));
+        const Eigen::Vector3d u = Eigen::Vector3d::UnitX();
+        const Eigen::Vector3d v = n_w.cross(u).normalized();
+        const Eigen::Vector3d c_proj = pose.translation() + (-2.5) * n_w;
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr c(new pcl::PointCloud<pcl::PointXYZINormal>());
+        for(double s = -3.0; s <= 3.0; s += 0.25)
+            for(double t = -1.5; t <= 1.5; t += 0.25)
+            {
+                const Eigen::Vector3d pw = c_proj + s * u + t * v;
+                const Eigen::Vector3d pl = pose.inverse() * pw;
+                pcl::PointXYZINormal pt{};
+                pt.x = static_cast<float>(pl.x());
+                pt.y = static_cast<float>(pl.y());
+                pt.z = static_cast<float>(pl.z());
+                c->push_back(pt);
+            }
+        return c;
+    };
+
+    const auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector(6) << 1e-3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3).finished());
+    pgo::GeometrySnapshot geo = geometry(1.0, 1);
+    geo.mu_valid = true;
+    geo.mu.setConstant(0.0);
+
+    // Part A: Hop 1 (0 -> 1.8 deg <= 2.0, <= 3.5) succeeds; Hop 2 (1.8 -> 3.6 deg, pairwise <= 2.0, root > 3.5) is rejected!
+    {
+        pgo::StructuralPriorConfig cfg;
+        cfg.enable_plane_priors = true;
+        cfg.plane_min_track_obs = 2;
+        cfg.plane_max_segment_arc_m = 4.0;
+        cfg.enable_inter_segment_plane_bridge = true;
+        cfg.plane_bridge_max_angle_deg = 2.0;
+        cfg.plane_bridge_max_chain_angle_deg = 3.5;
+        cfg.plane_bridge_max_dist_m = 0.20;
+        cfg.plane_bridge_max_parent_norm_res = 0.0;
+        pgo::StructuralPriorManager manager(cfg);
+
+        gtsam::ISAM2 isam;
+        gtsam::Values est;
+        const double bends[8] = {0.0, 0.0, 0.0, 1.8, 1.8, 1.8, 3.6, 3.6};
+        for(int k = 0; k < 8; ++k)
+        {
+            const double arc = 2.0 * k;
+            const Eigen::Isometry3d pose = Eigen::Translation3d(arc, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+            const gtsam::Pose3 gp(gtsam::Rot3(), gtsam::Point3(arc, 0.0, 0.0));
+            gtsam::NonlinearFactorGraph gk;
+            gtsam::Values vk;
+            vk.insert(gtsam::Symbol('x', k), gp);
+            if(k == 0) gk.add(gtsam::PriorFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gp, prior_noise));
+            else gk.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), est.at<gtsam::Pose3>(gtsam::Symbol('x', k - 1)).between(gp), prior_noise));
+            (void)manager.processKeyframe(
+                k, arc, pose, make_wall_at_pose(bends[k], pose), geo, nullptr, false, isam, gk, vk, est, nullptr);
+            isam.update(gk, vk);
+            est = isam.calculateEstimate();
+        }
+        EXPECT_EQ(manager.totalPlaneBridgesAdded(), 1u);
+    }
+
+    // Part B: Noisy parent segment (mean norm_res > 0.45) is rejected from bridging
+    {
+        pgo::StructuralPriorConfig cfg;
+        cfg.enable_plane_priors = true;
+        cfg.plane_min_track_obs = 2;
+        cfg.plane_max_segment_arc_m = 4.0;
+        cfg.enable_inter_segment_plane_bridge = true;
+        cfg.plane_bridge_max_angle_deg = 6.0;
+        cfg.plane_bridge_max_chain_angle_deg = 6.0;
+        cfg.plane_bridge_max_dist_m = 0.25;
+        cfg.plane_bridge_max_parent_norm_res = 0.45;
+        pgo::StructuralPriorManager manager(cfg);
+
+        gtsam::ISAM2 isam;
+        gtsam::Values est;
+        const double bends[5] = {0.0, 0.0, 2.5, 0.0, 0.0};
+        for(int k = 0; k < 5; ++k)
+        {
+            const double arc = 2.0 * k;
+            const Eigen::Isometry3d pose = Eigen::Translation3d(arc, 0.0, 0.0) * Eigen::Isometry3d::Identity();
+            const gtsam::Pose3 gp(gtsam::Rot3(), gtsam::Point3(arc, 0.0, 0.0));
+            gtsam::NonlinearFactorGraph gk;
+            gtsam::Values vk;
+            vk.insert(gtsam::Symbol('x', k), gp);
+            if(k == 0) gk.add(gtsam::PriorFactor<gtsam::Pose3>(gtsam::Symbol('x', 0), gp, prior_noise));
+            else gk.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), est.at<gtsam::Pose3>(gtsam::Symbol('x', k - 1)).between(gp), prior_noise));
+            (void)manager.processKeyframe(
+                k, arc, pose, make_wall_at_pose(bends[k], pose), geo, nullptr, false, isam, gk, vk, est, nullptr);
+            isam.update(gk, vk);
+            est = isam.calculateEstimate();
+        }
+        EXPECT_EQ(manager.totalPlaneBridgesAdded(), 0u);
+    }
 }
 }

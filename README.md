@@ -1,6 +1,6 @@
-# FAST_LIO_SAM (v0.5.2)
+# FAST_LIO_SAM (v0.5.4)
 
-基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**双向先验仲裁重力因子（S8 v3）**，以及**带跨帧重力不变性与跨段共面桥接的局部结构化先验因子**。
+基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**S8 v4 双向先验仲裁重力因子**，以及**带跨帧重力不变性与 Bridge v2 链式假阳性治理的局部结构化先验因子**。
 
 ---
 
@@ -12,12 +12,12 @@
 2. **全局 $\mu$-统一可观性监督（Frontend & Backend）**
    - 前端计算 LiDAR 测量信息相对先验信息的广义特征值信息增益比 $\mu \in \mathbb{R}^6$，通过 `mu_ieskf_decouple_en` 在退化子空间收紧偏置先验，抑制退化轴偏置泄漏而不畸变正常方向。
    - 后端将同一 $\mu$ 谱贯通至 **动态关键帧门控**（`use_mu_dynamic_keyframe`）、**各向异性 6×6 里程计协方差耦合**（`enable_mu_coupled_covariance`）、**方向性重力准入** 与 **结构先验门控**。
-3. **双向一致性仲裁重力因子（S8 v3）+ 分块回环协方差**
-   - 在 `enable_prior_arbitration` 下采用 **EMA 平滑残差驱动的真双向仲裁**：低误差区间拦截单帧动态尖峰并保留局部 $\mu$ 截断保护；当存在强自洽结构平面支撑（`gravity_arbitration_min_plane_tracks`、`gravity_arb_max_struct_norm_res`）且无有效回环时软限制重力绕过权重（`arb_u <= 1 / s_scale^2`），仅在强漂移或闭环确认后释放并由 `Huber(1.345)` 保护 `Pose3AttitudeFactor`。移除 `5°` 硬悬崖（统一设为 `gravity_max_att_res_deg: 15.0`），并在关闭回环时保持 `loop_constraints_` 严格隔离。
-   - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy/Huber 自适应核，并对 GTSAM TBB 调度序列化与原子回滚（含 EMA/streak 状态）保护。
-4. **$\mu$-门控、重力不变性校准与跨段共面桥接的结构先验**
+3. **双向一致性仲裁重力因子（S8 v4）+ 分块回环协方差**
+   - 在 `enable_prior_arbitration` 下采用 **同量纲可比残差 `(r_g, r_p)` 驱动的真双向仲裁**：① **结构 → 重力上限保护**：基于跨桥接累计链长 `gravity_arb_min_chain_span_m`（`4.0 m`）、连续一致帧窗（3 帧）与 5 帧滑动**未膨胀**结构残差窗（含 `bridge_norm_res`，强制 `has_residual_stats == true`），仅在强全局一致结构下对重力覆盖设限（`arb_u <= 1 / s_scale^2`），并在 `20 KF` 近期回环窗与 `50 KF` 锁存超时控制下释放；② **重力 → 结构对称降权**：当重力清洁而结构异常时按 `(r_g, r_p)` 比值通过 `plane_arb_sigma_scale ∈ [1.0, 3.0]` 仅降权非锚点 `LocalPlane3Factor` 与桥接法向，严守锚点规范不变性；③ **大漂移纠偏保护**：移除 `15°` 残差硬悬崖（`gravity_max_att_res_deg: 0.0`，改由 IMU 静止/质量门控），`Pose3AttitudeFactor` 的 `Huber` 阈值随 `arb_u` 从 `1.345 → 4.5` 平滑放宽，避免“修正饥饿”。
+   - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy/Huber 自适应核，并对 GTSAM TBB 调度序列化与原子回滚（含 EMA/streak/回环窗状态）保护。
+4. **$\mu$-门控、重力不变性校准与 Bridge v2 跨段共面桥接**
    - 按弧长分段提取并追踪局部锚定平面（`LocalPlaneAnchorFactor` + `LocalPlane3Factor`，局部质心物理点面距消除远原点杠杆放大）与圆管截面（4-DoF `CylinderSectionFactor`）；引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 校准（`enable_plane_gravity_invariance`，锚点保持未膨胀高斯噪声）与 3-DoF `DCS`。
-   - **跨段共面桥接因子 `InterSegmentPlaneFactor`**（`enable_inter_segment_plane_bridge`）：仅依赖段间局部相对位姿 $a_1 T_{a_2}$ 桥接连续分段平面地标，配合跨段 $\Delta\theta_g$ 守卫，在不引入全局远原点病态的前提下跨段传递滚动/俯仰与高度约束。
+   - **跨段共面桥接因子 v2（`InterSegmentPlaneFactor`）**（`enable_inter_segment_plane_bridge`）：仅依赖段间局部相对位姿 $a_1 T_{a_2}$ 桥接连续分段平面地标，集成**子段多帧独立观测门控**、`ISAM2` 增量协方差与超弧长**不确定度感知 $\sigma$ 缩放**、**父段质量门槛**（未膨胀均值残差 `<= 0.45`）与**链根累计弯曲守卫**（`<= 3.5°`、单跳 `<= 2.0° / 0.08 m`），抑制弯曲毛面隧道多跳假桥链并跨段传递全局姿态/高度约束。
 
 ---
 
@@ -132,8 +132,8 @@ rosbag play --clock <your_bag.bag>
 | `voxel_map` | `voxel_size`, `max_layer`, `plane_flatness_ratio`, `enable_plane_merging`, `local_map_half_len`, `max_root_voxels`, `mu_freeze_thresh` | VoxelMap++ 体素尺寸、八叉树层数、共面合并、滑窗范围与退化冻结阈值（仅 `map_backend: "voxel_map"` 时生效） |
 | `degeneracy_aware_feature` | `diagnostics_en`, `mu_thresh`, `mu_ieskf_decouple_en`, `mu_bias_thresh`, `mu_min_weight` | 前端 $\mu$ 诊断日志与退化子空间偏置先验收紧 |
 | `pgo_backend`（基础/动态关键帧） | `enable`, `keyframe_distance`, `keyframe_angle_deg`, `dynamic_keyframe_en`, `use_mu_dynamic_keyframe`, `global_map_voxel_leaf` | PGO 总开关、$\mu$-驱动动态关键帧插入与全局地图降采样叶尺寸 |
-| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `enable_prior_arbitration`, `gravity_arbitration_min_plane_tracks`, `gravity_arb_max_struct_norm_res`, `gravity_arb_ema_alpha`, `gravity_max_att_res_deg`, `enable_loop_factors`, `enable_mu_loop_covariance` | 耦合里程计噪声、S8 v3 双向重力-结构一致性仲裁与分块协方差 `small_gicp` 回环 |
-| `pgo_backend`（结构先验与跨段桥接） | `enable_plane_priors`, `plane_dcs_c`, `enable_plane_gravity_invariance`, `enable_inter_segment_plane_bridge`, `plane_bridge_max_angle_deg`, `plane_bridge_max_dist_m`, `plane_bridge_dcs_c`, `enable_cylinder_priors` | 分段锚定平面（DCS + $\Delta\theta_g$ 校准）、`InterSegmentPlaneFactor` 跨段共面桥接与圆管截面先验开关 |
+| `pgo_backend`（里程计/重力/回环） | `enable_mu_coupled_covariance`, `enable_gravity_factors`, `enable_prior_arbitration`, `enable_bidirectional_plane_downweight`, `gravity_arb_min_chain_span_m`, `gravity_arb_loop_window_kfs`, `gravity_huber_k_drift`, `gravity_max_att_res_deg`, `enable_loop_factors`, `enable_mu_loop_covariance` | 耦合里程计噪声、S8 v4 双向先验仲裁（对称结构降权 + 漂移自适应 Huber + IMU 质量门控）与分块协方差 `small_gicp` 回环 |
+| `pgo_backend`（结构先验与 Bridge v2） | `enable_plane_priors`, `plane_dcs_c`, `plane_use_centroid_dist_matching`, `enable_plane_gravity_invariance`, `enable_inter_segment_plane_bridge`, `plane_bridge_max_angle_deg`, `plane_bridge_max_chain_angle_deg`, `plane_bridge_max_parent_norm_res`, `plane_bridge_use_uncertainty_scale`, `plane_bridge_require_multi_obs`, `enable_cylinder_priors` | 分段锚定平面（DCS + $\Delta\theta_g$ 校准）、Bridge v2 多观测/不确定度缩放/链根守卫与圆管截面先验 |
 | `pcd_save` | `pcd_save_en`, `pgo_pcd_save_en`, `pgo_pcd_save_path` | 是否在退出时导出前端或 PGO 优化后全局点云（默认关闭；未填路径时输出至 `src/FAST_LIO/PCD/pgo_map.pcd`） |
 
 ---
@@ -152,16 +152,16 @@ rosbag play --clock <your_bag.bag>
 
 ## 精简单元测试与严格评测脚本使用说明
 
-本仓库 `master` 分支保留了核心 4 组 C++ 单元测试套件及严格门控批测脚本（零本机硬编码路径），用于验证因子 Jacobian、S8 双向仲裁、跨段桥接与全长退化数据集指标：
+本仓库公开的 `master` 分支保留 **4 组精简核心 C++ 单元测试套件（共 60 个测试用例）** 及严格门控批测脚本（零本机硬编码路径），用于验证因子 Jacobian、S8 v4 双向仲裁、Bridge v2 跨段桥接与全长退化数据集指标：
 
-### 1. 编译并运行核心 C++ 单元测试
+### 1. 编译并运行公开核心 4 套件单元测试
 
 ```bash
 source /opt/ros/noetic/setup.bash
 source <path_to_livox_ws>/devel/setup.bash
 cd <path_to_fastlio_ws>
-catkin build -j 2 fast_lio
-catkin build -j 2 fast_lio --catkin-make-args test_subspace_projection test_dynamic_keyframe test_pgo_measurements test_voxel_plane_map
+catkin build -j 4 fast_lio
+catkin build -j 2 fast_lio --make-args test_subspace_projection test_dynamic_keyframe test_pgo_measurements test_voxel_plane_map
 source devel/setup.bash
 for t in test_subspace_projection test_dynamic_keyframe test_pgo_measurements test_voxel_plane_map; do
     ./devel/lib/fast_lio/$t || exit 1
@@ -170,15 +170,15 @@ done
 
 ### 2. 运行严格门控批测脚本（`eval_strict_campaign.py`）
 
-脚本位于 [`src/FAST_LIO/tools/eval_strict_campaign.py`](src/FAST_LIO/tools/eval_strict_campaign.py)，对每次运行强制校验 5 项完整性硬断言（`event_failed_count == 0`、`indeterminant_count == 0`、`reset_count == 0`、`kf_coverage_ratio >= 0.99`、`duration_coverage_ratio >= 0.98`）：
+脚本位于 [`src/FAST_LIO/tools/eval_strict_campaign.py`](src/FAST_LIO/tools/eval_strict_campaign.py)，对每次运行强制校验完整性硬断言（`event_failed_count == 0`、`indeterminant_count == 0`、`reset_count == 0`、`duration_coverage_ratio >= 0.98`，以及针对每序列固定参考帧数的 `kf_coverage_ratio >= 0.92`）：
 
 ```bash
 source /opt/ros/noetic/setup.bash
 source <path_to_fastlio_ws>/devel/setup.bash
-# 支持 --part: e1_core / e1_ctrl / e1 / e2 / p3_core / p3_ctrl / p3，支持 --resume 断点续跑
+# 支持 --part: v054_e1_core / v054_e1_ctrl / v054_e2 / v054_e3 / v054_e4 / diag_v060 / diag_e4 等，支持 --resume 断点续跑
 python3 src/FAST_LIO/tools/eval_strict_campaign.py \
     --bags-root <path_to_bags_root> \
-    --part p3 \
+    --part v054_e1_core \
     --out /tmp/fastlio_strict_eval \
     --resume
 ```
@@ -195,7 +195,8 @@ python3 src/FAST_LIO/tools/eval_strict_campaign.py \
 - **`0.4.1`**：抽象前端地图后端并实现 VoxelMap++ 概率体素平面图；新增持续姿态漂移重力死区门控与分块回环旋转协方差，修复长走廊弯曲漂移
 - **`0.5.0`**：全面精简与统一全部 9 份传感器 YAML 配置（移除冗余/废弃参数与硬编码路径）、剥离非主功能测试/离线脚本，整理发布文档并构建完整里程碑主分支
 - **`v0.5.1`**：实现竞争先验双侧仲裁（S8 v2）：平面侧引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 与原生 GTSAM 3-DoF DCS 降权，重力侧引入带确认与迟滞锁存的连续 Smoothstep 信息量仲裁
-- **`v0.5.2`**：完成 S8 v3 双向先验仲裁重构（移除僵尸参数与 `5°` 硬悬崖、EMA 滞回、锚点规范保护、关闭回环记账隔离），新增 `InterSegmentPlaneFactor` 跨段共面桥接因子与质心局部点面距关联修复，并附带 4 组精简核心单元测试及严格门控批测脚本 `eval_strict_campaign.py`
+- **`v0.5.2`**：完成 S8 v3 先验仲裁重构（移除僵尸参数与 `5°` 硬悬崖、EMA 滞回、锚点规范保护、关闭回环记账隔离），新增 `InterSegmentPlaneFactor` 跨段共面桥接因子与质心局部点面距关联修复，并附带核心单元测试与严格评测脚本 `eval_strict_campaign.py`
+- **`v0.5.4`**：完成算法收敛：升级 S8 v4 真双向先验仲裁（累计链长+5帧未膨胀滑动残差窗+20帧回环窗+50帧锁存上限、对称 `r_g/r_p` 平面降权、漂移自适应 `Huber`、`gravity_max_att_res_deg: 0.0` 去硬悬崖）与 Bridge v2 假阳性治理（子段多帧独立观测门控、增量协方差/弧长缩放、父段质量门控与链根弯曲守卫），统一采用固定参考帧数评测并补齐 3 遍 E1'–E5' 全量实验（公开 4 套件 / 60 用例测试全部通过）
 
 ---
 

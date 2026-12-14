@@ -15,6 +15,15 @@ namespace
 constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
 constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
 
+double computeMedian(std::vector<double> values)
+{
+    if(values.empty())
+        return 0.0;
+    const std::size_t mid = values.size() / 2;
+    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(mid), values.end());
+    return values[mid];
+}
+
 inline Eigen::Matrix3d skewSymmetric(const Eigen::Vector3d& v)
 {
     Eigen::Matrix3d m;
@@ -863,17 +872,19 @@ void StructuralPriorManager::resetSession()
     active_planes_.clear();
     cylinder_track_ = CylinderSegmentTrack{};
     last_median_plane_norm_res_ = 0.0;
+    last_median_bridge_norm_res_ = 0.0;
     last_grav_inconsistent_ratio_ = 0.0;
     last_has_residual_stats_ = false;
+    plane_res_window_.clear();
+    bridge_res_window_.clear();
+    recent_bridges_.clear();
 }
 
 RollPitchSupportSummary StructuralPriorManager::currentRollPitchSupport(const std::size_t kf_id) const
 {
     RollPitchSupportSummary summary;
-    summary.median_plane_norm_res = last_median_plane_norm_res_;
-    summary.grav_inconsistent_ratio = last_grav_inconsistent_ratio_;
-    summary.has_residual_stats = last_has_residual_stats_;
     double span_sum = 0.0;
+    double chain_sum = 0.0;
     for(const auto& tr : active_planes_)
     {
         if(kf_id > tr.last_kf_id &&
@@ -885,19 +896,76 @@ RollPitchSupportSummary StructuralPriorManager::currentRollPitchSupport(const st
         if(tr.initialized_in_graph)
         {
             ++summary.initialized_tracks;
-            span_sum += std::max(0.0, tr.last_arc_len_m - tr.start_arc_len_m);
+            const double local_span = std::max(0.0, tr.last_arc_len_m - tr.start_arc_len_m);
+            span_sum += local_span;
+            chain_sum += tr.inherited_chain_span_m + local_span;
+            if(tr.has_parent_bridge)
+            {
+                ++summary.bridged_tracks;
+            }
         }
     }
     if(summary.initialized_tracks > 0)
     {
-        summary.mean_track_span_m = span_sum / static_cast<double>(summary.initialized_tracks);
+        const double denom = static_cast<double>(summary.initialized_tracks);
+        summary.mean_track_span_m = span_sum / denom;
+        summary.mean_chain_span_m = chain_sum / denom;
+    }
+
+    const std::size_t plane_win = static_cast<std::size_t>(std::max(1, config_.plane_residual_window_frames));
+    std::vector<double> win_norm_res;
+    std::vector<double> win_grav_ratio;
+    for(const auto& e : plane_res_window_)
+    {
+        if(kf_id >= e.kf_id && (kf_id - e.kf_id) <= plane_win)
+        {
+            win_norm_res.push_back(e.median_norm_res);
+            win_grav_ratio.push_back(e.grav_inconsistent_ratio);
+        }
+    }
+    if(!win_norm_res.empty())
+    {
+        summary.has_residual_stats = true;
+        summary.median_plane_norm_res = computeMedian(std::move(win_norm_res));
+        summary.grav_inconsistent_ratio = computeMedian(std::move(win_grav_ratio));
+    }
+
+    const std::size_t bridge_win = static_cast<std::size_t>(std::max(10, 2 * config_.plane_residual_window_frames));
+    std::vector<double> win_bridge_res;
+    for(const auto& e : bridge_res_window_)
+    {
+        if(kf_id >= e.kf_id && (kf_id - e.kf_id) <= bridge_win)
+        {
+            win_bridge_res.push_back(e.norm_res);
+        }
+    }
+    if(!win_bridge_res.empty())
+    {
+        summary.has_bridge_stats = true;
+        summary.median_bridge_norm_res = computeMedian(std::move(win_bridge_res));
+    }
+
+    if(summary.has_residual_stats && summary.has_bridge_stats)
+    {
+        summary.combined_struct_norm_res =
+            std::max(summary.median_plane_norm_res, summary.median_bridge_norm_res);
+    }
+    else if(summary.has_residual_stats)
+    {
+        summary.combined_struct_norm_res = summary.median_plane_norm_res;
+    }
+    else if(summary.has_bridge_stats)
+    {
+        summary.combined_struct_norm_res = summary.median_bridge_norm_res;
     }
     return summary;
 }
 
 bool StructuralPriorManager::tryAddInterSegmentBridge(
+    const std::size_t kf_id,
     const PlaneLandmarkTrack& child,
     const gtsam::OrientedPlane3& child_init_plane,
+    const double plane_arb_sigma_scale,
     const gtsam::ISAM2& isam,
     gtsam::NonlinearFactorGraph& graph,
     const gtsam::Values& initial_estimates,
@@ -908,6 +976,12 @@ bool StructuralPriorManager::tryAddInterSegmentBridge(
         return false;
     if(child.parent_anchor_kf_id == child.anchor_kf_id || child.parent_plane_id == child.plane_id)
         return false;
+    if(config_.plane_bridge_max_parent_norm_res > 0.0 &&
+       child.parent_norm_res_count > 0 &&
+       child.parent_mean_norm_res > config_.plane_bridge_max_parent_norm_res)
+    {
+        return false;
+    }
 
     const gtsam::Symbol a1_sym('x', child.parent_anchor_kf_id);
     const gtsam::Symbol p1_sym('p', child.parent_plane_id);
@@ -937,13 +1011,85 @@ bool StructuralPriorManager::tryAddInterSegmentBridge(
     const gtsam::Pose3 a1_T_a2 = pose_a1.between(pose_a2);
     const gtsam::OrientedPlane3 pred_p2 = p1.transform(a1_T_a2);
 
-    const double min_dot = std::max(0.5, std::cos(config_.plane_bridge_max_angle_deg * kDeg2Rad));
+    const double max_ang_rad = config_.plane_bridge_max_angle_deg * kDeg2Rad;
+    const double min_dot = std::max(0.5, std::cos(max_ang_rad));
     const double local_dist_err = std::abs(
         pred_p2.normal().unitVector().dot(child.anchor_centroid_lidar) + pred_p2.distance());
     if(pred_p2.normal().unitVector().dot(child_init_plane.normal().unitVector()) < min_dot ||
        local_dist_err > config_.plane_bridge_max_dist_m * 1.5)
     {
         return false;
+    }
+
+    if(config_.plane_bridge_max_chain_angle_deg > 0.0 &&
+       child.has_chain_root &&
+       child.chain_root_plane_id != child.parent_plane_id)
+    {
+        const gtsam::Symbol root_a_sym('x', child.chain_root_anchor_kf_id);
+        const gtsam::Symbol root_p_sym('p', child.chain_root_plane_id);
+        Eigen::Isometry3d w_T_root = Eigen::Isometry3d::Identity();
+        gtsam::OrientedPlane3 p_root;
+        bool have_root_p = false;
+        if(optimized_estimates.exists(root_p_sym))
+        {
+            p_root = optimized_estimates.at<gtsam::OrientedPlane3>(root_p_sym);
+            have_root_p = true;
+        }
+        else if(initial_estimates.exists(root_p_sym))
+        {
+            p_root = initial_estimates.at<gtsam::OrientedPlane3>(root_p_sym);
+            have_root_p = true;
+        }
+        if(!have_root_p ||
+           !getCurrentPose(root_a_sym, initial_estimates, optimized_estimates, w_T_root))
+        {
+            return false;
+        }
+        const gtsam::Pose3 pose_root(gtsam::Rot3(w_T_root.linear()), gtsam::Point3(w_T_root.translation()));
+        const gtsam::OrientedPlane3 pred_from_root = p_root.transform(pose_root.between(pose_a2));
+        const double min_root_dot = std::cos(config_.plane_bridge_max_chain_angle_deg * kDeg2Rad);
+        if(pred_from_root.normal().unitVector().dot(child_init_plane.normal().unitVector()) < min_root_dot)
+        {
+            return false;
+        }
+    }
+
+    // Independent multi-observation verification across child's buffered LiDAR frames
+    if(config_.plane_bridge_require_multi_obs && !child.buffered_obs.empty())
+    {
+        const double gross_min_dot = std::max(0.2, std::cos(2.0 * max_ang_rad));
+        const double max_obs_dist = config_.plane_bridge_max_dist_m * 1.5;
+        int obs_pass = 0;
+        for(const auto& bo : child.buffered_obs)
+        {
+            const gtsam::Symbol bk_sym('x', bo.kf_id);
+            Eigen::Isometry3d w_T_bk = Eigen::Isometry3d::Identity();
+            if(!getCurrentPose(bk_sym, initial_estimates, optimized_estimates, w_T_bk))
+            {
+                ++report.plane_bridges_rejected_multi_obs;
+                return false;
+            }
+            const gtsam::Pose3 pose_bk(gtsam::Rot3(w_T_bk.linear()), gtsam::Point3(w_T_bk.translation()));
+            const gtsam::OrientedPlane3 pred_pk = p1.transform(pose_a1.between(pose_bk));
+            const Eigen::Vector3d n_obs = bo.local_abcd.head<3>().normalized();
+            const double ang_dot = pred_pk.normal().unitVector().dot(n_obs);
+            const double dist_obs = std::abs(pred_pk.normal().unitVector().dot(bo.centroid_lidar) + pred_pk.distance());
+            if(ang_dot < gross_min_dot || dist_obs > 2.0 * max_obs_dist)
+            {
+                ++report.plane_bridges_rejected_multi_obs;
+                return false;
+            }
+            if(ang_dot >= min_dot && dist_obs <= max_obs_dist)
+            {
+                ++obs_pass;
+            }
+        }
+        const int req_pass = std::min<int>(2, static_cast<int>(child.buffered_obs.size()));
+        if(obs_pass < req_pass)
+        {
+            ++report.plane_bridges_rejected_multi_obs;
+            return false;
+        }
     }
 
     double bridge_grav_scale = 1.0;
@@ -956,7 +1102,7 @@ bool StructuralPriorManager::tryAddInterSegmentBridge(
             child.parent_grav_sigma_rad * child.parent_grav_sigma_rad +
             child.anchor_grav_sigma_rad * child.anchor_grav_sigma_rad +
             base_sigma_rad * base_sigma_rad);
-        if(delta_theta > config_.plane_bridge_max_angle_deg * kDeg2Rad + envelope)
+        if(delta_theta > max_ang_rad + envelope)
             return false;
         const double scale_rad = std::max(1e-3, config_.plane_gravity_scale_deg * kDeg2Rad);
         const double excess = std::max(0.0, delta_theta - envelope) / scale_rad;
@@ -965,11 +1111,68 @@ bool StructuralPriorManager::tryAddInterSegmentBridge(
     }
 
     const double floor_scale = child.is_floor_candidate ? config_.plane_floor_sigma_scale : 1.0;
-    const double sn = (config_.plane_bridge_normal_sigma_deg * kDeg2Rad) *
+    const double base_sn = (config_.plane_bridge_normal_sigma_deg * kDeg2Rad) *
         child.bridge_mu_scale * floor_scale * bridge_grav_scale;
-    const double sd = config_.plane_bridge_dist_sigma_m * child.bridge_mu_scale * floor_scale;
+    const double base_sd = config_.plane_bridge_dist_sigma_m * child.bridge_mu_scale * floor_scale;
+
+    double unc_sn = base_sn;
+    double unc_sd = base_sd;
+    if(config_.plane_bridge_use_uncertainty_scale)
+    {
+        const double L0 = std::max(1.0, config_.plane_max_segment_arc_m);
+        const double seg_arc = std::max(0.0, child.start_arc_len_m - child.parent_start_arc_len_m);
+        const double arc_excess = std::max(0.0, seg_arc - L0);
+        const double arc_scale = std::sqrt(1.0 + arc_excess / L0);
+        unc_sn *= arc_scale;
+        unc_sd *= arc_scale;
+
+        if(isam.valueExists(a1_sym) && isam.valueExists(a2_sym))
+        {
+            try
+            {
+                const gtsam::Matrix cov1 = isam.marginalCovariance(a1_sym);
+                const gtsam::Matrix cov2 = isam.marginalCovariance(a2_sym);
+                if(cov1.rows() == 6 && cov1.cols() == 6 && cov1.allFinite() &&
+                   cov2.rows() == 6 && cov2.cols() == 6 && cov2.allFinite())
+                {
+                    const double rot_tr1 = std::max(0.0, cov1.topLeftCorner<3, 3>().trace());
+                    const double rot_tr2 = std::max(0.0, cov2.topLeftCorner<3, 3>().trace());
+                    const double trans_tr1 = std::max(0.0, cov1.bottomRightCorner<3, 3>().trace());
+                    const double trans_tr2 = std::max(0.0, cov2.bottomRightCorner<3, 3>().trace());
+                    const double rel_rot_var = std::max(0.0, rot_tr2 - rot_tr1) / 3.0;
+                    const double rel_trans_var = std::max(0.0, trans_tr2 - trans_tr1) / 3.0;
+                    unc_sn = std::min(base_sn * 4.0, std::hypot(unc_sn, std::sqrt(rel_rot_var)));
+                    unc_sd = std::min(base_sd * 4.0, std::hypot(unc_sd, std::sqrt(rel_trans_var)));
+                }
+            }
+            catch(const std::exception&)
+            {
+                // Fall back to arc-excess uncertainty scale
+            }
+        }
+    }
+
+    const gtsam::Vector3 init_err = pred_p2.errorVector(child_init_plane);
+    const double init_norm_res = std::sqrt(
+        std::pow(init_err(0) / std::max(1e-4, unc_sn), 2.0) +
+        std::pow(init_err(1) / std::max(1e-4, unc_sn), 2.0) +
+        std::pow(init_err(2) / std::max(1e-4, unc_sd), 2.0));
+    bridge_res_window_.push_back(BridgeResidualEntry{kf_id, init_norm_res});
+    while(bridge_res_window_.size() > 64u)
+        bridge_res_window_.pop_front();
+    last_median_bridge_norm_res_ = init_norm_res;
+
+    const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
+    const double sn = unc_sn * arb_scale;
+    const double sd = unc_sd;
     const auto noise = makePlaneObsNoise(sn, sd, config_.plane_bridge_dcs_c);
     graph.add(InterSegmentPlaneFactor(a1_sym, p1_sym, a2_sym, p2_sym, noise));
+    recent_bridges_.push_back(BridgeRecord{
+        kf_id, a1_sym, p1_sym, a2_sym, p2_sym, unc_sn, unc_sd, config_.plane_bridge_dcs_c, false});
+    if(recent_bridges_.size() > 16u)
+    {
+        recent_bridges_.erase(recent_bridges_.begin());
+    }
     ++report.plane_bridges_added;
     ++total_plane_bridges_;
     return true;
@@ -987,12 +1190,11 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
     gtsam::NonlinearFactorGraph& graph,
     gtsam::Values& initial_estimates,
     const gtsam::Values& optimized_estimates,
-    const MeasuredGravityHint* measured_gravity)
+    const MeasuredGravityHint* measured_gravity,
+    const double plane_arb_sigma_scale)
 {
     StructuralStepReport report;
-    last_median_plane_norm_res_ = 0.0;
-    last_grav_inconsistent_ratio_ = 0.0;
-    last_has_residual_stats_ = false;
+    const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
     if(quarantined || !cloud_lidar || cloud_lidar->empty() || !world_T_lidar.matrix().allFinite())
     {
         if(quarantined)
@@ -1075,7 +1277,9 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                     }
 
                     const double dot = std::clamp(n_w.dot(ref_n), -1.0, 1.0);
-                    const double d_err = std::abs(ref_n.dot(c_w) + ref_d);
+                    const double d_err = config_.plane_use_centroid_dist_matching
+                        ? std::abs(ref_n.dot(c_w) + ref_d)
+                        : std::abs(d_w - ref_d);
                     if(dot >= max_ang_cos && d_err < best_d_err)
                     {
                         best_d_err = d_err;
@@ -1083,7 +1287,7 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                     }
                 }
 
-                BufferedPlaneObs bobs{kf_id, obs.abcd(), sigma_n, sigma_d};
+                BufferedPlaneObs bobs{kf_id, obs.abcd(), obs.centroid_lidar, sigma_n, sigma_d};
                 const bool have_meas_grav = config_.enable_plane_gravity_invariance &&
                     measured_gravity != nullptr && measured_gravity->valid &&
                     measured_gravity->down_lidar.allFinite() &&
@@ -1174,7 +1378,7 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                                     else
                                     {
                                         const auto noise = makePlaneObsNoise(
-                                            bo.sigma_n_rad, bo.sigma_d_m, config_.plane_dcs_c);
+                                            bo.sigma_n_rad * arb_scale, bo.sigma_d_m, config_.plane_dcs_c);
                                         graph.add(LocalPlane3Factor(
                                             bo.local_abcd, noise, gtsam::Symbol('x', bo.kf_id), anchor_sym, p_sym));
                                     }
@@ -1182,10 +1386,26 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                                     ++total_plane_factors_;
                                 }
                                 tr.initialized_in_graph = true;
-                                tr.buffered_obs.clear();
                                 ++report.plane_landmarks_created;
-                                (void)tryAddInterSegmentBridge(
-                                    tr, init_a_p, isam, graph, initial_estimates, optimized_estimates, report);
+                                const bool bridged = tryAddInterSegmentBridge(
+                                    kf_id, tr, init_a_p, arb_scale,
+                                    isam, graph, initial_estimates, optimized_estimates, report);
+                                if(bridged)
+                                {
+                                    for(auto& p : active_planes_)
+                                    {
+                                        if(p.plane_id == tr.parent_plane_id)
+                                            p.has_bridged_successor = true;
+                                    }
+                                }
+                                else if(tr.has_parent_bridge)
+                                {
+                                    tr.has_parent_bridge = false;
+                                    tr.inherited_chain_span_m = 0.0;
+                                    tr.chain_root_plane_id = tr.plane_id;
+                                    tr.chain_root_anchor_kf_id = tr.anchor_kf_id;
+                                }
+                                tr.buffered_obs.clear();
                             }
                         }
                     }
@@ -1214,7 +1434,7 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                             continue;
                         const gtsam::Vector3 err = pred_curr.errorVector(gtsam::OrientedPlane3(obs.abcd()));
                         const bool use_dcs = std::isfinite(config_.plane_dcs_c) && config_.plane_dcs_c > 0.0;
-                        double obs_sn = sigma_n * grav_inv_scale;
+                        double obs_sn = sigma_n * grav_inv_scale * arb_scale;
                         double obs_sd = sigma_d;
                         if(!use_dcs)
                         {
@@ -1230,11 +1450,14 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                         }
                         else
                         {
+                            // Uninflated residual against base (sigma_n, sigma_d) avoids Δθ_g / arb_scale circularity
                             const double norm_res = std::sqrt(
-                                std::pow(err(0) / std::max(1e-4, obs_sn), 2.0) +
-                                std::pow(err(1) / std::max(1e-4, obs_sn), 2.0) +
-                                std::pow(err(2) / std::max(1e-4, obs_sd), 2.0));
+                                std::pow(err(0) / std::max(1e-4, sigma_n), 2.0) +
+                                std::pow(err(1) / std::max(1e-4, sigma_n), 2.0) +
+                                std::pow(err(2) / std::max(1e-4, sigma_d), 2.0));
                             step_norm_residuals.push_back(norm_res);
+                            tr.norm_res_sum += norm_res;
+                            ++tr.norm_res_count;
                             const auto noise = makePlaneObsNoise(obs_sn, obs_sd, config_.plane_dcs_c);
                             graph.add(LocalPlane3Factor(obs.abcd(), noise, curr_sym, anchor_sym, p_sym));
                         }
@@ -1256,6 +1479,9 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                     tr.is_floor_candidate = obs.is_floor_candidate;
                     tr.bridge_mu_scale = mu_scale;
                     tr.anchor_centroid_lidar = obs.centroid_lidar;
+                    tr.has_chain_root = true;
+                    tr.chain_root_plane_id = tr.plane_id;
+                    tr.chain_root_anchor_kf_id = tr.anchor_kf_id;
                     if(have_meas_grav)
                     {
                         tr.has_anchor_grav_angle = true;
@@ -1299,7 +1525,9 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                             }
 
                             const double dot = std::clamp(n_w.dot(ref_n), -1.0, 1.0);
-                            const double d_err = std::abs(ref_n.dot(c_w) + ref_d);
+                            const double d_err = config_.plane_use_centroid_dist_matching
+                                ? std::abs(ref_n.dot(c_w) + ref_d)
+                                : std::abs(d_w - ref_d);
                             if(dot >= bridge_ang_cos && d_err < best_parent_d_err)
                             {
                                 best_parent_d_err = d_err;
@@ -1308,14 +1536,24 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                         }
                         if(best_parent_idx >= 0)
                         {
-                            PlaneLandmarkTrack& tr_prev = active_planes_[static_cast<std::size_t>(best_parent_idx)];
-                            tr_prev.has_bridged_successor = true;
+                            const PlaneLandmarkTrack& tr_prev = active_planes_[static_cast<std::size_t>(best_parent_idx)];
                             tr.has_parent_bridge = true;
                             tr.parent_plane_id = tr_prev.plane_id;
                             tr.parent_anchor_kf_id = tr_prev.anchor_kf_id;
+                            tr.has_chain_root = true;
+                            tr.chain_root_plane_id = tr_prev.has_chain_root ? tr_prev.chain_root_plane_id : tr_prev.plane_id;
+                            tr.chain_root_anchor_kf_id = tr_prev.has_chain_root ? tr_prev.chain_root_anchor_kf_id : tr_prev.anchor_kf_id;
+                            tr.parent_norm_res_count = tr_prev.norm_res_count;
+                            tr.parent_mean_norm_res = (tr_prev.norm_res_count > 0)
+                                ? (tr_prev.norm_res_sum / static_cast<double>(tr_prev.norm_res_count))
+                                : 0.0;
                             tr.parent_has_grav_angle = tr_prev.has_anchor_grav_angle;
                             tr.parent_grav_angle_rad = tr_prev.anchor_grav_angle_rad;
                             tr.parent_grav_sigma_rad = tr_prev.anchor_grav_sigma_rad;
+                            tr.parent_start_arc_len_m = tr_prev.start_arc_len_m;
+                            tr.inherited_chain_span_m =
+                                tr_prev.inherited_chain_span_m +
+                                std::max(0.0, tr_prev.last_arc_len_m - tr_prev.start_arc_len_m);
                         }
                     }
                     tr.buffered_obs.push_back(bobs);
@@ -1330,29 +1568,105 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                             const auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
                             graph.add(LocalPlaneAnchorFactor(obs.abcd(), noise, p_sym));
                             tr.initialized_in_graph = true;
-                            tr.buffered_obs.clear();
                             ++report.plane_factors_added;
                             ++total_plane_factors_;
                             ++report.plane_landmarks_created;
-                            (void)tryAddInterSegmentBridge(
-                                tr, init_a_p, isam, graph, initial_estimates, optimized_estimates, report);
+                            const bool bridged = tryAddInterSegmentBridge(
+                                kf_id, tr, init_a_p, arb_scale,
+                                isam, graph, initial_estimates, optimized_estimates, report);
+                            if(bridged)
+                            {
+                                for(auto& p : active_planes_)
+                                {
+                                    if(p.plane_id == tr.parent_plane_id)
+                                        p.has_bridged_successor = true;
+                                }
+                            }
+                            else if(tr.has_parent_bridge)
+                            {
+                                tr.has_parent_bridge = false;
+                                tr.inherited_chain_span_m = 0.0;
+                                tr.chain_root_plane_id = tr.plane_id;
+                                tr.chain_root_anchor_kf_id = tr.anchor_kf_id;
+                            }
+                            tr.buffered_obs.clear();
                         }
                     }
                     active_planes_.push_back(std::move(tr));
                 }
             }
-            last_grav_inconsistent_ratio_ = (report.plane_grav_inv_checks > 0)
+            const double step_grav_inc_ratio = (report.plane_grav_inv_checks > 0)
                 ? (static_cast<double>(report.plane_grav_inv_inflated) /
                    static_cast<double>(report.plane_grav_inv_checks))
                 : 0.0;
+            const std::size_t plane_win =
+                static_cast<std::size_t>(std::max(1, config_.plane_residual_window_frames));
             if(!step_norm_residuals.empty())
             {
-                const std::size_t mid = step_norm_residuals.size() / 2;
-                std::nth_element(step_norm_residuals.begin(),
-                                 step_norm_residuals.begin() + static_cast<std::ptrdiff_t>(mid),
-                                 step_norm_residuals.end());
-                last_median_plane_norm_res_ = step_norm_residuals[mid];
+                const double med = computeMedian(std::move(step_norm_residuals));
+                last_median_plane_norm_res_ = med;
+                last_grav_inconsistent_ratio_ = step_grav_inc_ratio;
                 last_has_residual_stats_ = true;
+                report.median_plane_norm_res = med;
+                plane_res_window_.push_back(FrameResidualEntry{kf_id, med, step_grav_inc_ratio});
+            }
+        }
+        const std::size_t plane_win =
+            static_cast<std::size_t>(std::max(1, config_.plane_residual_window_frames));
+        while(!plane_res_window_.empty() && kf_id >= plane_res_window_.front().kf_id &&
+              (kf_id - plane_res_window_.front().kf_id) > plane_win)
+        {
+            plane_res_window_.pop_front();
+        }
+
+        // Re-evaluate post-optimization residuals of recent inter-segment bridges
+        if(!recent_bridges_.empty())
+        {
+            std::vector<double> step_bridge_res;
+            for(auto& br : recent_bridges_)
+            {
+                if(!optimized_estimates.exists(br.a1_sym) || !optimized_estimates.exists(br.p1_sym) ||
+                   !optimized_estimates.exists(br.a2_sym) || !optimized_estimates.exists(br.p2_sym))
+                {
+                    continue;
+                }
+                const gtsam::Pose3 pose_a1 = optimized_estimates.at<gtsam::Pose3>(br.a1_sym);
+                const gtsam::Pose3 pose_a2 = optimized_estimates.at<gtsam::Pose3>(br.a2_sym);
+                const gtsam::OrientedPlane3 p1 = optimized_estimates.at<gtsam::OrientedPlane3>(br.p1_sym);
+                const gtsam::OrientedPlane3 p2 = optimized_estimates.at<gtsam::OrientedPlane3>(br.p2_sym);
+                const gtsam::Vector3 err = p1.transform(pose_a1.between(pose_a2)).errorVector(p2);
+                const double n0 = err(0) / std::max(1e-4, br.base_sn_rad);
+                const double n1 = err(1) / std::max(1e-4, br.base_sn_rad);
+                const double n2 = err(2) / std::max(1e-4, br.base_sd_m);
+                const double r2 = n0 * n0 + n1 * n1 + n2 * n2;
+                const double nr = std::sqrt(r2);
+                step_bridge_res.push_back(nr);
+                bridge_res_window_.push_back(BridgeResidualEntry{kf_id, nr});
+                if(!br.post_opt_counted)
+                {
+                    br.post_opt_counted = true;
+                    ++total_plane_bridges_evaluated_;
+                    const double c = br.dcs_c;
+                    const double w_dcs = (std::isfinite(c) && c > 0.0 && r2 > c)
+                        ? (2.0 * c / (c + r2))
+                        : 1.0;
+                    if(w_dcs < 0.8)
+                    {
+                        ++total_plane_bridges_dcs_downweighted_;
+                    }
+                }
+            }
+            const std::size_t bridge_win =
+                static_cast<std::size_t>(std::max(10, 2 * config_.plane_residual_window_frames));
+            while(!bridge_res_window_.empty() && kf_id >= bridge_res_window_.front().kf_id &&
+                  (kf_id - bridge_res_window_.front().kf_id) > bridge_win)
+            {
+                bridge_res_window_.pop_front();
+            }
+            if(!step_bridge_res.empty())
+            {
+                report.median_bridge_norm_res = computeMedian(std::move(step_bridge_res));
+                last_median_bridge_norm_res_ = report.median_bridge_norm_res;
             }
         }
     }

@@ -189,6 +189,16 @@ struct PgoConfig {
     double gravity_arb_deadzone_lo_deg = 1.2;
     double gravity_arb_deadzone_hi_deg = 3.0;
     double gravity_arb_ema_alpha = 0.5;
+    double gravity_arb_min_chain_span_m = 4.0;
+    int gravity_arb_min_consistent_frames = 3;
+    double gravity_arb_max_bridge_norm_res = 1.0;
+    int gravity_arb_loop_window_kfs = 20;
+    int gravity_arb_max_latch_kfs = 50;
+    double gravity_huber_k_base = 1.345;
+    double gravity_huber_k_drift = 4.5;
+    bool enable_bidirectional_plane_downweight = true;
+    double plane_arb_gain = 1.0;
+    double plane_arb_max_sigma_scale = 3.0;
     double plane_gravity_max_acc_err = 0.8;
     double plane_gravity_max_acc_std = 0.8;
     double plane_gravity_max_gyr_norm = 0.5;
@@ -436,6 +446,10 @@ private:
     std::vector<Eigen::Vector3d> gravity_consensus_buffer_;
     int gravity_drift_streak_ = 0;
     bool gravity_drift_active_ = false;
+    int gravity_drift_latch_kfs_ = 0;
+    int struct_consistent_streak_ = 0;
+    bool has_last_loop_kf_ = false;
+    std::size_t last_loop_kf_id_ = 0;
     double gravity_att_res_ema_deg_ = 0.0;
     double gravity_drift_score_ = 0.0;
     bool has_latest_marginal_cov_ = false;

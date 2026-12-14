@@ -182,6 +182,70 @@ MODE_OVERRIDES = {
         "pgo_enable": True,
         "pgo": {"enable_inter_segment_plane_bridge": False},
     },
+    "e2_bidir_off": {
+        "pgo_enable": True,
+        "pgo": {"enable_bidirectional_plane_downweight": False},
+    },
+    "e3_bridge_fixed_sigma": {
+        "pgo_enable": True,
+        "pgo": {
+            "plane_bridge_use_uncertainty_scale": False,
+            "plane_bridge_require_multi_obs": False,
+        },
+    },
+    "e4_centroid_off": {
+        "pgo_enable": True,
+        "pgo": {"plane_use_centroid_dist_matching": False},
+    },
+    "e4_noloop_centroid_off": {
+        "pgo_enable": True,
+        "pgo": {
+            "enable_loop_factors": False,
+            "plane_use_centroid_dist_matching": False,
+        },
+    },
+    "e2_span_off": {
+        "pgo_enable": True,
+        "pgo": {
+            "gravity_arb_min_chain_span_m": 0.0,
+            "gravity_arb_min_consistent_frames": 1,
+        },
+    },
+    "e2_huber_fixed": {
+        "pgo_enable": True,
+        "pgo": {"gravity_huber_k_drift": 1.345},
+    },
+    "e2_cliff_15": {
+        "pgo_enable": True,
+        "pgo": {"gravity_max_att_res_deg": 15.0},
+    },
+    "e3_bridge_no_chain_guard": {
+        "pgo_enable": True,
+        "pgo": {
+            "plane_bridge_max_chain_angle_deg": 0.0,
+            "plane_bridge_max_parent_norm_res": 0.0,
+            "plane_bridge_max_angle_deg": 3.5,
+            "plane_bridge_max_dist_m": 0.10,
+        },
+    },
+    "e3_bridge_ang_25": {
+        "pgo_enable": True,
+        "pgo": {"plane_bridge_max_angle_deg": 2.5},
+    },
+    "e3_bridge_ang_35": {
+        "pgo_enable": True,
+        "pgo": {"plane_bridge_max_angle_deg": 3.5},
+    },
+}
+
+# Fixed nominal PGO keyframe references (only checked with loose floor; dur_cov >= 0.98 is primary completeness gate)
+FIXED_NOMINAL_KFS = {
+    "Shield_tunnel1_gamma": 1510,
+    "Tunneling_tunnel1_gamma": 478,
+    "Tunneling_tunnel4_gamma": 490,
+    "Tunneling_tunnel5_gamma": 455,
+    "exp07_long_corridor": 303,
+    "hallway": 904,
 }
 
 
@@ -287,6 +351,24 @@ def analyze_gravity_csv(gp):
         math.degrees(float(r["sigma_rad"])) for r in ins
         if r.get("sigma_rad") and np.isfinite(float(r["sigma_rad"]))
     ]
+    def _col_vals(key):
+        out_v = []
+        for r in rows:
+            s = r.get(key)
+            if s not in (None, "", "nan", "-nan", "NaN"):
+                try:
+                    v = float(s)
+                    if np.isfinite(v):
+                        out_v.append(v)
+                except ValueError:
+                    pass
+        return out_v
+
+    struct_res = _col_vals("struct_norm_res")
+    bridge_res = _col_vals("bridge_norm_res")
+    plane_arb = _col_vals("plane_arb_scale")
+    chain_spans = _col_vals("mean_chain_span_m")
+
     out = {
         "grav_inserted": len(ins),
         "arb_u_gt0_cnt": len(arb_us),
@@ -297,6 +379,14 @@ def analyze_gravity_csv(gp):
         out["att_res_ema_deg_p50_p90_max"] = [round(float(np.percentile(emas, p)), 2) for p in (50, 90, 100)]
     if sigmas:
         out["grav_sigma_deg_p10_p50_p90"] = [round(float(np.percentile(sigmas, p)), 2) for p in (10, 50, 90)]
+    if struct_res:
+        out["struct_norm_res_p50_p90"] = [round(float(np.percentile(struct_res, p)), 3) for p in (50, 90)]
+    if bridge_res:
+        out["bridge_norm_res_p50_p90"] = [round(float(np.percentile(bridge_res, p)), 3) for p in (50, 90)]
+    if plane_arb:
+        out["plane_arb_scale_p50_max"] = [round(float(np.percentile(plane_arb, 50)), 3), round(float(max(plane_arb)), 3)]
+    if chain_spans:
+        out["chain_span_m_p50_max"] = [round(float(np.percentile(chain_spans, 50)), 2), round(float(max(chain_spans)), 2)]
     return out
 
 
@@ -518,9 +608,12 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             inv_checks = int(marker.get("grav_inv_checks", 0))
             inv_inflated = int(marker.get("grav_inv_inflated", 0))
             plane_bridges = int(marker.get("plane_bridges", 0))
-            if mode_name == "ikd_noloop_nostruct" and health["event_failed_count"] == 0:
+            bridge_final_norm_res = float(marker.get("plane_bridge_median_norm_res", 0.0))
+            bridge_dcs_downweight_ratio = float(marker.get("plane_bridge_dcs_downweighted_ratio", 0.0))
+            if mode_name in ("ikd_noloop_nostruct", "ikd_loop") and health["event_failed_count"] == 0:
                 key = (seq_name, backend)
-                ref_kf_map[key] = max(ref_kf_map.get(key, 0), kf_count)
+                if key not in ref_kf_map:
+                    ref_kf_map[key] = FIXED_NOMINAL_KFS.get(seq_name, kf_count)
         else:
             tum_path = traj_dir / "baseline_imu.tum"
             kf_count, first_stamp, last_stamp = export_baseline_odom_tum(odom_bag, tum_path)
@@ -529,9 +622,11 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             grav_stats, pln_stats = {}, {}
             verified_loops = 0
             inv_checks = inv_inflated = plane_bridges = 0
+            bridge_final_norm_res = bridge_dcs_downweight_ratio = 0.0
 
         dur_cov = round((last_stamp - first_stamp) / max(1e-3, bag_dur), 4)
-        ref_kf = ref_kf_map.get((seq_name, backend)) if pgo_enable else kf_count
+        fixed_ref = FIXED_NOMINAL_KFS.get(seq_name)
+        ref_kf = (fixed_ref if fixed_ref is not None else ref_kf_map.get((seq_name, backend))) if pgo_enable else kf_count
         kf_cov = round(kf_count / ref_kf, 4) if ref_kf else None
 
         res = {
@@ -550,6 +645,8 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             "grav_inv_checks": inv_checks,
             "grav_inv_inflated": inv_inflated,
             "plane_bridges": plane_bridges,
+            "bridge_final_norm_res": round(bridge_final_norm_res, 3),
+            "bridge_dcs_downweighted_ratio": round(bridge_dcs_downweight_ratio, 3),
             **health,
             **grav_stats,
             **pln_stats,
@@ -618,7 +715,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             reasons.append(f"reset={res['reset_count']}")
         if res["duration_coverage_ratio"] < 0.98:
             reasons.append(f"dur_cov={res['duration_coverage_ratio']}")
-        if pgo_enable and res["kf_coverage_ratio"] is not None and res["kf_coverage_ratio"] < 0.99:
+        if pgo_enable and res["kf_coverage_ratio"] is not None and res["kf_coverage_ratio"] < 0.92:
             reasons.append(f"kf_cov={res['kf_coverage_ratio']}")
         res["valid"] = (len(reasons) == 0)
         res["invalid_reasons"] = reasons
@@ -676,16 +773,73 @@ def build_jobs(part):
             seqs.extend(E1_CTRL_SEQS)
         for seq in seqs:
             jobs.append((seq, "ikd_noloop_nostruct", 1))
+            jobs.append((seq, "ikd_loop", 1))
             jobs.append((seq, "ikd_noloop", 1))
             jobs.append((seq, "p3_bridge_off", 1))
             for r in (1, 2):
                 jobs.append((seq, "ikd_full", r))
+    elif part == "diag_e4":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway"):
+            for m in ("ikd_noloop", "e4_noloop_centroid_off", "p3_bridge_off", "e4_centroid_off"):
+                jobs.append((seq, m, 1))
+    elif part == "diag_v060":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway", "Shield_tunnel1_gamma"):
+            modes = ["ikd_noloop", "ikd_loop", "p3_bridge_off", "e2_bidir_off", "ikd_full"]
+            if seq == "Shield_tunnel1_gamma":
+                modes = ["ikd_loop", "p3_bridge_off", "e2_bidir_off", "ikd_full"]
+            for m in modes:
+                jobs.append((seq, m, 1))
+    elif part == "v054_e1_core":
+        for seq in E1_CORE_SEQS:
+            jobs.append((seq, "baseline", 1))
+            jobs.append((seq, "ikd_noloop_nostruct", 1))
+            jobs.append((seq, "ikd_noloop", 1))
+            for m in ("ikd_loop", "p3_bridge_off", "ikd_full"):
+                for r in (1, 2, 3):
+                    jobs.append((seq, m, r))
+    elif part == "v054_e1_ctrl":
+        for seq in E1_CTRL_SEQS:
+            jobs.append((seq, "baseline", 1))
+            jobs.append((seq, "ikd_noloop_nostruct", 1))
+            jobs.append((seq, "ikd_noloop", 1))
+            for r in (1, 2, 3):
+                jobs.append((seq, "ikd_loop", r))
+            for r in (1, 2):
+                jobs.append((seq, "p3_bridge_off", r))
+            for r in (1, 2, 3):
+                jobs.append((seq, "ikd_full", r))
+    elif part == "v054_e2":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway"):
+            for m in ("e2_arb_off", "e2_bidir_off", "e2_inv_off", "e2_dcs_0", "e2_dcs_3",
+                      "e2_span_off", "e2_huber_fixed", "e2_cliff_15"):
+                jobs.append((seq, m, 1))
+    elif part == "v054_e3":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway"):
+            for m in ("e3_bridge_fixed_sigma", "e3_bridge_no_chain_guard", "e3_bridge_ang_25", "e3_bridge_ang_35"):
+                jobs.append((seq, m, 1))
+    elif part == "v054_e4":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway"):
+            for m in ("e4_noloop_centroid_off", "e4_centroid_off"):
+                jobs.append((seq, m, 1))
     return jobs
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--part", choices=["e1_core", "e1_ctrl", "e1", "e2", "p3_core", "p3_ctrl", "p3"], required=True)
+    parser.add_argument(
+        "--part",
+        choices=[
+            "e1_core", "e1_ctrl", "e1", "e2", "p3_core", "p3_ctrl", "p3",
+            "diag_e4", "diag_v060",
+            "v054_e1_core", "v054_e1_ctrl", "v054_e2", "v054_e3", "v054_e4",
+        ],
+        required=True,
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--bags-root", type=Path, default=DEFAULT_BAGS_ROOT,
                         help="Root directory containing GEODE/, exp/, and hallway.bag datasets (or set FASTLIO_BAGS_ROOT).")

@@ -462,6 +462,26 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.gravity_arb_deadzone_hi_deg, 2.6);
     nh_.param<double>("pgo_backend/gravity_arb_ema_alpha",
                       pgo_config_.gravity_arb_ema_alpha, 0.5);
+    nh_.param<double>("pgo_backend/gravity_arb_min_chain_span_m",
+                      pgo_config_.gravity_arb_min_chain_span_m, 4.0);
+    nh_.param<int>("pgo_backend/gravity_arb_min_consistent_frames",
+                   pgo_config_.gravity_arb_min_consistent_frames, 3);
+    nh_.param<double>("pgo_backend/gravity_arb_max_bridge_norm_res",
+                      pgo_config_.gravity_arb_max_bridge_norm_res, 1.0);
+    nh_.param<int>("pgo_backend/gravity_arb_loop_window_kfs",
+                   pgo_config_.gravity_arb_loop_window_kfs, 20);
+    nh_.param<int>("pgo_backend/gravity_arb_max_latch_kfs",
+                   pgo_config_.gravity_arb_max_latch_kfs, 50);
+    nh_.param<double>("pgo_backend/gravity_huber_k_base",
+                      pgo_config_.gravity_huber_k_base, 1.345);
+    nh_.param<double>("pgo_backend/gravity_huber_k_drift",
+                      pgo_config_.gravity_huber_k_drift, 4.5);
+    nh_.param<bool>("pgo_backend/enable_bidirectional_plane_downweight",
+                    pgo_config_.enable_bidirectional_plane_downweight, true);
+    nh_.param<double>("pgo_backend/plane_arb_gain",
+                      pgo_config_.plane_arb_gain, 1.0);
+    nh_.param<double>("pgo_backend/plane_arb_max_sigma_scale",
+                      pgo_config_.plane_arb_max_sigma_scale, 3.0);
     nh_.param<double>("pgo_backend/plane_gravity_max_acc_err",
                       pgo_config_.plane_gravity_max_acc_err, 0.8);
     nh_.param<double>("pgo_backend/plane_gravity_max_acc_std",
@@ -543,15 +563,27 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
     nh_.param<bool>("pgo_backend/enable_inter_segment_plane_bridge",
                     pgo_config_.structural.enable_inter_segment_plane_bridge, false);
     nh_.param<double>("pgo_backend/plane_bridge_max_angle_deg",
-                      pgo_config_.structural.plane_bridge_max_angle_deg, 3.5);
+                      pgo_config_.structural.plane_bridge_max_angle_deg, 2.0);
     nh_.param<double>("pgo_backend/plane_bridge_max_dist_m",
-                      pgo_config_.structural.plane_bridge_max_dist_m, 0.10);
+                      pgo_config_.structural.plane_bridge_max_dist_m, 0.08);
     nh_.param<double>("pgo_backend/plane_bridge_normal_sigma_deg",
                       pgo_config_.structural.plane_bridge_normal_sigma_deg, 1.5);
     nh_.param<double>("pgo_backend/plane_bridge_dist_sigma_m",
                       pgo_config_.structural.plane_bridge_dist_sigma_m, 0.05);
     nh_.param<double>("pgo_backend/plane_bridge_dcs_c",
                       pgo_config_.structural.plane_bridge_dcs_c, 1.5);
+    nh_.param<double>("pgo_backend/plane_bridge_max_chain_angle_deg",
+                      pgo_config_.structural.plane_bridge_max_chain_angle_deg, 3.5);
+    nh_.param<double>("pgo_backend/plane_bridge_max_parent_norm_res",
+                      pgo_config_.structural.plane_bridge_max_parent_norm_res, 0.45);
+    nh_.param<bool>("pgo_backend/plane_use_centroid_dist_matching",
+                    pgo_config_.structural.plane_use_centroid_dist_matching, true);
+    nh_.param<bool>("pgo_backend/plane_bridge_use_uncertainty_scale",
+                    pgo_config_.structural.plane_bridge_use_uncertainty_scale, true);
+    nh_.param<bool>("pgo_backend/plane_bridge_require_multi_obs",
+                    pgo_config_.structural.plane_bridge_require_multi_obs, true);
+    nh_.param<int>("pgo_backend/plane_residual_window_frames",
+                   pgo_config_.structural.plane_residual_window_frames, 5);
     nh_.param<bool>("pgo_backend/enable_cylinder_priors",
                     pgo_config_.structural.enable_cylinder_priors, false);
     nh_.param<double>("pgo_backend/cylinder_slice_half_width_m",

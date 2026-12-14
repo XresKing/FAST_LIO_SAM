@@ -107,7 +107,7 @@ pgo_backend:
     gravity_factor_sigma_deg: 3.0
     gravity_mu_thresh: 1.0
     gravity_mu_hard_cutoff: 50.0
-    gravity_att_deadzone_deg: 1.8
+    gravity_att_deadzone_deg: 1.8 # fallback only when enable_prior_arbitration is false
     gravity_drift_confirm_frames: 3
     enable_prior_arbitration: true
     gravity_arbitration_struct_sigma_scale: 2.0
@@ -117,12 +117,22 @@ pgo_backend:
     gravity_arb_deadzone_lo_deg: 1.8
     gravity_arb_deadzone_hi_deg: 2.6
     gravity_arb_ema_alpha: 0.3
+    gravity_arb_min_chain_span_m: 4.0
+    gravity_arb_min_consistent_frames: 3
+    gravity_arb_max_bridge_norm_res: 1.0
+    gravity_arb_loop_window_kfs: 20
+    gravity_arb_max_latch_kfs: 50
+    gravity_huber_k_base: 1.345
+    gravity_huber_k_drift: 4.5
+    enable_bidirectional_plane_downweight: true
+    plane_arb_gain: 1.0
+    plane_arb_max_sigma_scale: 3.0
     plane_gravity_max_acc_err: 0.5
     plane_gravity_max_acc_std: 0.4
     plane_gravity_max_gyr_norm: 0.3
     gravity_consensus_frames: 3
     gravity_consensus_max_spread_deg: 1.5
-    gravity_max_att_res_deg: 15.0
+    gravity_max_att_res_deg: 0.0
     gravity_max_imu_age: 0.05
     gravity_max_acc_norm_error: 0.35
     gravity_max_acc_std: 0.25
@@ -173,11 +183,17 @@ pgo_backend:
     plane_gravity_scale_deg: 2.5
     plane_gravity_max_inflate: 4.0
     enable_inter_segment_plane_bridge: true
-    plane_bridge_max_angle_deg: 3.5
-    plane_bridge_max_dist_m: 0.10
+    plane_bridge_max_angle_deg: 2.0
+    plane_bridge_max_dist_m: 0.08
     plane_bridge_normal_sigma_deg: 1.5
     plane_bridge_dist_sigma_m: 0.05
     plane_bridge_dcs_c: 1.5
+    plane_bridge_max_chain_angle_deg: 3.5
+    plane_bridge_max_parent_norm_res: 0.45
+    plane_use_centroid_dist_matching: true
+    plane_bridge_use_uncertainty_scale: true
+    plane_bridge_require_multi_obs: true
+    plane_residual_window_frames: 5
 
     enable_cylinder_priors: true
     cylinder_slice_half_width_m: 0.8

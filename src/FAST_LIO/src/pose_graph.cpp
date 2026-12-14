@@ -229,12 +229,14 @@ void PgoBackend::stop()
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
                   << total_estimates << ',' << loop_constraints_.size() << ','
                   << structural_priors_.totalPlaneGravInvChecks() << ','
                   << structural_priors_.totalPlaneGravInvInflated() << ','
-                  << structural_priors_.totalPlaneBridgesAdded() << '\n';
+                  << structural_priors_.totalPlaneBridgesAdded() << ','
+                  << structural_priors_.lastBridgeMedianNormRes() << ','
+                  << structural_priors_.bridgeDcsDownweightedRatio() << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
@@ -393,6 +395,10 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const std::vector<Eigen::Vector3d> saved_grav_buf = gravity_consensus_buffer_;
     const int saved_grav_drift_streak = gravity_drift_streak_;
     const bool saved_grav_drift_active = gravity_drift_active_;
+    const int saved_grav_drift_latch_kfs = gravity_drift_latch_kfs_;
+    const int saved_struct_consistent_streak = struct_consistent_streak_;
+    const bool saved_has_last_loop_kf = has_last_loop_kf_;
+    const std::size_t saved_last_loop_kf_id = last_loop_kf_id_;
     const double saved_grav_att_res_ema = gravity_att_res_ema_deg_;
     const double saved_grav_drift_score = gravity_drift_score_;
     const pgo::StructuralPriorManager saved_structural_priors = structural_priors_;
@@ -537,6 +543,11 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     int gravity_struct_tracks_log = 0;
     double gravity_struct_norm_res_log = std::numeric_limits<double>::quiet_NaN();
     bool gravity_arb_capped_log = false;
+    double plane_arb_sigma_scale = 1.0;
+    double gravity_r_g_log = std::numeric_limits<double>::quiet_NaN();
+    double gravity_r_p_log = std::numeric_limits<double>::quiet_NaN();
+    double gravity_bridge_norm_res_log = std::numeric_limits<double>::quiet_NaN();
+    double gravity_chain_span_log = 0.0;
     if(!gravity_reference_initialized_ && valid_gravity)
     {
         const Eigen::Vector3d meas_down_map = (current_initial_pose.rotation().rotate(
@@ -574,6 +585,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                     gravity_consensus_buffer_.clear();
                     gravity_drift_streak_ = 0;
                     gravity_drift_active_ = false;
+                    gravity_drift_latch_kfs_ = 0;
+                    struct_consistent_streak_ = 0;
                     gravity_att_res_ema_deg_ = 0.0;
                     gravity_drift_score_ = 0.0;
                 }
@@ -644,28 +657,60 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                         {
                             gravity_drift_streak_ = 0;
                             if(gravity_att_res_ema_deg_ <= 0.5 * lo)
+                            {
                                 gravity_drift_active_ = false;
+                                gravity_drift_latch_kfs_ = 0;
+                            }
                         }
 
                         const auto struct_sup = structural_priors_.currentRollPitchSupport(keyframe.id);
                         gravity_struct_tracks_log = struct_sup.initialized_tracks;
+                        gravity_chain_span_log = struct_sup.mean_chain_span_m;
                         if(struct_sup.has_residual_stats)
                             gravity_struct_norm_res_log = struct_sup.median_plane_norm_res;
+                        if(struct_sup.has_bridge_stats)
+                            gravity_bridge_norm_res_log = struct_sup.median_bridge_norm_res;
 
                         const double eff_res = gravity_att_res_ema_deg_;
                         const double strong_ratio = std::max(1.0, config_.gravity_arbitration_strong_drift_ratio);
                         const double strong_drift_deg = strong_ratio * lo;
-                        const bool strong_consistent_struct =
+
+                        const bool bridge_ok = !struct_sup.has_bridge_stats ||
+                            (struct_sup.median_bridge_norm_res <= config_.gravity_arb_max_bridge_norm_res);
+                        const bool frame_struct_consistent =
+                            struct_sup.has_residual_stats &&
                             (struct_sup.initialized_tracks >= std::max(1, config_.gravity_arbitration_min_plane_tracks)) &&
-                            (!struct_sup.has_residual_stats ||
-                             struct_sup.median_plane_norm_res <= config_.gravity_arb_max_struct_norm_res) &&
+                            (struct_sup.mean_chain_span_m >= std::max(0.0, config_.gravity_arb_min_chain_span_m)) &&
+                            (struct_sup.median_plane_norm_res <= config_.gravity_arb_max_struct_norm_res) &&
+                            bridge_ok &&
                             (struct_sup.grav_inconsistent_ratio <= 0.25);
+                        struct_consistent_streak_ = frame_struct_consistent ? (struct_consistent_streak_ + 1) : 0;
+                        const bool strong_consistent_struct =
+                            (struct_consistent_streak_ >= std::max(1, config_.gravity_arb_min_consistent_frames));
+
+                        const bool recent_loop_active =
+                            config_.enable_loop_factors && has_last_loop_kf_ &&
+                            keyframe.id >= last_loop_kf_id_ &&
+                            static_cast<int>(keyframe.id - last_loop_kf_id_) <= std::max(1, config_.gravity_arb_loop_window_kfs);
+
                         const bool allow_full_override =
                             !strong_consistent_struct ||
                             (eff_res >= strong_drift_deg) ||
-                            (config_.enable_loop_factors && !loop_constraints_.empty());
+                            recent_loop_active;
                         const double s_scale = std::max(1.0, config_.gravity_arbitration_struct_sigma_scale);
                         const double u_struct_cap = 1.0 / (s_scale * s_scale);
+
+                        if(gravity_drift_active_)
+                        {
+                            ++gravity_drift_latch_kfs_;
+                            if(config_.gravity_arb_max_latch_kfs > 0 &&
+                               gravity_drift_latch_kfs_ > config_.gravity_arb_max_latch_kfs &&
+                               eff_res <= hi)
+                            {
+                                gravity_drift_active_ = false;
+                                gravity_drift_latch_kfs_ = 0;
+                            }
+                        }
 
                         double arb_u = 0.0;
                         if(gravity_drift_active_)
@@ -689,10 +734,35 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                                     (gravity_drift_streak_ >= confirm_n || arb_u >= 0.5))
                             {
                                 gravity_drift_active_ = true;
+                                gravity_drift_latch_kfs_ = 1;
                             }
                         }
                         gravity_arb_u_used = arb_u;
                         gravity_drift_score_ = arb_u;
+
+                        // Symmetric Direction 2: clean gravity downweights inconsistent/overridden planes
+                        const double r_g = eff_res / std::max(0.5, config_.gravity_factor_sigma_deg);
+                        gravity_r_g_log = r_g;
+                        if(struct_sup.has_residual_stats || struct_sup.has_bridge_stats)
+                        {
+                            gravity_r_p_log = struct_sup.combined_struct_norm_res;
+                        }
+                        if(config_.enable_bidirectional_plane_downweight)
+                        {
+                            double ratio_excess = 0.0;
+                            if((struct_sup.has_residual_stats || struct_sup.has_bridge_stats) &&
+                               struct_sup.combined_struct_norm_res > config_.gravity_arb_max_struct_norm_res)
+                            {
+                                const double ratio = struct_sup.combined_struct_norm_res / std::max(0.25, r_g);
+                                ratio_excess = std::max(0.0, ratio - 1.0);
+                            }
+                            const double drift_excess = (allow_full_override && arb_u > 0.0) ? arb_u : 0.0;
+                            const double gain = std::max(0.0, config_.plane_arb_gain);
+                            const double max_s = std::max(1.0, config_.plane_arb_max_sigma_scale);
+                            plane_arb_sigma_scale = std::min(
+                                max_s,
+                                std::sqrt(1.0 + gain * (ratio_excess * ratio_excess + drift_excess * drift_excess)));
+                        }
 
                         const bool over_cutoff = (config_.gravity_mu_hard_cutoff > 0.0 &&
                                                   mu_att > config_.gravity_mu_hard_cutoff);
@@ -755,8 +825,11 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 gtsam::SharedNoiseModel grav_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
                 if(config_.enable_prior_arbitration)
                 {
+                    const double k_base = std::max(0.5, config_.gravity_huber_k_base);
+                    const double k_drift = std::max(k_base, config_.gravity_huber_k_drift);
+                    const double huber_k = k_base + (k_drift - k_base) * std::clamp(gravity_arb_u_used, 0.0, 1.0);
                     grav_noise = gtsam::noiseModel::Robust::Create(
-                        gtsam::noiseModel::mEstimator::Huber::Create(1.345), grav_noise);
+                        gtsam::noiseModel::mEstimator::Huber::Create(huber_k), grav_noise);
                 }
                 graph_.add(gtsam::Pose3AttitudeFactor(
                     current_symbol, gravity_reference_map_,
@@ -788,7 +861,10 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                      << gravity_reference_initialized_ << ',' << gravity_mu_att << ','
                      << gravity_att_res_ema_deg_ << ',' << gravity_arb_u_used << ','
                      << gravity_struct_tracks_log << ',' << gravity_struct_norm_res_log << ','
-                     << (gravity_arb_capped_log ? 1 : 0) << '\n';
+                     << (gravity_arb_capped_log ? 1 : 0) << ','
+                     << plane_arb_sigma_scale << ',' << gravity_r_g_log << ','
+                     << gravity_r_p_log << ',' << gravity_bridge_norm_res_log << ','
+                     << gravity_chain_span_log << '\n';
         diagnostic::check(gravity_log_, "gravity.csv");
     }
     initial_estimates_.insert(current_symbol, current_initial_pose);
@@ -854,7 +930,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         graph_,
         initial_estimates_,
         optimized_estimates_,
-        &med_grav_hint);
+        &med_grav_hint,
+        plane_arb_sigma_scale);
 
     drainCompletedLoopBatches(nullptr);
 
@@ -947,6 +1024,10 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         gravity_consensus_buffer_ = saved_grav_buf;
         gravity_drift_streak_ = saved_grav_drift_streak;
         gravity_drift_active_ = saved_grav_drift_active;
+        gravity_drift_latch_kfs_ = saved_grav_drift_latch_kfs;
+        struct_consistent_streak_ = saved_struct_consistent_streak;
+        has_last_loop_kf_ = saved_has_last_loop_kf;
+        last_loop_kf_id_ = saved_last_loop_kf_id;
         gravity_att_res_ema_deg_ = saved_grav_att_res_ema;
         gravity_drift_score_ = saved_grav_drift_score;
         structural_priors_ = saved_structural_priors;
@@ -1406,6 +1487,8 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
     if(accept_loop && config_.enable_loop_factors)
     {
         loop_constraints_.push_back(best_constraint);
+        has_last_loop_kf_ = true;
+        last_loop_kf_id_ = std::max(last_loop_kf_id_, best_constraint.source_id);
         FL_INFO("LOOP", "verified", "target="
                         << best_constraint.target_id
                         << " source=" << best_constraint.source_id
@@ -1930,7 +2013,7 @@ void PgoBackend::initializeDiagnostics()
         loop_log_ << '\n';
     }
     if(diagnostic::open(gravity_log_, prefix + "gravity.csv"))
-        gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized,mu_att,att_res_ema_deg,arb_u,struct_tracks,struct_norm_res,arb_capped\n";
+        gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized,mu_att,att_res_ema_deg,arb_u,struct_tracks,struct_norm_res,arb_capped,plane_arb_scale,r_g,r_p,bridge_norm_res,mean_chain_span_m\n";
     if(diagnostic::open(residual_log_, prefix + "factor_residuals.csv"))
         residual_log_ << "batch,phase,factor_index,type,from_id,to_id,dim,e0,e1,e2,e3,e4,e5,whitened_squared_norm\n";
 }
@@ -2500,6 +2583,14 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
     loop_constraints_.clear();
     nav_augmented_ids_.clear();
     structural_priors_.resetSession();
+    gravity_drift_streak_ = 0;
+    gravity_drift_active_ = false;
+    gravity_drift_latch_kfs_ = 0;
+    struct_consistent_streak_ = 0;
+    has_last_loop_kf_ = false;
+    last_loop_kf_id_ = 0;
+    gravity_att_res_ema_deg_ = 0.0;
+    gravity_drift_score_ = 0.0;
     arc_len_m_ = 0.0;
     has_active_entry_anchor_ = false;
     isam_ = gtsam::ISAM2(makeIsamParams());
@@ -2847,6 +2938,10 @@ bool PgoBackend::tryCrossSessionStitchLocked(
         gravity_consensus_buffer_.clear();
         gravity_drift_streak_ = 0;
         gravity_drift_active_ = false;
+        gravity_drift_latch_kfs_ = 0;
+        struct_consistent_streak_ = 0;
+        has_last_loop_kf_ = false;
+        last_loop_kf_id_ = 0;
         gravity_att_res_ema_deg_ = 0.0;
         gravity_drift_score_ = 0.0;
         next_keyframe_id_.store(max_unified_id + 1);

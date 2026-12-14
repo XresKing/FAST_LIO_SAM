@@ -19,6 +19,7 @@
 #include <pcl/point_types.h>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -53,11 +54,17 @@ struct StructuralPriorConfig
     double plane_gravity_scale_deg = 2.0;
     double plane_gravity_max_inflate = 4.0;
     bool enable_inter_segment_plane_bridge = false;
-    double plane_bridge_max_angle_deg = 3.5;
-    double plane_bridge_max_dist_m = 0.10;
+    double plane_bridge_max_angle_deg = 2.0;
+    double plane_bridge_max_dist_m = 0.08;
     double plane_bridge_normal_sigma_deg = 1.5;
     double plane_bridge_dist_sigma_m = 0.05;
     double plane_bridge_dcs_c = 1.5;
+    double plane_bridge_max_chain_angle_deg = 3.5;
+    double plane_bridge_max_parent_norm_res = 0.45;
+    bool plane_use_centroid_dist_matching = true;
+    bool plane_bridge_use_uncertainty_scale = true;
+    bool plane_bridge_require_multi_obs = true;
+    int plane_residual_window_frames = 5;
 
     bool enable_cylinder_priors = false;
     double cylinder_slice_half_width_m = 0.8;
@@ -294,10 +301,15 @@ struct RollPitchSupportSummary
 {
     int active_tracks = 0;
     int initialized_tracks = 0;
+    int bridged_tracks = 0;
     double mean_track_span_m = 0.0;
+    double mean_chain_span_m = 0.0;
     double median_plane_norm_res = 0.0;
+    double median_bridge_norm_res = 0.0;
+    double combined_struct_norm_res = 0.0;
     double grav_inconsistent_ratio = 0.0;
     bool has_residual_stats = false;
+    bool has_bridge_stats = false;
 };
 
 struct StructuralStepReport
@@ -306,9 +318,12 @@ struct StructuralStepReport
     int plane_factors_added = 0;
     int plane_landmarks_created = 0;
     int plane_bridges_added = 0;
+    int plane_bridges_rejected_multi_obs = 0;
     int plane_grav_inv_checks = 0;
     int plane_grav_inv_inflated = 0;
     double plane_max_delta_theta_g_deg = 0.0;
+    double median_plane_norm_res = 0.0;
+    double median_bridge_norm_res = 0.0;
     bool cylinder_detected = false;
     int cylinder_factors_added = 0;
     int cylinder_segments_created = 0;
@@ -343,11 +358,23 @@ public:
         gtsam::NonlinearFactorGraph& graph,
         gtsam::Values& initial_estimates,
         const gtsam::Values& optimized_estimates,
-        const MeasuredGravityHint* measured_gravity = nullptr);
+        const MeasuredGravityHint* measured_gravity = nullptr,
+        double plane_arb_sigma_scale = 1.0);
 
     std::size_t totalPlaneLandmarksCreated() const { return next_plane_id_; }
     std::size_t totalPlaneFactorsAdded() const { return total_plane_factors_; }
     std::size_t totalPlaneBridgesAdded() const { return total_plane_bridges_; }
+    std::size_t totalPlaneBridgesEvaluated() const { return total_plane_bridges_evaluated_; }
+    std::size_t totalPlaneBridgesDcsDownweighted() const { return total_plane_bridges_dcs_downweighted_; }
+    double bridgeDcsDownweightedRatio() const
+    {
+        return (total_plane_bridges_evaluated_ > 0)
+            ? (static_cast<double>(total_plane_bridges_dcs_downweighted_) /
+               static_cast<double>(total_plane_bridges_evaluated_))
+            : 0.0;
+    }
+    double lastPlaneMedianNormRes() const { return last_median_plane_norm_res_; }
+    double lastBridgeMedianNormRes() const { return last_median_bridge_norm_res_; }
     std::size_t totalPlaneGravInvChecks() const { return total_plane_grav_inv_checks_; }
     std::size_t totalPlaneGravInvInflated() const { return total_plane_grav_inv_inflated_; }
     std::size_t totalCylinderFactorsAdded() const { return total_cylinder_factors_; }
@@ -357,6 +384,7 @@ private:
     {
         std::size_t kf_id = 0;
         gtsam::Vector4 local_abcd = gtsam::Vector4::Zero();
+        Eigen::Vector3d centroid_lidar = Eigen::Vector3d::Zero();
         double sigma_n_rad = 0.035;
         double sigma_d_m = 0.04;
     };
@@ -370,6 +398,8 @@ private:
         double d_map = 0.0;
         double start_arc_len_m = 0.0;
         double last_arc_len_m = 0.0;
+        double inherited_chain_span_m = 0.0;
+        double parent_start_arc_len_m = 0.0;
         std::size_t last_kf_id = 0;
         bool has_anchor_grav_angle = false;
         double anchor_grav_angle_rad = 0.0;
@@ -379,6 +409,13 @@ private:
         bool has_parent_bridge = false;
         std::size_t parent_plane_id = 0;
         std::size_t parent_anchor_kf_id = 0;
+        bool has_chain_root = false;
+        std::size_t chain_root_plane_id = 0;
+        std::size_t chain_root_anchor_kf_id = 0;
+        double norm_res_sum = 0.0;
+        int norm_res_count = 0;
+        double parent_mean_norm_res = 0.0;
+        int parent_norm_res_count = 0;
         bool parent_has_grav_angle = false;
         double parent_grav_angle_rad = 0.0;
         double parent_grav_sigma_rad = 0.0;
@@ -387,9 +424,37 @@ private:
         std::vector<BufferedPlaneObs> buffered_obs;
     };
 
+    struct FrameResidualEntry
+    {
+        std::size_t kf_id = 0;
+        double median_norm_res = 0.0;
+        double grav_inconsistent_ratio = 0.0;
+    };
+
+    struct BridgeResidualEntry
+    {
+        std::size_t kf_id = 0;
+        double norm_res = 0.0;
+    };
+
+    struct BridgeRecord
+    {
+        std::size_t kf_id_added = 0;
+        gtsam::Symbol a1_sym{'x', 0};
+        gtsam::Symbol p1_sym{'p', 0};
+        gtsam::Symbol a2_sym{'x', 0};
+        gtsam::Symbol p2_sym{'p', 0};
+        double base_sn_rad = 0.026;
+        double base_sd_m = 0.05;
+        double dcs_c = 1.5;
+        bool post_opt_counted = false;
+    };
+
     bool tryAddInterSegmentBridge(
+        std::size_t kf_id,
         const PlaneLandmarkTrack& child,
         const gtsam::OrientedPlane3& child_init_plane,
+        double plane_arb_sigma_scale,
         const gtsam::ISAM2& isam,
         gtsam::NonlinearFactorGraph& graph,
         const gtsam::Values& initial_estimates,
@@ -417,12 +482,18 @@ private:
     std::size_t next_cylinder_seg_id_ = 0;
     std::size_t total_plane_factors_ = 0;
     std::size_t total_plane_bridges_ = 0;
+    std::size_t total_plane_bridges_evaluated_ = 0;
+    std::size_t total_plane_bridges_dcs_downweighted_ = 0;
     std::size_t total_plane_grav_inv_checks_ = 0;
     std::size_t total_plane_grav_inv_inflated_ = 0;
     std::size_t total_cylinder_factors_ = 0;
     double last_median_plane_norm_res_ = 0.0;
+    double last_median_bridge_norm_res_ = 0.0;
     double last_grav_inconsistent_ratio_ = 0.0;
     bool last_has_residual_stats_ = false;
+    std::deque<FrameResidualEntry> plane_res_window_;
+    std::deque<BridgeResidualEntry> bridge_res_window_;
+    std::vector<BridgeRecord> recent_bridges_;
 };
 
 } // namespace pgo
