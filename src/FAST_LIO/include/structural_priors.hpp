@@ -17,6 +17,7 @@
 #include <gtsam/slam/OrientedPlane3Factor.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -24,12 +25,26 @@
 #include <vector>
 
 #include "pgo_measurements.hpp"
+#include "plane_covariance.hpp"
+#include "plane_registration.hpp"
+#include "relative_plane_factor.hpp"
 
 namespace pgo
 {
 
 struct StructuralPriorConfig
 {
+    std::string structural_backend_mode = "legacy_anchored"; // "gauge_free" | "legacy_anchored"
+    int max_active_plane_tracks = 16;
+    int max_obs_per_track = 10;
+    int max_sealed_track_poses = 8;
+    double plane_cov_range_sigma_m = 0.02;
+    double plane_cov_bearing_sigma_deg = 0.15;
+    double reg_length_scale_m = 5.0;
+    double reg_min_norm_eigenvalue = 4.0;
+    double reg_max_match_angle_deg = 18.0;
+    double reg_max_match_dist_m = 0.55;
+
     bool enable_plane_priors = false;
     int max_planes_per_frame = 4;
     double plane_voxel_leaf_m = 0.6;
@@ -94,6 +109,9 @@ struct LocalPlaneObservation
     double mean_intensity = 0.0;
     int inlier_points = 0;
     bool is_floor_candidate = false;
+    Eigen::Vector3d pca_eigenvalues = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d cov_tangent_lidar = Eigen::Matrix3d::Identity() * 0.01;
+    double roughness_inflate = 1.0;
 
     gtsam::Vector4 abcd() const
     {
@@ -314,11 +332,24 @@ struct RollPitchSupportSummary
 
 struct StructuralStepReport
 {
+    struct PendingSmartFactorSlot
+    {
+        std::size_t plane_id = 0;
+        std::size_t graph_index = 0;
+    };
+
     int planes_extracted = 0;
     int plane_factors_added = 0;
     int plane_landmarks_created = 0;
+    int plane_tracks_sealed = 0;
     int plane_bridges_added = 0;
     int plane_bridges_rejected_multi_obs = 0;
+    int reg_attempted = 0;
+    int reg_accepted = 0;
+    int reg_rejected_chi2 = 0;
+    int reg_rejected_low_rank = 0;
+    int last_reg_rank = 0;
+    double last_marg_info_loss = 0.0;
     int plane_grav_inv_checks = 0;
     int plane_grav_inv_inflated = 0;
     double plane_max_delta_theta_g_deg = 0.0;
@@ -327,6 +358,8 @@ struct StructuralStepReport
     bool cylinder_detected = false;
     int cylinder_factors_added = 0;
     int cylinder_segments_created = 0;
+    std::vector<gtsam::FactorIndex> remove_factor_indices;
+    std::vector<PendingSmartFactorSlot> pending_smart_factor_slots;
 };
 
 /**
@@ -359,7 +392,12 @@ public:
         gtsam::Values& initial_estimates,
         const gtsam::Values& optimized_estimates,
         const MeasuredGravityHint* measured_gravity = nullptr,
-        double plane_arb_sigma_scale = 1.0);
+        double plane_arb_sigma_scale = 1.0,
+        const Eigen::Isometry3d* odom_pose_lidar = nullptr);
+
+    void bindNewIsamFactorIndices(
+        const gtsam::FactorIndices& new_indices,
+        const std::vector<StructuralStepReport::PendingSmartFactorSlot>& slots);
 
     std::size_t totalPlaneLandmarksCreated() const { return next_plane_id_; }
     std::size_t totalPlaneFactorsAdded() const { return total_plane_factors_; }
@@ -378,6 +416,30 @@ public:
     std::size_t totalPlaneGravInvChecks() const { return total_plane_grav_inv_checks_; }
     std::size_t totalPlaneGravInvInflated() const { return total_plane_grav_inv_inflated_; }
     std::size_t totalCylinderFactorsAdded() const { return total_cylinder_factors_; }
+    std::size_t totalRegAttempted() const { return total_reg_attempted_; }
+    std::size_t totalRegAccepted() const { return total_reg_accepted_; }
+    std::size_t totalRegRejectedChi2() const { return total_reg_rejected_chi2_; }
+    std::size_t totalRegRejectedLowRank() const { return total_reg_rejected_low_rank_; }
+    double meanRegRank() const
+    {
+        std::size_t cnt = 0;
+        double sum = 0.0;
+        for(std::size_t r = 1; r <= 6; ++r)
+        {
+            cnt += reg_rank_hist_[r];
+            sum += static_cast<double>(r * reg_rank_hist_[r]);
+        }
+        return cnt > 0 ? sum / static_cast<double>(cnt) : 0.0;
+    }
+    const std::array<std::size_t, 7>& regRankHist() const { return reg_rank_hist_; }
+    double meanMargInfoLossRatio() const
+    {
+        return marg_info_loss_cnt_ > 0
+            ? (marg_info_loss_sum_ / static_cast<double>(marg_info_loss_cnt_))
+            : 0.0;
+    }
+    std::size_t maxActiveTracksObserved() const { return max_active_tracks_observed_; }
+    std::size_t activeTracksCount() const { return active_planes_.size(); }
 
 private:
     struct BufferedPlaneObs
@@ -394,6 +456,7 @@ private:
         std::size_t plane_id = 0;
         std::size_t anchor_kf_id = 0;
         bool initialized_in_graph = false;
+        Eigen::Vector3d init_normal_map = Eigen::Vector3d::UnitZ();
         Eigen::Vector3d normal_map = Eigen::Vector3d::UnitZ();
         double d_map = 0.0;
         double start_arc_len_m = 0.0;
@@ -422,6 +485,29 @@ private:
         double bridge_mu_scale = 1.0;
         Eigen::Vector3d anchor_centroid_lidar = Eigen::Vector3d::Zero();
         std::vector<BufferedPlaneObs> buffered_obs;
+        // Gauge-free SmartPlaneTrackFactor state
+        std::vector<SmartPlaneObs> smart_obs;
+        std::vector<std::size_t> pose_kf_ids;
+        bool in_isam = false;
+        gtsam::FactorIndex isam_factor_idx = 0;
+    };
+
+    struct SegmentFrameObs
+    {
+        std::size_t kf_id = 0;
+        double arc_len_m = 0.0;
+        Eigen::Isometry3d odom_pose = Eigen::Isometry3d::Identity();
+        std::vector<LocalPlaneObservation> planes;
+        double mu_scale = 1.0;
+    };
+
+    struct ActiveSegmentBuffer
+    {
+        bool active = false;
+        double start_arc_len_m = 0.0;
+        double end_arc_len_m = 0.0;
+        std::size_t last_kf_id = 0;
+        std::vector<SegmentFrameObs> frames;
     };
 
     struct FrameResidualEntry
@@ -461,6 +547,29 @@ private:
         const gtsam::Values& optimized_estimates,
         StructuralStepReport& report);
 
+    StructuralStepReport processKeyframeGaugeFree(
+        std::size_t kf_id,
+        double arc_len_m,
+        const Eigen::Isometry3d& world_T_lidar,
+        const Eigen::Isometry3d& odom_T_lidar,
+        const pcl::PointCloud<pcl::PointXYZINormal>::ConstPtr& cloud_lidar,
+        const GeometrySnapshot& geometry,
+        const Eigen::Vector3d* gravity_down_lidar,
+        const gtsam::ISAM2& isam,
+        gtsam::NonlinearFactorGraph& graph,
+        gtsam::Values& initial_estimates,
+        const gtsam::Values& optimized_estimates,
+        const MeasuredGravityHint* measured_gravity);
+
+    void sealOrTrimTrack(
+        PlaneLandmarkTrack& tr,
+        gtsam::NonlinearFactorGraph& graph,
+        const gtsam::Values& initial_estimates,
+        const gtsam::Values& optimized_estimates,
+        StructuralStepReport& report);
+
+    SegmentConstellation finalizeSegmentConstellation(const ActiveSegmentBuffer& buf);
+
     struct CylinderSegmentTrack
     {
         bool active = false;
@@ -478,6 +587,9 @@ private:
     StructuralPriorConfig config_;
     std::vector<PlaneLandmarkTrack> active_planes_;
     CylinderSegmentTrack cylinder_track_;
+    ActiveSegmentBuffer active_seg_;
+    std::vector<SegmentConstellation> matured_segments_;
+    std::size_t next_segment_id_ = 0;
     std::size_t next_plane_id_ = 0;
     std::size_t next_cylinder_seg_id_ = 0;
     std::size_t total_plane_factors_ = 0;
@@ -487,6 +599,14 @@ private:
     std::size_t total_plane_grav_inv_checks_ = 0;
     std::size_t total_plane_grav_inv_inflated_ = 0;
     std::size_t total_cylinder_factors_ = 0;
+    std::size_t total_reg_attempted_ = 0;
+    std::size_t total_reg_accepted_ = 0;
+    std::size_t total_reg_rejected_chi2_ = 0;
+    std::size_t total_reg_rejected_low_rank_ = 0;
+    std::array<std::size_t, 7> reg_rank_hist_{{0, 0, 0, 0, 0, 0, 0}};
+    double marg_info_loss_sum_ = 0.0;
+    std::size_t marg_info_loss_cnt_ = 0;
+    std::size_t max_active_tracks_observed_ = 0;
     double last_median_plane_norm_res_ = 0.0;
     double last_median_bridge_norm_res_ = 0.0;
     double last_grav_inconsistent_ratio_ = 0.0;

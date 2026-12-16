@@ -236,16 +236,45 @@ MODE_OVERRIDES = {
         "pgo_enable": True,
         "pgo": {"plane_bridge_max_angle_deg": 3.5},
     },
+    "m0_unmixed_both": {
+        "pgo_enable": True,
+        "pgo": {
+            "enable_bidirectional_plane_downweight": False,
+            "gravity_huber_k_drift": 1.345,
+        },
+    },
+    "m2_gauge_free_nobridge": {
+        "pgo_enable": True,
+        "pgo": {
+            "structural_backend_mode": "gauge_free",
+            "enable_inter_segment_plane_bridge": False,
+            "enable_bidirectional_plane_downweight": False,
+            "gravity_huber_k_drift": 1.345,
+        },
+    },
+    "m3_gauge_free_full": {
+        "pgo_enable": True,
+        "pgo": {
+            "structural_backend_mode": "gauge_free",
+            "enable_inter_segment_plane_bridge": True,
+            "enable_bidirectional_plane_downweight": False,
+            "gravity_huber_k_drift": 1.345,
+        },
+    },
 }
 
 # Fixed nominal PGO keyframe references (only checked with loose floor; dur_cov >= 0.98 is primary completeness gate)
 FIXED_NOMINAL_KFS = {
     "Shield_tunnel1_gamma": 1510,
+    "Shield_tunnel6_gamma": 583,
     "Tunneling_tunnel1_gamma": 478,
     "Tunneling_tunnel4_gamma": 490,
     "Tunneling_tunnel5_gamma": 455,
     "exp07_long_corridor": 303,
     "hallway": 904,
+    "exp01_construction_ground_level": 530,
+    "exp06_construction_upper_level_3": 348,
+    "Offroad1_alpha": 957,
 }
 
 
@@ -619,7 +648,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             kf_count, first_stamp, last_stamp = export_baseline_odom_tum(odom_bag, tum_path)
             if odom_bag.exists():
                 odom_bag.unlink()
-            grav_stats, pln_stats = {}, {}
+            grav_stats, pln_stats, marker = {}, {}, {}
             verified_loops = 0
             inv_checks = inv_inflated = plane_bridges = 0
             bridge_final_norm_res = bridge_dcs_downweight_ratio = 0.0
@@ -647,6 +676,14 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             "plane_bridges": plane_bridges,
             "bridge_final_norm_res": round(bridge_final_norm_res, 3),
             "bridge_dcs_downweighted_ratio": round(bridge_dcs_downweight_ratio, 3),
+            "p_landmarks": int(marker["p_landmarks"]) if "p_landmarks" in marker else None,
+            "reg_attempted": int(marker["reg_attempted"]) if "reg_attempted" in marker else None,
+            "reg_accepted": int(marker["reg_accepted"]) if "reg_accepted" in marker else None,
+            "reg_rejected_chi2": int(marker["reg_rejected_chi2"]) if "reg_rejected_chi2" in marker else None,
+            "reg_rejected_low_rank": int(marker["reg_rejected_low_rank"]) if "reg_rejected_low_rank" in marker else None,
+            "reg_rank_mean": round(float(marker["reg_rank_mean"]), 2) if "reg_rank_mean" in marker else None,
+            "marg_info_loss_mean": round(float(marker["marg_info_loss_mean"]), 4) if "marg_info_loss_mean" in marker else None,
+            "max_active_tracks": int(marker["max_active_tracks"]) if "max_active_tracks" in marker else None,
             **health,
             **grav_stats,
             **pln_stats,
@@ -826,6 +863,26 @@ def build_jobs(part):
                     "exp07_long_corridor", "hallway"):
             for m in ("e4_noloop_centroid_off", "e4_centroid_off"):
                 jobs.append((seq, m, 1))
+    elif part == "tro_m0":
+        for seq in ("Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp07_long_corridor", "hallway", "exp06_construction_upper_level_3"):
+            for m in ("e2_bidir_off", "e2_huber_fixed", "m0_unmixed_both"):
+                for r in (1, 2, 3):
+                    jobs.append((seq, m, r))
+    elif part == "tro_m2":
+        for seq in ("exp07_long_corridor", "hallway", "Tunneling_tunnel1_gamma",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp06_construction_upper_level_3"):
+            for r in (1, 2, 3):
+                jobs.append((seq, "m2_gauge_free_nobridge", r))
+    elif part == "tro_m3":
+        for seq in E1_CORE_SEQS + E1_CTRL_SEQS:
+            for r in (1, 2, 3):
+                jobs.append((seq, "m3_gauge_free_full", r))
+        for seq in ("Shield_tunnel1_gamma", "Shield_tunnel6_gamma",
+                    "exp01_construction_ground_level", "Offroad1_alpha"):
+            for r in (1, 2, 3):
+                jobs.append((seq, "m2_gauge_free_nobridge", r))
     return jobs
 
 
@@ -837,6 +894,7 @@ def main():
             "e1_core", "e1_ctrl", "e1", "e2", "p3_core", "p3_ctrl", "p3",
             "diag_e4", "diag_v060",
             "v054_e1_core", "v054_e1_ctrl", "v054_e2", "v054_e3", "v054_e4",
+            "tro_m0", "tro_m2", "tro_m3",
         ],
         required=True,
     )
@@ -882,8 +940,9 @@ def main():
         print(
             f"[{args.part} {i}/{len(jobs)}] END {seq} {mode} r{ridx}: valid={res.get('valid')} "
             f"fail={res.get('event_failed_count')} kf_cov={res.get('kf_coverage_ratio')} dur_cov={res.get('duration_coverage_ratio')} "
-            f"val={val} tilt={res.get('map_tilt_deg')} arb={res.get('arb_u_gt0_cnt')}/cap={res.get('arb_capped_cnt')} "
-            f"inv={res.get('grav_inv_inflated')}/{res.get('grav_inv_checks')} br={res.get('plane_bridges')} loops={res.get('verified_loops')}",
+            f"val={val} tilt={res.get('map_tilt_deg')} p_lm={res.get('p_landmarks')} "
+            f"reg={res.get('reg_accepted')}/{res.get('reg_attempted')}(r={res.get('reg_rank_mean')}) "
+            f"loss={res.get('marg_info_loss_mean')} trk={res.get('max_active_tracks')} loops={res.get('verified_loops')}",
             flush=True,
         )
 

@@ -514,6 +514,14 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.cross_session_stitch_cooldown_sec, 0.0);
     nh_.param<int>("pgo_backend/cross_session_max_attempts",
                    pgo_config_.cross_session_max_attempts, 0);
+    nh_.param<std::string>("pgo_backend/structural_backend_mode",
+                           pgo_config_.structural.structural_backend_mode, "gauge_free");
+    nh_.param<int>("pgo_backend/max_active_plane_tracks",
+                   pgo_config_.structural.max_active_plane_tracks, 16);
+    nh_.param<int>("pgo_backend/max_obs_per_track",
+                   pgo_config_.structural.max_obs_per_track, 10);
+    nh_.param<int>("pgo_backend/max_sealed_track_poses",
+                   pgo_config_.structural.max_sealed_track_poses, 8);
     nh_.param<bool>("pgo_backend/enable_plane_priors",
                     pgo_config_.structural.enable_plane_priors, false);
     nh_.param<int>("pgo_backend/max_planes_per_frame",

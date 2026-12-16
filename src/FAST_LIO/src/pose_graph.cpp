@@ -225,18 +225,32 @@ void PgoBackend::stop()
                     ++total_estimates;
             }
         }
+        std::size_t p_landmark_count = 0;
+        for(const auto kv : optimized_estimates_)
+        {
+            if(gtsam::Symbol(kv.key).chr() == 'p')
+                ++p_landmark_count;
+        }
         // stop() is idempotent. Replace only this run's completion marker.
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
                   << total_estimates << ',' << loop_constraints_.size() << ','
                   << structural_priors_.totalPlaneGravInvChecks() << ','
                   << structural_priors_.totalPlaneGravInvInflated() << ','
                   << structural_priors_.totalPlaneBridgesAdded() << ','
                   << structural_priors_.lastBridgeMedianNormRes() << ','
-                  << structural_priors_.bridgeDcsDownweightedRatio() << '\n';
+                  << structural_priors_.bridgeDcsDownweightedRatio() << ','
+                  << p_landmark_count << ','
+                  << structural_priors_.totalRegAttempted() << ','
+                  << structural_priors_.totalRegAccepted() << ','
+                  << structural_priors_.totalRegRejectedChi2() << ','
+                  << structural_priors_.totalRegRejectedLowRank() << ','
+                  << structural_priors_.meanRegRank() << ','
+                  << structural_priors_.meanMargInfoLossRatio() << ','
+                  << structural_priors_.maxActiveTracksObserved() << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
@@ -402,6 +416,9 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const double saved_grav_att_res_ema = gravity_att_res_ema_deg_;
     const double saved_grav_drift_score = gravity_drift_score_;
     const pgo::StructuralPriorManager saved_structural_priors = structural_priors_;
+    const gtsam::FactorIndices saved_pending_remove_indices = pending_remove_factor_indices_;
+    const std::vector<pgo::StructuralStepReport::PendingSmartFactorSlot> saved_pending_smart_slots =
+        pending_smart_factor_slots_;
     const std::size_t saved_loop_count = loop_constraints_.size();
     const bool saved_has_entry_anchor = has_active_entry_anchor_;
     const std::size_t saved_entry_anchor_id = active_entry_anchor_id_;
@@ -918,7 +935,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 (acc_err + gravity.acc_norm_std + 0.5 * gravity.gyr_norm_max) / G_m_s2, 0.0, 0.5));
         }
     }
-    (void)structural_priors_.processKeyframe(
+    const pgo::StructuralStepReport struct_report = structural_priors_.processKeyframe(
         keyframe.id,
         arc_len_m_,
         curr_world_T_lidar,
@@ -931,7 +948,16 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         initial_estimates_,
         optimized_estimates_,
         &med_grav_hint,
-        plane_arb_sigma_scale);
+        plane_arb_sigma_scale,
+        &keyframe.odom_pose_lidar);
+    pending_remove_factor_indices_.insert(
+        pending_remove_factor_indices_.end(),
+        struct_report.remove_factor_indices.begin(),
+        struct_report.remove_factor_indices.end());
+    pending_smart_factor_slots_.insert(
+        pending_smart_factor_slots_.end(),
+        struct_report.pending_smart_factor_slots.begin(),
+        struct_report.pending_smart_factor_slots.end());
 
     drainCompletedLoopBatches(nullptr);
 
@@ -1031,6 +1057,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         gravity_att_res_ema_deg_ = saved_grav_att_res_ema;
         gravity_drift_score_ = saved_grav_drift_score;
         structural_priors_ = saved_structural_priors;
+        pending_remove_factor_indices_ = saved_pending_remove_indices;
+        pending_smart_factor_slots_ = saved_pending_smart_slots;
         if(loop_constraints_.size() > saved_loop_count)
             loop_constraints_.resize(saved_loop_count);
         has_active_entry_anchor_ = saved_has_entry_anchor;
@@ -1949,9 +1977,10 @@ void PgoBackend::updateIsam()
         }
     }
     gtsam::ISAM2 isam_backup = isam_;
+    gtsam::ISAM2Result isam_res;
     try
     {
-        isam_.update(graph_, initial_estimates_);
+        isam_res = isam_.update(graph_, initial_estimates_, pending_remove_factor_indices_);
     }
     catch(...)
     {
@@ -1959,6 +1988,13 @@ void PgoBackend::updateIsam()
         graph_.resize(0);
         initial_estimates_.clear();
         throw;
+    }
+    pending_remove_factor_indices_.clear();
+    if(!pending_smart_factor_slots_.empty())
+    {
+        structural_priors_.bindNewIsamFactorIndices(
+            isam_res.newFactorsIndices, pending_smart_factor_slots_);
+        pending_smart_factor_slots_.clear();
     }
     graph_.resize(0);
     initial_estimates_.clear();
@@ -2063,8 +2099,10 @@ void PgoBackend::writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& fac
             dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(factor) ? "prior" :
             (dynamic_cast<const gtsam::OrientedPlane3Factor*>(factor) ||
              dynamic_cast<const pgo::LocalPlane3Factor*>(factor) ||
-             dynamic_cast<const pgo::LocalPlaneAnchorFactor*>(factor)) ? "plane" :
-            dynamic_cast<const pgo::InterSegmentPlaneFactor*>(factor) ? "plane_bridge" :
+             dynamic_cast<const pgo::LocalPlaneAnchorFactor*>(factor) ||
+             dynamic_cast<const pgo::RelativePlaneFactor*>(factor)) ? "plane" :
+            (dynamic_cast<const pgo::InterSegmentPlaneFactor*>(factor) ||
+             dynamic_cast<const pgo::PlaneRegistrationFactor*>(factor)) ? "plane_bridge" :
             dynamic_cast<const pgo::CylinderSectionFactor*>(factor) ? "cylinder" : "between";
         const gtsam::Vector error = factor->unwhitenedError(values);
         const auto& keys = factor->keys();
@@ -2583,6 +2621,8 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
     loop_constraints_.clear();
     nav_augmented_ids_.clear();
     structural_priors_.resetSession();
+    pending_remove_factor_indices_.clear();
+    pending_smart_factor_slots_.clear();
     gravity_drift_streak_ = 0;
     gravity_drift_active_ = false;
     gravity_drift_latch_kfs_ = 0;

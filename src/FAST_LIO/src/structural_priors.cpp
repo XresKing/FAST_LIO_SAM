@@ -465,6 +465,19 @@ std::vector<LocalPlaneObservation> extractLocalPlanes(
             if(pointing_up && below_sensor && (rmse > 0.025 || obs.mean_intensity < 5.0))
                 obs.is_floor_candidate = true;
         }
+        PlaneCovarianceParams cov_params;
+        cov_params.sensor_range_sigma_m = config.plane_cov_range_sigma_m;
+        cov_params.sensor_bearing_sigma_rad = config.plane_cov_bearing_sigma_deg * kDeg2Rad;
+        cov_params.min_normal_sigma_rad = config.plane_normal_sigma_deg * kDeg2Rad;
+        cov_params.min_dist_sigma_m = config.plane_dist_sigma_m;
+        const PlaneCovarianceEstimate cov_est =
+            computePlaneTangentCovariance(inliers, mean2, n, cov2, 1.0, cov_params);
+        if(cov_est.valid)
+        {
+            obs.cov_tangent_lidar = cov_est.cov_tangent;
+            obs.pca_eigenvalues = cov_est.eigenvalues;
+            obs.roughness_inflate = cov_est.roughness_inflate;
+        }
         result.push_back(obs);
     }
 
@@ -871,6 +884,8 @@ void StructuralPriorManager::resetSession()
 {
     active_planes_.clear();
     cylinder_track_ = CylinderSegmentTrack{};
+    active_seg_ = ActiveSegmentBuffer{};
+    matured_segments_.clear();
     last_median_plane_norm_res_ = 0.0;
     last_median_bridge_norm_res_ = 0.0;
     last_grav_inconsistent_ratio_ = 0.0;
@@ -878,6 +893,26 @@ void StructuralPriorManager::resetSession()
     plane_res_window_.clear();
     bridge_res_window_.clear();
     recent_bridges_.clear();
+}
+
+void StructuralPriorManager::bindNewIsamFactorIndices(
+    const gtsam::FactorIndices& new_indices,
+    const std::vector<StructuralStepReport::PendingSmartFactorSlot>& slots)
+{
+    for(const auto& slot : slots)
+    {
+        if(slot.graph_index >= new_indices.size())
+            continue;
+        for(auto& tr : active_planes_)
+        {
+            if(tr.plane_id == slot.plane_id)
+            {
+                tr.in_isam = true;
+                tr.isam_factor_idx = new_indices[slot.graph_index];
+                break;
+            }
+        }
+    }
 }
 
 RollPitchSupportSummary StructuralPriorManager::currentRollPitchSupport(const std::size_t kf_id) const
@@ -1191,7 +1226,8 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
     gtsam::Values& initial_estimates,
     const gtsam::Values& optimized_estimates,
     const MeasuredGravityHint* measured_gravity,
-    const double plane_arb_sigma_scale)
+    const double plane_arb_sigma_scale,
+    const Eigen::Isometry3d* odom_pose_lidar)
 {
     StructuralStepReport report;
     const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
@@ -1212,8 +1248,18 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
         ? std::max(0.0, geometry.mu(0))
         : 0.0;
 
-    // 1. Piecewise Local Plane Landmarks (OrientedPlane3Factor)
-    if(config_.enable_plane_priors)
+    // 1. Piecewise Local Plane Constraints (legacy anchored vs M2/M3 gauge-free Schur)
+    if(config_.enable_plane_priors && config_.structural_backend_mode == "gauge_free")
+    {
+        const Eigen::Isometry3d& odom_T =
+            (odom_pose_lidar != nullptr && odom_pose_lidar->matrix().allFinite())
+                ? *odom_pose_lidar
+                : world_T_lidar;
+        report = processKeyframeGaugeFree(
+            kf_id, arc_len_m, world_T_lidar, odom_T, cloud_lidar, geometry,
+            gravity_down_lidar, isam, graph, initial_estimates, optimized_estimates, measured_gravity);
+    }
+    else if(config_.enable_plane_priors)
     {
         active_planes_.erase(
             std::remove_if(active_planes_.begin(), active_planes_.end(),
@@ -1745,6 +1791,889 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
             }
 
             // Start new cylinder segment anchored at curr_kf
+            cylinder_track_.active = true;
+            cylinder_track_.segment_id = next_cylinder_seg_id_++;
+            cylinder_track_.root_kf_id = kf_id;
+            cylinder_track_.last_kf_id = kf_id;
+            cylinder_track_.start_arc_len_m = arc_len_m;
+            cylinder_track_.radius_m = cyl_obs.radius_m;
+            cylinder_track_.root_c_lidar = cyl_obs.center_perp_lidar;
+            cylinder_track_.root_axis_lidar = cyl_obs.axis_lidar;
+            cylinder_track_.root_axis_map = (world_T_lidar.linear() * cyl_obs.axis_lidar).normalized();
+            cylinder_track_.B_perp_root = buildPerpBasis(cyl_obs.axis_lidar);
+            ++report.cylinder_segments_created;
+        }
+        else
+        {
+            cylinder_track_.active = false;
+        }
+    }
+
+    return report;
+}
+
+void StructuralPriorManager::sealOrTrimTrack(
+    PlaneLandmarkTrack& tr,
+    gtsam::NonlinearFactorGraph& graph,
+    const gtsam::Values& initial_estimates,
+    const gtsam::Values& optimized_estimates,
+    StructuralStepReport& report)
+{
+    if(!tr.in_isam || tr.smart_obs.size() < 2u || tr.pose_kf_ids.size() != tr.smart_obs.size())
+        return;
+
+    const std::size_t n = tr.smart_obs.size();
+    const std::size_t cap = static_cast<std::size_t>(std::max(3, config_.max_sealed_track_poses));
+    double info_loss = 0.0;
+
+    if(n > cap)
+    {
+        gtsam::KeyVector full_keys;
+        full_keys.reserve(n);
+        gtsam::Values track_vals;
+        bool vals_ok = true;
+        for(std::size_t j = 0; j < n; ++j)
+        {
+            const gtsam::Symbol xj('x', tr.pose_kf_ids[j]);
+            full_keys.push_back(xj);
+            Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
+            if(getCurrentPose(xj, initial_estimates, optimized_estimates, iso))
+            {
+                track_vals.insert(xj, gtsam::Pose3(gtsam::Rot3(iso.linear()), gtsam::Point3(iso.translation())));
+            }
+            else
+            {
+                vals_ok = false;
+            }
+        }
+
+        // Uniformly subsample indices including endpoints [0, ..., n-1]
+        std::vector<std::size_t> keep_idx;
+        keep_idx.reserve(cap);
+        for(std::size_t i = 0; i < cap; ++i)
+        {
+            const std::size_t idx = (i * (n - 1u)) / (cap - 1u);
+            if(keep_idx.empty() || keep_idx.back() != idx)
+                keep_idx.push_back(idx);
+        }
+
+        gtsam::KeyVector kept_keys;
+        std::vector<SmartPlaneObs> kept_obs;
+        kept_keys.reserve(keep_idx.size());
+        kept_obs.reserve(keep_idx.size());
+        for(const std::size_t idx : keep_idx)
+        {
+            kept_keys.push_back(full_keys[idx]);
+            kept_obs.push_back(tr.smart_obs[idx]);
+        }
+
+        SmartPlaneTrackFactor full_fac(full_keys, tr.smart_obs);
+        SmartPlaneTrackFactor kept_fac(kept_keys, kept_obs);
+        if(vals_ok)
+        {
+            const double tr_full = full_fac.schurInformationTrace(track_vals);
+            const double tr_kept = kept_fac.schurInformationTrace(track_vals);
+            if(tr_full > 1e-9)
+                info_loss = std::clamp(1.0 - tr_kept / tr_full, 0.0, 1.0);
+        }
+
+        report.remove_factor_indices.push_back(tr.isam_factor_idx);
+        graph.add(kept_fac);
+    }
+
+    report.last_marg_info_loss = info_loss;
+    marg_info_loss_sum_ += info_loss;
+    ++marg_info_loss_cnt_;
+    ++report.plane_tracks_sealed;
+}
+
+SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const ActiveSegmentBuffer& buf)
+{
+    SegmentConstellation out;
+    if(buf.frames.size() < 3u)
+        return out;
+
+    const std::size_t mid = buf.frames.size() / 2u;
+    const SegmentFrameObs& anchor = buf.frames[mid];
+    out.segment_id = next_segment_id_++;
+    out.anchor_kf_id = anchor.kf_id;
+    out.last_kf_id = buf.frames.back().kf_id;
+    out.start_arc_len_m = buf.start_arc_len_m;
+    out.end_arc_len_m = buf.end_arc_len_m;
+    out.anchor_odom_pose = anchor.odom_pose;
+
+    struct SegCluster
+    {
+        bool is_floor = false;
+        Eigen::Vector3d normal_sum = Eigen::Vector3d::Zero();
+        Eigen::Vector3d centroid_sum = Eigen::Vector3d::Zero();
+        std::vector<gtsam::OrientedPlane3> planes_A;
+        std::vector<Eigen::Matrix3d> covs_A;
+    };
+
+    std::vector<SegCluster> clusters;
+    const double min_dot = std::cos(10.0 * kDeg2Rad);
+    const gtsam::Pose3 pose_A(gtsam::Rot3(anchor.odom_pose.linear()), gtsam::Point3(anchor.odom_pose.translation()));
+
+    for(const auto& f : buf.frames)
+    {
+        const Eigen::Isometry3d A_T_k_iso = anchor.odom_pose.inverse() * f.odom_pose;
+        const gtsam::Pose3 pose_k(gtsam::Rot3(f.odom_pose.linear()), gtsam::Point3(f.odom_pose.translation()));
+        const gtsam::Pose3 k_T_A = pose_k.between(pose_A);
+        const double baseline = A_T_k_iso.translation().norm();
+
+        // Short-baseline odometry uncertainty (rad^2, m^2)
+        Matrix6 odom_cov_kA = Matrix6::Zero();
+        const double rot_var = std::pow(0.005 * baseline + 0.002, 2.0);
+        const double trn_var = std::pow(0.015 * baseline + 0.005, 2.0);
+        odom_cov_kA.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * rot_var;
+        odom_cov_kA.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * trn_var;
+
+        for(const auto& obs : f.planes)
+        {
+            const gtsam::OrientedPlane3 p_k(obs.abcd());
+            gtsam::Matrix33 H_pk = gtsam::Matrix33::Identity();
+            gtsam::Matrix36 H_T = gtsam::Matrix36::Zero();
+            const gtsam::OrientedPlane3 p_A = p_k.transform(k_T_A, &H_pk, &H_T);
+            const Eigen::Vector3d n_A = p_A.normal().unitVector();
+            const Eigen::Vector3d c_A = A_T_k_iso * obs.centroid_lidar;
+
+            gtsam::Matrix33 err_H_meas_k = gtsam::Matrix33::Identity();
+            gtsam::Matrix33 err_H_meas_A = gtsam::Matrix33::Identity();
+            (void)p_k.errorVector(p_k, boost::none, err_H_meas_k);
+            (void)p_A.errorVector(p_A, boost::none, err_H_meas_A);
+            const Eigen::Matrix3d k_err_to_ret = (std::abs(err_H_meas_k.determinant()) > 1e-12)
+                ? Eigen::Matrix3d(err_H_meas_k.inverse())
+                : Eigen::Matrix3d::Identity();
+            const Eigen::Matrix3d J_pk = err_H_meas_A * H_pk * k_err_to_ret;
+            const Eigen::Matrix<double, 3, 6> J_T = err_H_meas_A * H_T;
+
+            const Eigen::Matrix3d cov_k = scalePlaneTangentCovariance(
+                obs.cov_tangent_lidar, obs.normal_lidar, obs.centroid_lidar, f.mu_scale, f.mu_scale);
+            Eigen::Matrix3d cov_A = J_pk * cov_k * J_pk.transpose() + J_T * odom_cov_kA * J_T.transpose();
+            cov_A = 0.5 * (cov_A + cov_A.transpose());
+
+            int matched_idx = -1;
+            double best_err = 0.25;
+            for(std::size_t ci = 0; ci < clusters.size(); ++ci)
+            {
+                auto& cl = clusters[ci];
+                if(cl.is_floor != obs.is_floor_candidate)
+                    continue;
+                const Eigen::Vector3d avg_n = cl.normal_sum.normalized();
+                const Eigen::Vector3d avg_c = cl.centroid_sum / static_cast<double>(cl.planes_A.size());
+                if(n_A.dot(avg_n) < min_dot)
+                    continue;
+                const double dist = std::abs(avg_n.dot(c_A - avg_c));
+                if(dist < best_err)
+                {
+                    best_err = dist;
+                    matched_idx = static_cast<int>(ci);
+                }
+            }
+
+            if(matched_idx >= 0)
+            {
+                auto& cl = clusters[static_cast<std::size_t>(matched_idx)];
+                cl.normal_sum += n_A;
+                cl.centroid_sum += c_A;
+                cl.planes_A.push_back(p_A);
+                cl.covs_A.push_back(cov_A);
+            }
+            else
+            {
+                SegCluster cl;
+                cl.is_floor = obs.is_floor_candidate;
+                cl.normal_sum = n_A;
+                cl.centroid_sum = c_A;
+                cl.planes_A.push_back(p_A);
+                cl.covs_A.push_back(cov_A);
+                clusters.push_back(std::move(cl));
+            }
+        }
+    }
+
+    for(const auto& cl : clusters)
+    {
+        if(cl.planes_A.size() < 2u || out.planes.size() >= 8u)
+            continue;
+
+        // Tangent-space Gauss-Newton precision fusion inside segment frame A
+        gtsam::OrientedPlane3 p_fused = cl.planes_A.front();
+        Eigen::Matrix3d info_sum = Eigen::Matrix3d::Zero();
+        std::vector<Eigen::Matrix3d> infos(cl.planes_A.size());
+        for(std::size_t i = 0; i < cl.planes_A.size(); ++i)
+        {
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(0.5 * (cl.covs_A[i] + cl.covs_A[i].transpose()));
+            Eigen::Matrix3d inf = Eigen::Matrix3d::Identity() * 100.0;
+            if(eig.info() == Eigen::Success)
+            {
+                Eigen::Vector3d inv_v;
+                for(int k = 0; k < 3; ++k)
+                    inv_v(k) = 1.0 / std::max(1e-8, eig.eigenvalues()(k));
+                inf = eig.eigenvectors() * inv_v.asDiagonal() * eig.eigenvectors().transpose();
+            }
+            infos[i] = 0.5 * (inf + inf.transpose());
+        }
+
+        for(int it = 0; it < 3; ++it)
+        {
+            Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+            Eigen::Vector3d g = Eigen::Vector3d::Zero();
+            info_sum.setZero();
+            for(std::size_t i = 0; i < cl.planes_A.size(); ++i)
+            {
+                gtsam::Matrix33 H_err = gtsam::Matrix33::Identity();
+                const gtsam::Vector3 e = p_fused.errorVector(cl.planes_A[i], H_err);
+                const Eigen::Matrix3d om = infos[i];
+                H.noalias() += H_err.transpose() * om * H_err;
+                g.noalias() += H_err.transpose() * om * e;
+                info_sum.noalias() += H_err.transpose() * om * H_err;
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eh(0.5 * (H + H.transpose()));
+            if(eh.info() != Eigen::Success || eh.eigenvalues().minCoeff() <= 1e-8)
+                break;
+            const Eigen::Vector3d dp = -(eh.eigenvectors() * eh.eigenvalues().cwiseInverse().asDiagonal() *
+                                         eh.eigenvectors().transpose()) * g;
+            if(!dp.allFinite() || dp.norm() < 1e-8)
+                break;
+            p_fused = p_fused.retract(dp);
+        }
+
+        // Adjacent lidar frames overlap spatially -> temper naive info summation by sqrt(K) factor
+        // (equivalently multiply fused covariance by sqrt(K)) to avoid overconfident segment features.
+        const double overlap_factor = std::sqrt(static_cast<double>(cl.planes_A.size()));
+        Eigen::Matrix3d fused_cov = cl.covs_A.front();
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> einf(0.5 * (info_sum + info_sum.transpose()));
+        if(einf.info() == Eigen::Success && einf.eigenvalues().minCoeff() > 1e-8)
+        {
+            const Eigen::Matrix3d cov_retract = overlap_factor *
+                (einf.eigenvectors() * einf.eigenvalues().cwiseInverse().asDiagonal() *
+                 einf.eigenvectors().transpose());
+            gtsam::Matrix33 err_H_meas_f = gtsam::Matrix33::Identity();
+            (void)p_fused.errorVector(p_fused, boost::none, err_H_meas_f);
+            fused_cov = err_H_meas_f * cov_retract * err_H_meas_f.transpose();
+        }
+        fused_cov = 0.5 * (fused_cov + fused_cov.transpose());
+
+        SegmentPlaneFeature feat;
+        feat.plane_seg = p_fused;
+        feat.centroid_seg = cl.centroid_sum / static_cast<double>(cl.planes_A.size());
+        feat.cov_tangent = fused_cov;
+        feat.obs_count = static_cast<int>(cl.planes_A.size());
+        feat.is_floor_candidate = cl.is_floor;
+        out.planes.push_back(feat);
+    }
+
+    return out;
+}
+
+StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
+    const std::size_t kf_id,
+    const double arc_len_m,
+    const Eigen::Isometry3d& world_T_lidar,
+    const Eigen::Isometry3d& odom_T_lidar,
+    const pcl::PointCloud<pcl::PointXYZINormal>::ConstPtr& cloud_lidar,
+    const GeometrySnapshot& geometry,
+    const Eigen::Vector3d* gravity_down_lidar,
+    const gtsam::ISAM2& isam,
+    gtsam::NonlinearFactorGraph& graph,
+    gtsam::Values& initial_estimates,
+    const gtsam::Values& optimized_estimates,
+    const MeasuredGravityHint* measured_gravity)
+{
+    StructuralStepReport report;
+    const gtsam::Symbol curr_sym('x', kf_id);
+    const double min_mu = (geometry.mu_valid && geometry.mu.allFinite())
+        ? std::max(0.0, geometry.mu(0))
+        : 0.0;
+
+    // 1. Bounded active track expiry & Module F sealing (with 1-pose intra-segment seam continuation)
+    const std::size_t max_obs = static_cast<std::size_t>(std::max(3, config_.max_obs_per_track));
+    for(auto it = active_planes_.begin(); it != active_planes_.end();)
+    {
+        const bool gap_expired = (kf_id > it->last_kf_id) &&
+            (static_cast<int>(kf_id - it->last_kf_id) > config_.plane_max_gap_keyframes);
+        const bool obs_capped = (it->smart_obs.size() >= max_obs);
+        if(gap_expired)
+        {
+            sealOrTrimTrack(*it, graph, initial_estimates, optimized_estimates, report);
+            it = active_planes_.erase(it);
+        }
+        else if(obs_capped)
+        {
+            const bool within_seg = (arc_len_m - it->start_arc_len_m) <= config_.plane_max_segment_arc_m;
+            if(within_seg && !it->pose_kf_ids.empty() && !it->smart_obs.empty())
+            {
+                it->smart_obs.back().cov_tangent *= 2.0;
+                const std::size_t carry_kf = it->pose_kf_ids.back();
+                const SmartPlaneObs carry_obs = it->smart_obs.back();
+                sealOrTrimTrack(*it, graph, initial_estimates, optimized_estimates, report);
+                it->plane_id = next_plane_id_++;
+                it->anchor_kf_id = carry_kf;
+                it->in_isam = false;
+                it->isam_factor_idx = 0;
+                it->initialized_in_graph = false;
+                it->pose_kf_ids.assign(1u, carry_kf);
+                it->smart_obs.assign(1u, carry_obs);
+                ++it;
+            }
+            else
+            {
+                sealOrTrimTrack(*it, graph, initial_estimates, optimized_estimates, report);
+                it = active_planes_.erase(it);
+            }
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    const bool mu_admits_plane = !geometry.mu_valid || config_.plane_mu_hard_cutoff <= 0.0 ||
+        min_mu <= config_.plane_mu_hard_cutoff;
+    if(mu_admits_plane)
+    {
+        const auto planes = extractLocalPlanes(*cloud_lidar, config_, gravity_down_lidar);
+        report.planes_extracted = static_cast<int>(planes.size());
+
+        const double mu_scale = geometry.mu_valid
+            ? std::min(4.0, std::sqrt(1.0 + min_mu / std::max(1e-6, config_.plane_mu_thresh)))
+            : 1.0;
+
+        // Buffer observations for M3 multi-plane segment registration (resetting cleanly across gaps)
+        if(config_.enable_inter_segment_plane_bridge && !planes.empty())
+        {
+            if(active_seg_.active)
+            {
+                const bool seg_kf_gap = (kf_id > active_seg_.last_kf_id) &&
+                    (static_cast<int>(kf_id - active_seg_.last_kf_id) > config_.plane_max_gap_keyframes);
+                const bool seg_arc_gap =
+                    (arc_len_m - active_seg_.end_arc_len_m) > 0.5 * std::max(2.0, config_.plane_max_segment_arc_m);
+                if(seg_kf_gap || seg_arc_gap)
+                {
+                    active_seg_ = ActiveSegmentBuffer{};
+                }
+            }
+            if(!active_seg_.active)
+            {
+                active_seg_.active = true;
+                active_seg_.start_arc_len_m = arc_len_m;
+            }
+            active_seg_.end_arc_len_m = arc_len_m;
+            active_seg_.last_kf_id = kf_id;
+            active_seg_.frames.push_back(SegmentFrameObs{kf_id, arc_len_m, odom_T_lidar, planes, mu_scale});
+        }
+
+        const double max_ang_cos = std::cos(config_.plane_max_angle_deg * kDeg2Rad);
+        std::size_t existing_tracks = active_planes_.size();
+        std::vector<std::uint8_t> track_used(existing_tracks, 0u);
+        std::vector<double> step_norm_residuals;
+
+        const bool have_meas_grav = config_.enable_plane_gravity_invariance &&
+            measured_gravity != nullptr && measured_gravity->valid &&
+            measured_gravity->down_lidar.allFinite() &&
+            measured_gravity->down_lidar.norm() > 1e-6;
+        const Eigen::Vector3d g_meas_dir = have_meas_grav
+            ? measured_gravity->down_lidar.normalized()
+            : Eigen::Vector3d::UnitZ();
+        const double g_meas_sigma = have_meas_grav
+            ? std::max(0.0, measured_gravity->sigma_rad)
+            : 0.0;
+
+        for(const auto& obs : planes)
+        {
+            const gtsam::OrientedPlane3 pred_world =
+                localPlaneToWorld(world_T_lidar, obs.normal_lidar, obs.d_lidar);
+            const Eigen::Vector3d n_w = pred_world.normal().unitVector();
+            const double d_w = pred_world.distance();
+            const Eigen::Vector3d c_w = world_T_lidar * obs.centroid_lidar;
+            const double floor_scale = obs.is_floor_candidate ? config_.plane_floor_sigma_scale : 1.0;
+            const Eigen::Vector3d n_obs_dir = obs.normal_lidar.normalized();
+
+            int best_idx = -1;
+            double best_d_err = config_.plane_max_dist_m;
+            for(std::size_t ti = 0; ti < existing_tracks; ++ti)
+            {
+                if(track_used[ti] != 0u)
+                    continue;
+                const PlaneLandmarkTrack& tr = active_planes_[ti];
+                if((arc_len_m - tr.start_arc_len_m) > config_.plane_max_segment_arc_m)
+                    continue;
+                if(tr.is_floor_candidate != obs.is_floor_candidate)
+                    continue;
+
+                Eigen::Vector3d ref_n = tr.normal_map;
+                double ref_d = tr.d_map;
+                if(!tr.pose_kf_ids.empty() && !tr.smart_obs.empty())
+                {
+                    const gtsam::Symbol a_sym('x', tr.pose_kf_ids.front());
+                    Eigen::Isometry3d w_T_a = Eigen::Isometry3d::Identity();
+                    if(getCurrentPose(a_sym, initial_estimates, optimized_estimates, w_T_a))
+                    {
+                        const gtsam::OrientedPlane3 wp = localPlaneToWorld(
+                            w_T_a,
+                            tr.smart_obs.front().measured_plane.normal().unitVector(),
+                            tr.smart_obs.front().measured_plane.distance());
+                        ref_n = wp.normal().unitVector();
+                        ref_d = wp.distance();
+                    }
+                }
+
+                // Split tracks smoothly when tunnel wall curves past max angle relative to track start
+                const double dot_init = std::clamp(n_w.dot(tr.init_normal_map), -1.0, 1.0);
+                const double dot = std::clamp(n_w.dot(ref_n), -1.0, 1.0);
+                const double d_err = config_.plane_use_centroid_dist_matching
+                    ? std::abs(ref_n.dot(c_w) + ref_d)
+                    : std::abs(d_w - ref_d);
+                if(dot_init >= max_ang_cos && dot >= max_ang_cos && d_err < best_d_err)
+                {
+                    best_d_err = d_err;
+                    best_idx = static_cast<int>(ti);
+                }
+            }
+
+            if(best_idx >= 0)
+            {
+                track_used[static_cast<std::size_t>(best_idx)] = 1u;
+                PlaneLandmarkTrack& tr = active_planes_[static_cast<std::size_t>(best_idx)];
+                tr.last_kf_id = kf_id;
+                tr.last_arc_len_m = arc_len_m;
+
+                double grav_inv_scale = 1.0;
+                if(have_meas_grav)
+                {
+                    const double theta_k = std::acos(std::clamp(n_obs_dir.dot(g_meas_dir), -1.0, 1.0));
+                    if(!tr.has_anchor_grav_angle)
+                    {
+                        tr.has_anchor_grav_angle = true;
+                        tr.anchor_grav_angle_rad = theta_k;
+                        tr.anchor_grav_sigma_rad = g_meas_sigma;
+                    }
+                    else
+                    {
+                        const double delta_theta = std::abs(theta_k - tr.anchor_grav_angle_rad);
+                        const double base_sigma_rad =
+                            std::max(0.0, config_.plane_gravity_base_sigma_deg) * kDeg2Rad;
+                        const double envelope = std::sqrt(
+                            tr.anchor_grav_sigma_rad * tr.anchor_grav_sigma_rad +
+                            g_meas_sigma * g_meas_sigma +
+                            base_sigma_rad * base_sigma_rad);
+                        const double scale_rad =
+                            std::max(1e-3, config_.plane_gravity_scale_deg * kDeg2Rad);
+                        const double excess = std::max(0.0, delta_theta - envelope) / scale_rad;
+                        const double max_inf = std::max(1.0, config_.plane_gravity_max_inflate);
+                        grav_inv_scale = std::min(max_inf, std::sqrt(1.0 + excess * excess));
+                        ++report.plane_grav_inv_checks;
+                        ++total_plane_grav_inv_checks_;
+                        report.plane_max_delta_theta_g_deg =
+                            std::max(report.plane_max_delta_theta_g_deg, delta_theta / kDeg2Rad);
+                        if(grav_inv_scale > 1.001)
+                        {
+                            ++report.plane_grav_inv_inflated;
+                            ++total_plane_grav_inv_inflated_;
+                        }
+                    }
+                }
+
+                // Evaluate pre-factor residual against anchor plane using uninflated covariance
+                const double base_sn = (config_.plane_normal_sigma_deg * kDeg2Rad) * mu_scale * floor_scale;
+                const double base_sd = config_.plane_dist_sigma_m * mu_scale * floor_scale;
+                if(!tr.pose_kf_ids.empty() && !tr.smart_obs.empty())
+                {
+                    const gtsam::Symbol a_sym('x', tr.pose_kf_ids.front());
+                    Eigen::Isometry3d w_T_a = Eigen::Isometry3d::Identity();
+                    if(getCurrentPose(a_sym, initial_estimates, optimized_estimates, w_T_a))
+                    {
+                        const Eigen::Isometry3d a_T_k = w_T_a.inverse() * world_T_lidar;
+                        const gtsam::Pose3 pose_a_k(gtsam::Rot3(a_T_k.linear()), gtsam::Point3(a_T_k.translation()));
+                        const gtsam::OrientedPlane3 pred_curr = tr.smart_obs.front().measured_plane.transform(pose_a_k);
+                        if(pred_curr.normal().unitVector().dot(n_obs_dir) < 0.5)
+                            continue;
+                        const gtsam::Vector3 err = pred_curr.errorVector(gtsam::OrientedPlane3(obs.abcd()));
+                        const double norm_res = std::sqrt(
+                            std::pow(err(0) / std::max(1e-4, base_sn), 2.0) +
+                            std::pow(err(1) / std::max(1e-4, base_sn), 2.0) +
+                            std::pow(err(2) / std::max(1e-4, base_sd), 2.0));
+                        step_norm_residuals.push_back(norm_res);
+                        tr.norm_res_sum += norm_res;
+                        ++tr.norm_res_count;
+                    }
+                }
+
+                const Eigen::Matrix3d scaled_cov = scalePlaneTangentCovariance(
+                    obs.cov_tangent_lidar,
+                    obs.normal_lidar,
+                    obs.centroid_lidar,
+                    mu_scale * floor_scale * grav_inv_scale,
+                    mu_scale * floor_scale);
+                tr.smart_obs.push_back(SmartPlaneObs{
+                    gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
+                tr.pose_kf_ids.push_back(kf_id);
+
+                const std::size_t min_obs = static_cast<std::size_t>(std::max(2, config_.plane_min_track_obs));
+                if(tr.smart_obs.size() >= min_obs)
+                {
+                    gtsam::KeyVector pose_keys;
+                    pose_keys.reserve(tr.pose_kf_ids.size());
+                    bool all_poses_ok = true;
+                    for(const std::size_t pkf : tr.pose_kf_ids)
+                    {
+                        const gtsam::Symbol psym('x', pkf);
+                        if(!isPoseAvailable(psym, isam, initial_estimates, optimized_estimates))
+                        {
+                            all_poses_ok = false;
+                            break;
+                        }
+                        pose_keys.push_back(psym);
+                    }
+                    if(all_poses_ok && pose_keys.size() >= 2u)
+                    {
+                        if(tr.in_isam)
+                        {
+                            report.remove_factor_indices.push_back(tr.isam_factor_idx);
+                        }
+                        else
+                        {
+                            tr.initialized_in_graph = true;
+                            ++report.plane_landmarks_created;
+                        }
+                        graph.add(SmartPlaneTrackFactor(pose_keys, tr.smart_obs));
+                        report.pending_smart_factor_slots.push_back(
+                            StructuralStepReport::PendingSmartFactorSlot{tr.plane_id, graph.size() - 1u});
+                        ++report.plane_factors_added;
+                        ++total_plane_factors_;
+                    }
+                }
+            }
+            else
+            {
+                // Enforce active track cap before inserting a new track, evicting only an unmodified track
+                const std::size_t max_active = static_cast<std::size_t>(std::max(4, config_.max_active_plane_tracks));
+                if(active_planes_.size() >= max_active)
+                {
+                    for(std::size_t ei = 0; ei < active_planes_.size(); ++ei)
+                    {
+                        const bool modified_this_step = (ei < track_used.size() && track_used[ei] != 0u);
+                        const bool created_this_step = (active_planes_[ei].anchor_kf_id == kf_id);
+                        if(!modified_this_step && !created_this_step)
+                        {
+                            sealOrTrimTrack(active_planes_[ei], graph, initial_estimates, optimized_estimates, report);
+                            active_planes_.erase(active_planes_.begin() + static_cast<std::ptrdiff_t>(ei));
+                            if(ei < track_used.size())
+                            {
+                                track_used.erase(track_used.begin() + static_cast<std::ptrdiff_t>(ei));
+                                existing_tracks = track_used.size();
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                PlaneLandmarkTrack tr;
+                tr.plane_id = next_plane_id_++;
+                tr.anchor_kf_id = kf_id;
+                tr.initialized_in_graph = false;
+                tr.init_normal_map = n_w;
+                tr.normal_map = n_w;
+                tr.d_map = d_w;
+                tr.start_arc_len_m = arc_len_m;
+                tr.last_arc_len_m = arc_len_m;
+                tr.last_kf_id = kf_id;
+                tr.is_floor_candidate = obs.is_floor_candidate;
+                tr.anchor_centroid_lidar = obs.centroid_lidar;
+                if(have_meas_grav)
+                {
+                    tr.has_anchor_grav_angle = true;
+                    tr.anchor_grav_angle_rad = std::acos(std::clamp(n_obs_dir.dot(g_meas_dir), -1.0, 1.0));
+                    tr.anchor_grav_sigma_rad = g_meas_sigma;
+                }
+                if(!matured_segments_.empty() && matured_segments_.back().inherited_chain_span_m > 0.0 &&
+                   (arc_len_m - matured_segments_.back().end_arc_len_m) <= config_.plane_max_segment_arc_m)
+                {
+                    tr.has_parent_bridge = true;
+                    tr.inherited_chain_span_m = matured_segments_.back().inherited_chain_span_m;
+                }
+                const Eigen::Matrix3d scaled_cov = scalePlaneTangentCovariance(
+                    obs.cov_tangent_lidar,
+                    obs.normal_lidar,
+                    obs.centroid_lidar,
+                    mu_scale * floor_scale,
+                    mu_scale * floor_scale);
+                tr.smart_obs.push_back(SmartPlaneObs{
+                    gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
+                tr.pose_kf_ids.push_back(kf_id);
+                active_planes_.push_back(std::move(tr));
+            }
+        }
+
+        max_active_tracks_observed_ = std::max(max_active_tracks_observed_, active_planes_.size());
+
+        const double step_grav_inc_ratio = (report.plane_grav_inv_checks > 0)
+            ? (static_cast<double>(report.plane_grav_inv_inflated) /
+               static_cast<double>(report.plane_grav_inv_checks))
+            : 0.0;
+        if(!step_norm_residuals.empty())
+        {
+            const double med = computeMedian(std::move(step_norm_residuals));
+            last_median_plane_norm_res_ = med;
+            last_grav_inconsistent_ratio_ = step_grav_inc_ratio;
+            last_has_residual_stats_ = true;
+            report.median_plane_norm_res = med;
+            plane_res_window_.push_back(FrameResidualEntry{kf_id, med, step_grav_inc_ratio});
+        }
+
+        // 2. Module B / M3: Independent Multi-Plane Segment Registration + Partial-Rank Factor
+        if(config_.enable_inter_segment_plane_bridge && active_seg_.active)
+        {
+            const bool arc_ready = (active_seg_.end_arc_len_m - active_seg_.start_arc_len_m) >=
+                config_.plane_max_segment_arc_m;
+            if(arc_ready && active_seg_.frames.size() >= 3u)
+            {
+                SegmentConstellation seg_b = finalizeSegmentConstellation(active_seg_);
+                if(!seg_b.planes.empty())
+                {
+                    const gtsam::Symbol xb_sym('x', seg_b.anchor_kf_id);
+                    const bool xb_ok = isPoseAvailable(xb_sym, isam, initial_estimates, optimized_estimates);
+                    Eigen::Isometry3d w_T_b_est = Eigen::Isometry3d::Identity();
+                    const bool have_xb_est = xb_ok &&
+                        getCurrentPose(xb_sym, initial_estimates, optimized_estimates, w_T_b_est);
+
+                    if(xb_ok && have_xb_est && !matured_segments_.empty())
+                    {
+                        PlaneRegistrationConfig reg_cfg;
+                        reg_cfg.length_scale_m = config_.reg_length_scale_m;
+                        reg_cfg.min_norm_eigenvalue = config_.reg_min_norm_eigenvalue;
+                        reg_cfg.max_match_angle_deg = config_.reg_max_match_angle_deg;
+                        reg_cfg.max_match_centroid_dist_m = config_.reg_max_match_dist_m;
+                        reg_cfg.safety_cauchy_c =
+                            (std::isfinite(config_.plane_bridge_dcs_c) && config_.plane_bridge_dcs_c > 0.0)
+                                ? config_.plane_bridge_dcs_c
+                                : 0.0;
+
+                        const double max_seg_gap = 1.5 * std::max(2.0, config_.plane_max_segment_arc_m);
+                        for(auto seg_it = matured_segments_.rbegin(); seg_it != matured_segments_.rend(); ++seg_it)
+                        {
+                            const SegmentConstellation& seg_a = *seg_it;
+                            if(seg_a.anchor_kf_id == seg_b.anchor_kf_id)
+                                continue;
+                            if((seg_b.start_arc_len_m - seg_a.end_arc_len_m) > max_seg_gap)
+                                continue;
+                            const gtsam::Symbol xa_sym('x', seg_a.anchor_kf_id);
+                            Eigen::Isometry3d w_T_a_est = Eigen::Isometry3d::Identity();
+                            if(!isPoseAvailable(xa_sym, isam, initial_estimates, optimized_estimates) ||
+                               !getCurrentPose(xa_sym, initial_estimates, optimized_estimates, w_T_a_est))
+                            {
+                                continue;
+                            }
+
+                            const Eigen::Isometry3d odom_rel =
+                                seg_a.anchor_odom_pose.inverse() * seg_b.anchor_odom_pose;
+                            const Eigen::Isometry3d graph_rel = w_T_a_est.inverse() * w_T_b_est;
+                            const gtsam::Pose3 seed_odom(
+                                gtsam::Rot3(odom_rel.linear()), gtsam::Point3(odom_rel.translation()));
+                            const gtsam::Pose3 seed_graph(
+                                gtsam::Rot3(graph_rel.linear()), gtsam::Point3(graph_rel.translation()));
+
+                            const double arc_span = std::max(1.0, seg_b.start_arc_len_m - seg_a.start_arc_len_m);
+                            Matrix6 seed_cov = Matrix6::Zero();
+                            const double seed_rot_sig = std::clamp(0.015 * std::sqrt(arc_span), 0.03, 0.20);
+                            const double seed_trn_sig = std::clamp(0.08 * std::sqrt(arc_span), 0.15, 0.80);
+                            seed_cov.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (seed_rot_sig * seed_rot_sig);
+                            seed_cov.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * (seed_trn_sig * seed_trn_sig);
+
+                            ++report.reg_attempted;
+                            ++total_reg_attempted_;
+                            PlaneRegistrationResult best_reg = registerPlaneConstellations(
+                                seg_a, seg_b, seed_odom, seed_cov, reg_cfg);
+
+                            const gtsam::Pose3 seed_diff = seed_odom.between(seed_graph);
+                            const double diff_ang_deg =
+                                Eigen::AngleAxisd(seed_diff.rotation().matrix()).angle() / kDeg2Rad;
+                            const double diff_trn_m = seed_diff.translation().norm();
+                            if(diff_ang_deg > 1.5 || diff_trn_m > 0.20)
+                            {
+                                const PlaneRegistrationResult graph_reg = registerPlaneConstellations(
+                                    seg_a, seg_b, seed_graph, seed_cov, reg_cfg);
+                                if(graph_reg.success &&
+                                   (!best_reg.success ||
+                                    graph_reg.inlier_pairs > best_reg.inlier_pairs ||
+                                    (graph_reg.inlier_pairs == best_reg.inlier_pairs &&
+                                     graph_reg.post_fit_chi2 / std::max(1, graph_reg.dof) <
+                                     best_reg.post_fit_chi2 / std::max(1, best_reg.dof))))
+                                {
+                                    best_reg = graph_reg;
+                                }
+                            }
+
+                            if(best_reg.success && best_reg.rank > 0)
+                            {
+                                graph.add(PlaneRegistrationFactor(
+                                    xa_sym, xb_sym,
+                                    best_reg.T_AB, best_reg.W_r, best_reg.precisions_r,
+                                    reg_cfg.safety_cauchy_c));
+                                ++report.reg_accepted;
+                                ++report.plane_bridges_added;
+                                report.last_reg_rank = best_reg.rank;
+                                ++total_reg_accepted_;
+                                ++total_plane_bridges_;
+                                const std::size_t r_bin = static_cast<std::size_t>(std::clamp(best_reg.rank, 1, 6));
+                                ++reg_rank_hist_[r_bin];
+
+                                const double chi_dof = std::sqrt(
+                                    best_reg.post_fit_chi2 / static_cast<double>(std::max(1, best_reg.dof)));
+                                last_median_bridge_norm_res_ = chi_dof;
+                                report.median_bridge_norm_res = chi_dof;
+                                bridge_res_window_.push_back(BridgeResidualEntry{kf_id, chi_dof});
+                                while(bridge_res_window_.size() > 64u)
+                                    bridge_res_window_.pop_front();
+
+                                // Propagate collinear multi-segment chain span for S8 roll/pitch arbitration
+                                const Eigen::Matrix3d R_root_a = seg_a.has_chain_root
+                                    ? seg_a.root_R_seg
+                                    : Eigen::Matrix3d::Identity();
+                                const Eigen::Matrix3d R_root_b = R_root_a * best_reg.T_AB.rotation().matrix();
+                                const double chain_ang_deg = Eigen::AngleAxisd(R_root_b).angle() / kDeg2Rad;
+                                const bool chain_ok = (best_reg.rank >= 3) && (chi_dof <= 0.75) &&
+                                    (config_.plane_bridge_max_chain_angle_deg <= 0.0 ||
+                                     chain_ang_deg <= config_.plane_bridge_max_chain_angle_deg);
+                                seg_b.has_chain_root = true;
+                                if(chain_ok)
+                                {
+                                    seg_b.root_R_seg = R_root_b;
+                                    seg_b.inherited_chain_span_m =
+                                        seg_a.inherited_chain_span_m +
+                                        std::max(0.0, seg_a.end_arc_len_m - seg_a.start_arc_len_m);
+                                    for(auto& tr : active_planes_)
+                                    {
+                                        tr.has_parent_bridge = true;
+                                        tr.inherited_chain_span_m =
+                                            std::max(tr.inherited_chain_span_m, seg_b.inherited_chain_span_m);
+                                    }
+                                }
+                                else
+                                {
+                                    seg_b.root_R_seg = Eigen::Matrix3d::Identity();
+                                    seg_b.inherited_chain_span_m = 0.0;
+                                }
+                                break;
+                            }
+                            else
+                            {
+                                if(best_reg.reject_reason == "post_fit_chi2_exceeded")
+                                {
+                                    ++report.reg_rejected_chi2;
+                                    ++total_reg_rejected_chi2_;
+                                }
+                                else if(best_reg.reject_reason == "zero_rank" ||
+                                        best_reg.reject_reason == "insufficient_matches" ||
+                                        best_reg.reject_reason == "insufficient_inliers" ||
+                                        best_reg.reject_reason == "zero_redundancy")
+                                {
+                                    ++report.reg_rejected_low_rank;
+                                    ++total_reg_rejected_low_rank_;
+                                }
+                            }
+                        }
+                    }
+                    matured_segments_.push_back(std::move(seg_b));
+                    while(matured_segments_.size() > 4u)
+                        matured_segments_.erase(matured_segments_.begin());
+                }
+
+                // Roll active segment buffer cleanly using overlap seed on last frame
+                SegmentFrameObs carry = active_seg_.frames.back();
+                active_seg_ = ActiveSegmentBuffer{};
+                active_seg_.active = true;
+                active_seg_.start_arc_len_m = carry.arc_len_m;
+                active_seg_.end_arc_len_m = carry.arc_len_m;
+                active_seg_.last_kf_id = carry.kf_id;
+                active_seg_.frames.push_back(std::move(carry));
+            }
+        }
+    }
+
+    const std::size_t plane_win =
+        static_cast<std::size_t>(std::max(1, config_.plane_residual_window_frames));
+    while(!plane_res_window_.empty() && kf_id >= plane_res_window_.front().kf_id &&
+          (kf_id - plane_res_window_.front().kf_id) > plane_win)
+    {
+        plane_res_window_.pop_front();
+    }
+
+    // 3. 4-DoF Circular Pipe / Shield Tunnel Section Factor (pose-to-pose, zero landmarks)
+    if(config_.enable_cylinder_priors && geometry.valid)
+    {
+        const bool mu_admits_cyl = !geometry.mu_valid || config_.cylinder_mu_hard_cutoff <= 0.0 ||
+            min_mu <= config_.cylinder_mu_hard_cutoff;
+        Eigen::Vector3d axis_hint = (geometry.imu_T_lidar.linear().transpose() * geometry.V_t_imu.col(0));
+        if(axis_hint.norm() < 0.5)
+            axis_hint = Eigen::Vector3d::UnitX();
+        else
+            axis_hint.normalize();
+
+        CylinderSectionObservation cyl_obs;
+        if(mu_admits_cyl && detectCylinderSection(*cloud_lidar, axis_hint, config_, cyl_obs))
+        {
+            report.cylinder_detected = true;
+            if(cylinder_track_.active)
+            {
+                const gtsam::Symbol root_sym('x', cylinder_track_.root_kf_id);
+                const bool gap_ok = (kf_id > cylinder_track_.last_kf_id) &&
+                    (static_cast<int>(kf_id - cylinder_track_.last_kf_id) <= config_.cylinder_max_gap_keyframes);
+                const bool arc_ok = (arc_len_m - cylinder_track_.start_arc_len_m) <= config_.cylinder_max_segment_arc_m;
+                const bool rad_ok = std::abs(cyl_obs.radius_m - cylinder_track_.radius_m) <= config_.cylinder_radius_tol_m;
+                const bool root_ok = isPoseAvailable(root_sym, isam, initial_estimates, optimized_estimates);
+
+                Eigen::Vector3d u_curr_map = (world_T_lidar.linear() * cyl_obs.axis_lidar).normalized();
+                if(u_curr_map.dot(cylinder_track_.root_axis_map) < 0.0)
+                {
+                    cyl_obs.axis_lidar = -cyl_obs.axis_lidar;
+                    u_curr_map = -u_curr_map;
+                }
+                const double bend_sin = u_curr_map.cross(cylinder_track_.root_axis_map).norm();
+                const bool bend_ok = bend_sin <= std::sin(config_.cylinder_max_bend_deg * kDeg2Rad);
+
+                Eigen::Isometry3d root_pose_iso = Eigen::Isometry3d::Identity();
+                const bool have_poses = root_ok &&
+                    getCurrentPose(root_sym, initial_estimates, optimized_estimates, root_pose_iso);
+
+                if(gap_ok && arc_ok && rad_ok && bend_ok && have_poses)
+                {
+                    const gtsam::Pose3 p0(
+                        gtsam::Rot3(root_pose_iso.linear()), gtsam::Point3(root_pose_iso.translation()));
+                    const gtsam::Pose3 pk(
+                        gtsam::Rot3(world_T_lidar.linear()), gtsam::Point3(world_T_lidar.translation()));
+                    const double mu_scale = geometry.mu_valid
+                        ? std::min(4.0, std::sqrt(1.0 + min_mu / std::max(1e-6, config_.cylinder_mu_thresh)))
+                        : 1.0;
+                    const double s_pos = config_.cylinder_pos_sigma_m * mu_scale;
+                    const double s_dir = (config_.cylinder_dir_sigma_deg * kDeg2Rad) * mu_scale;
+                    gtsam::Vector4 sigmas(s_pos, s_pos, s_dir, s_dir);
+                    const gtsam::SharedNoiseModel gauss = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+                    const gtsam::SharedNoiseModel robust = gtsam::noiseModel::Robust::Create(
+                        gtsam::noiseModel::mEstimator::Cauchy::Create(1.5), gauss);
+
+                    CylinderSectionFactor factor(
+                        root_sym, curr_sym,
+                        cylinder_track_.root_c_lidar,
+                        cyl_obs.center_perp_lidar,
+                        cyl_obs.axis_lidar,
+                        cylinder_track_.B_perp_root,
+                        robust);
+                    const gtsam::Vector err = factor.evaluateError(p0, pk);
+                    if(err.head<2>().norm() < 0.75 && err.tail<2>().norm() < std::sin(12.0 * kDeg2Rad))
+                    {
+                        graph.add(factor);
+                        cylinder_track_.last_kf_id = kf_id;
+                        ++report.cylinder_factors_added;
+                        ++total_cylinder_factors_;
+                        return report;
+                    }
+                }
+                cylinder_track_.active = false;
+            }
+
             cylinder_track_.active = true;
             cylinder_track_.segment_id = next_cylinder_seg_id_++;
             cylinder_track_.root_kf_id = kf_id;

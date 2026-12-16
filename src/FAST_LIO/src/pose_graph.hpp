@@ -475,6 +475,8 @@ private:
     std::ofstream loop_log_, gravity_log_, residual_log_;
     std::size_t last_pose_history_batch_ = 0;
     pgo::StructuralPriorManager structural_priors_;
+    gtsam::FactorIndices pending_remove_factor_indices_;
+    std::vector<pgo::StructuralStepReport::PendingSmartFactorSlot> pending_smart_factor_slots_;
     double arc_len_m_ = 0.0;
 };
 
