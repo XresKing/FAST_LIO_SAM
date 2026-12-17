@@ -1,12 +1,19 @@
 #include "structural_priors.hpp"
 
 #include <gtsam/linear/LossFunctions.h>
+#include <gtsam/nonlinear/Marginals.h>
+#include <gtsam/slam/PriorFactor.h>
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
+#include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace pgo
 {
@@ -1948,8 +1955,10 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
             const Eigen::Matrix3d J_pk = err_H_meas_A * H_pk * k_err_to_ret;
             const Eigen::Matrix<double, 3, 6> J_T = err_H_meas_A * H_T;
 
+            const double floor_scale = obs.is_floor_candidate ? config_.plane_floor_sigma_scale : 1.0;
             const Eigen::Matrix3d cov_k = scalePlaneTangentCovariance(
-                obs.cov_tangent_lidar, obs.normal_lidar, obs.centroid_lidar, f.mu_scale, f.mu_scale);
+                obs.cov_tangent_lidar, obs.normal_lidar, obs.centroid_lidar,
+                f.mu_scale * floor_scale, f.mu_scale * floor_scale);
             Eigen::Matrix3d cov_A = J_pk * cov_k * J_pk.transpose() + J_T * odom_cov_kA * J_T.transpose();
             cov_A = 0.5 * (cov_A + cov_A.transpose());
 
@@ -2041,7 +2050,7 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
         }
 
         // Adjacent lidar frames overlap spatially -> temper naive info summation by sqrt(K) factor
-        // (equivalently multiply fused covariance by sqrt(K)) to avoid overconfident segment features.
+        // (matching SmartPlaneTrackFactor floor scaling without over-softening corridor bridges).
         const double overlap_factor = std::sqrt(static_cast<double>(cl.planes_A.size()));
         Eigen::Matrix3d fused_cov = cl.covs_A.front();
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> einf(0.5 * (info_sum + info_sum.transpose()));
@@ -2446,6 +2455,9 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                         reg_cfg.min_norm_eigenvalue = config_.reg_min_norm_eigenvalue;
                         reg_cfg.max_match_angle_deg = config_.reg_max_match_angle_deg;
                         reg_cfg.max_match_centroid_dist_m = config_.reg_max_match_dist_m;
+                        reg_cfg.min_rank = config_.reg_min_rank;
+                        reg_cfg.min_structural_gain = config_.reg_min_structural_gain;
+                        reg_cfg.prune_redundant_gain_modes = config_.reg_prune_redundant_modes;
                         reg_cfg.safety_cauchy_c =
                             (std::isfinite(config_.plane_bridge_dcs_c) && config_.plane_bridge_dcs_c > 0.0)
                                 ? config_.plane_bridge_dcs_c
@@ -2508,6 +2520,61 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
 
                             if(best_reg.success && best_reg.rank > 0)
                             {
+                                if(reg_cfg.min_structural_gain > 0.0)
+                                {
+                                    const auto t_gain0 = std::chrono::steady_clock::now();
+                                    const Matrix6 prior_rel_cov = estimateLocalRelativePosePriorCov(
+                                        isam, graph, report.remove_factor_indices,
+                                        initial_estimates, optimized_estimates,
+                                        seg_a.anchor_kf_id, seg_b.anchor_kf_id,
+                                        seed_cov, config_.reg_gain_window_pad_kfs);
+                                    const bool gain_ok = applyStructuralGainGate(best_reg, prior_rel_cov, reg_cfg);
+                                    const double gain_dt_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_gain0).count();
+
+                                    if(best_reg.reject_reason != "gain_eval_failed")
+                                    {
+                                        reg_gain_min_sum_ += best_reg.gain_min;
+                                        reg_gain_weak_sum_ += best_reg.gain_weak_prior;
+                                        ++reg_gain_eval_cnt_;
+                                        report.last_reg_gain_min = best_reg.gain_min;
+                                        report.last_reg_gain_weak = best_reg.gain_weak_prior;
+                                        report.last_reg_gain_max = best_reg.gain_max;
+                                    }
+                                    if(const char* log_env = std::getenv("FASTLIO_M35_GAIN_LOG"))
+                                    {
+                                        if(log_env[0] == '1')
+                                        {
+                                            std::cerr << "[M35_GAIN] kf_a=" << seg_a.anchor_kf_id
+                                                      << " kf_b=" << seg_b.anchor_kf_id
+                                                      << " rank=" << best_reg.rank
+                                                      << " eff_rank=" << best_reg.effective_rank
+                                                      << " inliers=" << best_reg.inlier_pairs
+                                                      << " gain_min=" << best_reg.gain_min
+                                                      << " gain_weak=" << best_reg.gain_weak_prior
+                                                      << " gain_max=" << best_reg.gain_max
+                                                      << " shannon=" << best_reg.shannon_gain
+                                                      << " ok=" << (gain_ok ? 1 : 0)
+                                                      << " reason=" << best_reg.reject_reason
+                                                      << " dt_ms=" << gain_dt_ms << '\n';
+                                        }
+                                    }
+                                    if(!gain_ok)
+                                    {
+                                        if(best_reg.reject_reason == "low_rank")
+                                        {
+                                            ++report.reg_rejected_low_rank;
+                                            ++total_reg_rejected_low_rank_;
+                                        }
+                                        else
+                                        {
+                                            ++report.reg_rejected_low_gain;
+                                            ++total_reg_rejected_low_gain_;
+                                        }
+                                        continue;
+                                    }
+                                }
+
                                 graph.add(PlaneRegistrationFactor(
                                     xa_sym, xb_sym,
                                     best_reg.T_AB, best_reg.W_r, best_reg.precisions_r,
@@ -2566,6 +2633,7 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                                     ++total_reg_rejected_chi2_;
                                 }
                                 else if(best_reg.reject_reason == "zero_rank" ||
+                                        best_reg.reject_reason == "low_rank" ||
                                         best_reg.reject_reason == "insufficient_matches" ||
                                         best_reg.reject_reason == "insufficient_inliers" ||
                                         best_reg.reject_reason == "zero_redundancy")
@@ -2693,6 +2761,191 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
     }
 
     return report;
+}
+
+Matrix6 estimateLocalRelativePosePriorCov(
+    const gtsam::ISAM2& isam,
+    const gtsam::NonlinearFactorGraph& pending_graph,
+    const std::vector<gtsam::FactorIndex>& remove_factor_indices,
+    const gtsam::Values& initial_estimates,
+    const gtsam::Values& optimized_estimates,
+    const std::size_t kf_a,
+    const std::size_t kf_b,
+    const Matrix6& fallback_cov,
+    const int window_pad_kfs)
+{
+    const gtsam::Symbol xa_sym('x', kf_a);
+    const gtsam::Symbol xb_sym('x', kf_b);
+    if(kf_a == kf_b)
+        return fallback_cov;
+
+    const std::size_t min_kf = std::min(kf_a, kf_b);
+    const std::size_t max_kf = std::max(kf_a, kf_b);
+    const std::size_t pad = static_cast<std::size_t>(std::max(4, window_pad_kfs));
+    const std::size_t kf_lo = (min_kf > pad) ? (min_kf - pad) : 0u;
+    const std::size_t kf_hi = max_kf + pad;
+
+    gtsam::Values cand_values;
+    for(std::size_t k = kf_lo; k <= kf_hi; ++k)
+    {
+        const gtsam::Symbol sym('x', k);
+        Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
+        if(getCurrentPose(sym, initial_estimates, optimized_estimates, iso))
+        {
+            cand_values.insert(sym, gtsam::Pose3(gtsam::Rot3(iso.linear()), gtsam::Point3(iso.translation())));
+        }
+        else if(isam.valueExists(sym))
+        {
+            try
+            {
+                const gtsam::Pose3 p = isam.calculateEstimate<gtsam::Pose3>(sym);
+                if(p.matrix().allFinite())
+                    cand_values.insert(sym, p);
+            }
+            catch(const std::exception&)
+            {
+            }
+        }
+    }
+    if(!cand_values.exists(xa_sym) || !cand_values.exists(xb_sym))
+        return fallback_cov;
+
+    std::unordered_set<gtsam::FactorIndex> remove_set(
+        remove_factor_indices.begin(), remove_factor_indices.end());
+
+    std::vector<gtsam::NonlinearFactor::shared_ptr> cand_factors;
+    std::unordered_map<gtsam::Key, std::vector<gtsam::Key>> adj;
+    auto consider_factor = [&](const gtsam::NonlinearFactor::shared_ptr& fac) {
+        if(!fac || fac->keys().empty())
+            return;
+        for(const gtsam::Key k : fac->keys())
+        {
+            if(!cand_values.exists(k))
+                return;
+        }
+        cand_factors.push_back(fac);
+        const auto& keys = fac->keys();
+        for(std::size_t i = 0; i + 1u < keys.size(); ++i)
+        {
+            const gtsam::Key k0 = keys[0];
+            const gtsam::Key ki = keys[i + 1u];
+            adj[k0].push_back(ki);
+            adj[ki].push_back(k0);
+        }
+    };
+
+    const gtsam::NonlinearFactorGraph& isam_factors = isam.getFactorsUnsafe();
+    for(std::size_t idx = 0; idx < isam_factors.size(); ++idx)
+    {
+        if(remove_set.count(idx) != 0u)
+            continue;
+        consider_factor(isam_factors[idx]);
+    }
+    for(const auto& fac : pending_graph)
+        consider_factor(fac);
+
+    std::unordered_set<gtsam::Key> comp_keys;
+    std::queue<gtsam::Key> bfs;
+    comp_keys.insert(xa_sym);
+    bfs.push(xa_sym);
+    while(!bfs.empty())
+    {
+        const gtsam::Key u = bfs.front();
+        bfs.pop();
+        auto it = adj.find(u);
+        if(it == adj.end())
+            continue;
+        for(const gtsam::Key v : it->second)
+        {
+            if(comp_keys.insert(v).second)
+                bfs.push(v);
+        }
+    }
+    if(comp_keys.count(xb_sym) == 0u)
+        return fallback_cov;
+
+    gtsam::NonlinearFactorGraph local_graph;
+    bool has_pose3_prior = false;
+    for(const auto& fac : cand_factors)
+    {
+        bool all_in_comp = true;
+        for(const gtsam::Key k : fac->keys())
+        {
+            if(comp_keys.count(k) == 0u)
+            {
+                all_in_comp = false;
+                break;
+            }
+        }
+        if(!all_in_comp)
+            continue;
+        local_graph.add(fac);
+        if(fac->keys().size() == 1u &&
+           boost::dynamic_pointer_cast<const gtsam::PriorFactor<gtsam::Pose3>>(fac) != nullptr)
+        {
+            has_pose3_prior = true;
+        }
+    }
+
+    gtsam::Values comp_values;
+    gtsam::Key min_comp_key = xa_sym;
+    std::size_t min_comp_idx = std::numeric_limits<std::size_t>::max();
+    for(const gtsam::Key k : comp_keys)
+    {
+        comp_values.insert(k, cand_values.at(k));
+        const std::size_t idx = gtsam::Symbol(k).index();
+        if(idx < min_comp_idx)
+        {
+            min_comp_idx = idx;
+            min_comp_key = k;
+        }
+    }
+    if(!has_pose3_prior)
+    {
+        local_graph.addPrior<gtsam::Pose3>(
+            min_comp_key,
+            comp_values.at<gtsam::Pose3>(min_comp_key),
+            gtsam::noiseModel::Isotropic::Sigma(6, 1e-8));
+    }
+
+    try
+    {
+        gtsam::Marginals marginals;
+        try
+        {
+            marginals = gtsam::Marginals(local_graph, comp_values, gtsam::Marginals::CHOLESKY);
+        }
+        catch(const std::exception&)
+        {
+            marginals = gtsam::Marginals(local_graph, comp_values, gtsam::Marginals::QR);
+        }
+        const gtsam::JointMarginal jm =
+            marginals.jointMarginalCovariance(gtsam::KeyVector{xa_sym, xb_sym});
+        Eigen::Matrix<double, 12, 12> Sigma_AB = Eigen::Matrix<double, 12, 12>::Zero();
+        Sigma_AB.topLeftCorner<6, 6>() = jm(xa_sym, xa_sym);
+        Sigma_AB.topRightCorner<6, 6>() = jm(xa_sym, xb_sym);
+        Sigma_AB.bottomLeftCorner<6, 6>() = jm(xb_sym, xa_sym);
+        Sigma_AB.bottomRightCorner<6, 6>() = jm(xb_sym, xb_sym);
+        if(!Sigma_AB.allFinite())
+            return fallback_cov;
+
+        const gtsam::Pose3 pose_a = comp_values.at<gtsam::Pose3>(xa_sym);
+        const gtsam::Pose3 pose_b = comp_values.at<gtsam::Pose3>(xb_sym);
+        gtsam::Matrix66 J_A = gtsam::Matrix66::Zero();
+        gtsam::Matrix66 J_B = gtsam::Matrix66::Zero();
+        (void)pose_a.between(pose_b, &J_A, &J_B);
+        Eigen::Matrix<double, 6, 12> J_rel;
+        J_rel.leftCols<6>() = J_A;
+        J_rel.rightCols<6>() = J_B;
+        Matrix6 prior_rel_cov = J_rel * Sigma_AB * J_rel.transpose();
+        prior_rel_cov = 0.5 * (prior_rel_cov + prior_rel_cov.transpose());
+        if(prior_rel_cov.allFinite() && prior_rel_cov.diagonal().minCoeff() > 0.0)
+            return prior_rel_cov;
+    }
+    catch(const std::exception&)
+    {
+    }
+    return fallback_cov;
 }
 
 } // namespace pgo

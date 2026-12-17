@@ -9,7 +9,8 @@ Testing/
 
 # Local data / outputs
 bags/
-docs/
+docs/*
+!docs/tro_theory_notes.md
 *.bag
 *.log
 *.pcd

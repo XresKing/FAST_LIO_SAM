@@ -34,16 +34,20 @@ namespace pgo
 
 struct StructuralPriorConfig
 {
-    std::string structural_backend_mode = "legacy_anchored"; // "gauge_free" | "legacy_anchored"
+    std::string structural_backend_mode = "gauge_free"; // "gauge_free" | "legacy_anchored"
     int max_active_plane_tracks = 16;
     int max_obs_per_track = 10;
     int max_sealed_track_poses = 8;
     double plane_cov_range_sigma_m = 0.02;
     double plane_cov_bearing_sigma_deg = 0.15;
     double reg_length_scale_m = 5.0;
-    double reg_min_norm_eigenvalue = 4.0;
+    double reg_min_norm_eigenvalue = 0.5;
     double reg_max_match_angle_deg = 18.0;
     double reg_max_match_dist_m = 0.55;
+    int reg_min_rank = 5;
+    double reg_min_structural_gain = 0.0;
+    int reg_gain_window_pad_kfs = 8;
+    bool reg_prune_redundant_modes = false;
 
     bool enable_plane_priors = false;
     int max_planes_per_frame = 4;
@@ -348,7 +352,11 @@ struct StructuralStepReport
     int reg_accepted = 0;
     int reg_rejected_chi2 = 0;
     int reg_rejected_low_rank = 0;
+    int reg_rejected_low_gain = 0;
     int last_reg_rank = 0;
+    double last_reg_gain_min = 0.0;
+    double last_reg_gain_weak = 0.0;
+    double last_reg_gain_max = 0.0;
     double last_marg_info_loss = 0.0;
     int plane_grav_inv_checks = 0;
     int plane_grav_inv_inflated = 0;
@@ -420,6 +428,19 @@ public:
     std::size_t totalRegAccepted() const { return total_reg_accepted_; }
     std::size_t totalRegRejectedChi2() const { return total_reg_rejected_chi2_; }
     std::size_t totalRegRejectedLowRank() const { return total_reg_rejected_low_rank_; }
+    std::size_t totalRegRejectedLowGain() const { return total_reg_rejected_low_gain_; }
+    double meanRegGainMin() const
+    {
+        return reg_gain_eval_cnt_ > 0
+            ? (reg_gain_min_sum_ / static_cast<double>(reg_gain_eval_cnt_))
+            : 0.0;
+    }
+    double meanRegGainWeak() const
+    {
+        return reg_gain_eval_cnt_ > 0
+            ? (reg_gain_weak_sum_ / static_cast<double>(reg_gain_eval_cnt_))
+            : 0.0;
+    }
     double meanRegRank() const
     {
         std::size_t cnt = 0;
@@ -603,6 +624,10 @@ private:
     std::size_t total_reg_accepted_ = 0;
     std::size_t total_reg_rejected_chi2_ = 0;
     std::size_t total_reg_rejected_low_rank_ = 0;
+    std::size_t total_reg_rejected_low_gain_ = 0;
+    double reg_gain_min_sum_ = 0.0;
+    double reg_gain_weak_sum_ = 0.0;
+    std::size_t reg_gain_eval_cnt_ = 0;
     std::array<std::size_t, 7> reg_rank_hist_{{0, 0, 0, 0, 0, 0, 0}};
     double marg_info_loss_sum_ = 0.0;
     std::size_t marg_info_loss_cnt_ = 0;
@@ -615,6 +640,22 @@ private:
     std::deque<BridgeResidualEntry> bridge_res_window_;
     std::vector<BridgeRecord> recent_bridges_;
 };
+
+/**
+ * @brief Estimate 6x6 joint-marginal-propagated prior covariance of relative pose A_T_B = x_A^{-1} x_B
+ *        over a local connected factor-graph window [min(kf_A,kf_B)-pad, max(kf_A,kf_B)+pad], preserving
+ *        cross-covariance Sigma_AB while bounding Marginals solve to O(W). Falls back to fallback_cov on failure.
+ */
+Matrix6 estimateLocalRelativePosePriorCov(
+    const gtsam::ISAM2& isam,
+    const gtsam::NonlinearFactorGraph& pending_graph,
+    const std::vector<gtsam::FactorIndex>& remove_factor_indices,
+    const gtsam::Values& initial_estimates,
+    const gtsam::Values& optimized_estimates,
+    std::size_t kf_a,
+    std::size_t kf_b,
+    const Matrix6& fallback_cov,
+    int window_pad_kfs = 8);
 
 } // namespace pgo
 

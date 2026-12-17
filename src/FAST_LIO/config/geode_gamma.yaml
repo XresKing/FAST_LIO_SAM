@@ -122,8 +122,9 @@ pgo_backend:
     gravity_arb_loop_window_kfs: 20
     gravity_arb_max_latch_kfs: 50
     gravity_huber_k_base: 1.345
-    gravity_huber_k_drift: 4.5
-    enable_bidirectional_plane_downweight: true
+    gravity_huber_k_drift: 1.345
+    enable_bidirectional_plane_downweight: false
+    enable_legacy_u_struct_cap: false
     plane_arb_gain: 1.0
     plane_arb_max_sigma_scale: 3.0
     plane_gravity_max_acc_err: 0.5
@@ -158,6 +159,9 @@ pgo_backend:
     loop_rot_sigma_max: 0.20
 
     # mu-gated structural priors (piecewise local planes + circular cross-section)
+    structural_backend_mode: "gauge_free"
+    reg_min_rank: 5
+    reg_min_norm_eigenvalue: 0.5
     enable_plane_priors: true
     max_planes_per_frame: 4
     plane_voxel_leaf_m: 0.6

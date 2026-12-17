@@ -195,8 +195,9 @@ struct PgoConfig {
     int gravity_arb_loop_window_kfs = 20;
     int gravity_arb_max_latch_kfs = 50;
     double gravity_huber_k_base = 1.345;
-    double gravity_huber_k_drift = 4.5;
-    bool enable_bidirectional_plane_downweight = true;
+    double gravity_huber_k_drift = 1.345;
+    bool enable_bidirectional_plane_downweight = false;
+    bool enable_legacy_u_struct_cap = false;
     double plane_arb_gain = 1.0;
     double plane_arb_max_sigma_scale = 3.0;
     double plane_gravity_max_acc_err = 0.8;
@@ -296,6 +297,15 @@ public:
     bool isKeyframe() const;
     void setKeyframe(bool flg);
     std::size_t getGraphVersion() const {return graph_version_.load(std::memory_order_acquire);};
+    struct OdomNisSummary
+    {
+        std::size_t count = 0;
+        double mean = 0.0;
+        double p90 = 0.0;
+        double in99_ratio = 0.0;
+    };
+
+    OdomNisSummary computeOdomNisSummary(std::size_t window_size = 0) const;
     bool getLatestMarginalCovariance(pgo::Matrix6& covariance_out) const;
     bool getBlindFlightState(Eigen::Isometry3d& map_T_lidar_out,
                              Eigen::Vector3d& vel_map_out,
@@ -430,6 +440,15 @@ private:
     double last_covisibility_stamp_ = -1e9;
 
     mutable std::mutex graph_mutex_;
+    struct OdomEdgeRecord
+    {
+        std::size_t prev_id = 0;
+        std::size_t curr_id = 0;
+        gtsam::Pose3 meas_rel = gtsam::Pose3::identity();
+        pgo::Matrix6 cov = pgo::Matrix6::Identity();
+    };
+
+    std::vector<OdomEdgeRecord> odom_edges_;
     std::vector<KeyFrameData> keyframes_;
     std::vector<LoopConstraint> loop_constraints_;
     Eigen::Isometry3d map_to_odom_ = Eigen::Isometry3d::Identity();

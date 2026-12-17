@@ -259,7 +259,25 @@ MODE_OVERRIDES = {
             "enable_inter_segment_plane_bridge": True,
             "enable_bidirectional_plane_downweight": False,
             "gravity_huber_k_drift": 1.345,
+            "reg_min_structural_gain": 0.0,
         },
+    },
+    "m3_gain_gated": {
+        "pgo_enable": True,
+        "pgo": {
+            "structural_backend_mode": "gauge_free",
+            "enable_inter_segment_plane_bridge": True,
+            "enable_bidirectional_plane_downweight": False,
+            "gravity_huber_k_drift": 1.345,
+            "reg_min_rank": 5,
+            "reg_min_structural_gain": 0.05,
+            "reg_gain_window_pad_kfs": 8,
+            "reg_prune_redundant_modes": False,
+        },
+    },
+    "m4_lite_v056": {
+        "pgo_enable": True,
+        "pgo": {},
     },
 }
 
@@ -629,6 +647,8 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
                 shutil.copy2(run_dir / "gravity.csv", out_dir / "gravity.csv")
             if (run_dir / "pgo_final.csv").is_file():
                 shutil.copy2(run_dir / "pgo_final.csv", out_dir / "pgo_final.csv")
+            if (run_dir / "pgo_final_pos_cov.csv").is_file():
+                shutil.copy2(run_dir / "pgo_final_pos_cov.csv", out_dir / "pgo_final_pos_cov.csv")
             grav_stats = analyze_gravity_csv(out_dir / "gravity.csv")
             pln_stats = analyze_plane_residuals(run_dir / "factor_residuals.csv")
             back_tum = read_tum(traj_dir / "pgo_final_lidar.tum")
@@ -681,9 +701,16 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
             "reg_accepted": int(marker["reg_accepted"]) if "reg_accepted" in marker else None,
             "reg_rejected_chi2": int(marker["reg_rejected_chi2"]) if "reg_rejected_chi2" in marker else None,
             "reg_rejected_low_rank": int(marker["reg_rejected_low_rank"]) if "reg_rejected_low_rank" in marker else None,
+            "reg_rejected_low_gain": int(marker["reg_rejected_low_gain"]) if "reg_rejected_low_gain" in marker else None,
             "reg_rank_mean": round(float(marker["reg_rank_mean"]), 2) if "reg_rank_mean" in marker else None,
+            "reg_gain_min_mean": round(float(marker["reg_gain_min_mean"]), 4) if "reg_gain_min_mean" in marker else None,
+            "reg_gain_weak_mean": round(float(marker["reg_gain_weak_mean"]), 4) if "reg_gain_weak_mean" in marker else None,
             "marg_info_loss_mean": round(float(marker["marg_info_loss_mean"]), 4) if "marg_info_loss_mean" in marker else None,
             "max_active_tracks": int(marker["max_active_tracks"]) if "max_active_tracks" in marker else None,
+            "odom_nis_count": int(marker["odom_nis_count"]) if "odom_nis_count" in marker else None,
+            "odom_nis_mean": round(float(marker["odom_nis_mean"]), 4) if "odom_nis_mean" in marker else None,
+            "odom_nis_p90": round(float(marker["odom_nis_p90"]), 4) if "odom_nis_p90" in marker else None,
+            "odom_nis_in99_ratio": round(float(marker["odom_nis_in99_ratio"]), 4) if "odom_nis_in99_ratio" in marker else None,
             **health,
             **grav_stats,
             **pln_stats,
@@ -710,10 +737,10 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
                 if transform_name != "none":
                     front_imu = convert_platform_trajectory(front_imu, transform_name)
                     back_imu = convert_platform_trajectory(back_imu, transform_name)
-                metrics, _ = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
-                _, front_xyz, back_xyz, truth_xyz, _ = associate(front_imu, back_imu, truth, gap, sparse)
+                metrics, pair_data = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
+                t_matched, front_xyz, back_xyz, truth_xyz, _ = associate(front_imu, back_imu, truth, gap, sparse)
                 r_fe, _ = align_se3(front_xyz, truth_xyz)
-                r_be, _ = align_se3(back_xyz, truth_xyz)
+                r_be, t_be = align_se3(back_xyz, truth_xyz)
                 cos_ang = np.clip(0.5 * (np.trace(r_fe.T @ r_be) - 1.0), -1.0, 1.0)
                 res.update({
                     "matched": f"{metrics['matched']}/{metrics['eligible']}",
@@ -721,6 +748,59 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences):
                     "back_indep_rmse_m": round(metrics["back_independent_rmse_m"], 4),
                     "map_tilt_deg": round(float(math.degrees(math.acos(cos_ang))), 2),
                 })
+                pos_cov_csv = out_dir / "pgo_final_pos_cov.csv"
+                if pos_cov_csv.is_file():
+                    cov_t_list, cov_mat_list = [], []
+                    for row in read_csv(pos_cov_csv):
+                        cmat = np.array([
+                            [float(row["c_xx"]), float(row["c_xy"]), float(row["c_xz"])],
+                            [float(row["c_xy"]), float(row["c_yy"]), float(row["c_yz"])],
+                            [float(row["c_xz"]), float(row["c_yz"]), float(row["c_zz"])],
+                        ], dtype=float)
+                        if np.isfinite(cmat).all():
+                            cov_t_list.append(float(row["t"]))
+                            cov_mat_list.append(0.5 * (cmat + cmat.T))
+                    if len(cov_t_list) >= 2:
+                        cov_t = np.asarray(cov_t_list, dtype=float)
+                        cov_mats = np.asarray(cov_mat_list, dtype=float)
+                        order = np.argsort(cov_t, kind="stable")
+                        cov_t = cov_t[order]
+                        cov_mats = cov_mats[order]
+                        aligned_back = back_xyz @ r_be + t_be
+                        err_xyz = aligned_back - truth_xyz
+                        r_mt = r_be.T
+                        nees_vals = []
+                        for tm, ev in zip(t_matched, err_xyz):
+                            pos = int(np.searchsorted(cov_t, tm, side="right"))
+                            cmat = None
+                            if pos > 0 and abs(cov_t[pos - 1] - tm) <= 1e-6:
+                                cmat = cov_mats[pos - 1]
+                            elif pos < len(cov_t) and abs(cov_t[pos] - tm) <= 1e-6:
+                                cmat = cov_mats[pos]
+                            elif 0 < pos < len(cov_t):
+                                dt_c = cov_t[pos] - cov_t[pos - 1]
+                                if 0.0 < dt_c <= gap:
+                                    alpha = (tm - cov_t[pos - 1]) / dt_c
+                                    cmat = (1.0 - alpha) * cov_mats[pos - 1] + alpha * cov_mats[pos]
+                            if cmat is None:
+                                continue
+                            c_truth = 0.5 * ((r_mt @ cmat @ r_mt.T) + (r_mt @ cmat @ r_mt.T).T)
+                            if float(np.trace(c_truth)) < 1e-6:
+                                continue
+                            eigs = np.linalg.eigvalsh(c_truth)
+                            if float(eigs[0]) < 1e-7:
+                                continue
+                            val = float(ev @ np.linalg.solve(c_truth, ev))
+                            if np.isfinite(val) and val >= 0.0:
+                                nees_vals.append(val)
+                        if nees_vals:
+                            narr = np.asarray(nees_vals, dtype=float)
+                            res.update({
+                                "gt_trans_nees_count": len(nees_vals),
+                                "gt_trans_nees_mean": round(float(np.mean(narr)), 4),
+                                "gt_trans_nees_p50": round(float(np.percentile(narr, 50)), 4),
+                                "gt_trans_nees_in99_ratio": round(float(np.mean(narr <= 11.344867)), 4),
+                            })
             else:
                 imu_track = read_tum(traj_dir / "baseline_imu.tum")
                 if transform_name != "none":
@@ -883,6 +963,21 @@ def build_jobs(part):
                     "exp01_construction_ground_level", "Offroad1_alpha"):
             for r in (1, 2, 3):
                 jobs.append((seq, "m2_gauge_free_nobridge", r))
+    elif part == "tro_m35_fast":
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor", "hallway", "Tunneling_tunnel4_gamma"):
+            jobs.append((seq, "m3_gain_gated", 1))
+    elif part == "tro_m35_diag":
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor", "hallway",
+                    "Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "m3_gain_gated", 1))
+    elif part == "tro_m35":
+        for seq in E1_CORE_SEQS + E1_CTRL_SEQS:
+            for r in (1, 2, 3):
+                jobs.append((seq, "m3_gain_gated", r))
+    elif part == "tro_m4_lite":
+        for seq in E1_CORE_SEQS + E1_CTRL_SEQS:
+            for r in (1, 2, 3):
+                jobs.append((seq, "m4_lite_v056", r))
     return jobs
 
 
@@ -894,7 +989,7 @@ def main():
             "e1_core", "e1_ctrl", "e1", "e2", "p3_core", "p3_ctrl", "p3",
             "diag_e4", "diag_v060",
             "v054_e1_core", "v054_e1_ctrl", "v054_e2", "v054_e3", "v054_e4",
-            "tro_m0", "tro_m2", "tro_m3",
+            "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
         ],
         required=True,
     )
@@ -941,7 +1036,8 @@ def main():
             f"[{args.part} {i}/{len(jobs)}] END {seq} {mode} r{ridx}: valid={res.get('valid')} "
             f"fail={res.get('event_failed_count')} kf_cov={res.get('kf_coverage_ratio')} dur_cov={res.get('duration_coverage_ratio')} "
             f"val={val} tilt={res.get('map_tilt_deg')} p_lm={res.get('p_landmarks')} "
-            f"reg={res.get('reg_accepted')}/{res.get('reg_attempted')}(r={res.get('reg_rank_mean')}) "
+            f"reg={res.get('reg_accepted')}/{res.get('reg_attempted')}(r={res.get('reg_rank_mean')},lg={res.get('reg_rejected_low_gain')},gw={res.get('reg_gain_weak_mean')}) "
+            f"nis={res.get('odom_nis_mean')}(in99={res.get('odom_nis_in99_ratio')}) nees={res.get('gt_trans_nees_mean')}(in99={res.get('gt_trans_nees_in99_ratio')}) "
             f"loss={res.get('marg_info_loss_mean')} trk={res.get('max_active_tracks')} loops={res.get('verified_loops')}",
             flush=True,
         )

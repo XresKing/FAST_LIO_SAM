@@ -41,8 +41,8 @@ struct SegmentConstellation
 struct PlaneRegistrationConfig
 {
     double length_scale_m = 5.0;
-    // Normalized eigenvalues > min_norm_eig are retained in U_r (4.0 m^-2 => sigma_trans <= 0.50m, sigma_rot <= 5.7deg)
-    double min_norm_eigenvalue = 4.0;
+    // Normalized eigenvalues > min_norm_eig are retained in U_r (0.5 m^-2 => sigma_trans <= 1.4m, sigma_rot <= 16deg)
+    double min_norm_eigenvalue = 0.5;
     double max_match_angle_deg = 18.0;
     double max_match_centroid_dist_m = 0.55;
     double match_chi2_gate_3dof = 16.27;   // chi2(3, 0.999) for pairing (incl. seed uncertainty)
@@ -52,6 +52,9 @@ struct PlaneRegistrationConfig
     int max_gnc_stages = 5;
     int max_gn_iters_per_stage = 6;
     int min_inlier_pairs = 2;
+    int min_rank = 5;
+    double min_structural_gain = 0.0; // <= 0.0 disables Proposition-2 gain gating (diagnostic only by default)
+    bool prune_redundant_gain_modes = false; // M3.5b: retain only G_r modes with gain >= min_structural_gain
 };
 
 struct PlaneMatchPair
@@ -67,16 +70,34 @@ struct PlaneRegistrationResult
     std::string reject_reason = "not_attempted";
     gtsam::Pose3 T_AB = gtsam::Pose3();
     int rank = 0;
+    int effective_rank = 0;
     int matched_pairs = 0;
     int inlier_pairs = 0;
     int dof = 0;
     double post_fit_chi2 = 0.0;
     double chi2_threshold = 0.0;
-    // W_r (6 x r) and precisions lambda_r (r x 1): W_r diag(lambda_r) W_r^T = I_reg_r
+    // W_r (6 x r) and precisions lambda_r (r x 1): W_r diag(lambda_r) W_r^T = delta_S
     Eigen::Matrix<double, 6, Eigen::Dynamic> W_r;
     Eigen::VectorXd precisions_r;
     Matrix6 fisher_info = Matrix6::Zero();
+    Matrix6 delta_S = Matrix6::Zero();
+    double gain_min = 0.0;
+    double gain_weak_prior = 0.0;
+    double gain_max = 0.0;
+    double shannon_gain = 0.0;
     std::vector<PlaneMatchPair> matches;
+};
+
+struct RegistrationGainMetrics
+{
+    bool valid = false;
+    double gain_min = 0.0;
+    double gain_weak_prior = 0.0;
+    double gain_max = 0.0;
+    double shannon_gain = 0.0;
+    int passing_modes = 0;
+    Eigen::VectorXd mode_gains;
+    Eigen::MatrixXd G_eigvecs;
 };
 
 /**
@@ -139,6 +160,24 @@ PlaneRegistrationResult registerPlaneConstellations(
  * @brief Chi^2 upper 0.99 critical value helper (exact Wilson-Hilferty / tabulated for df >= 1).
  */
 double chi2Upper99(int dof);
+
+/**
+ * @brief Proposition 2 generalized structural gain G_r = Lambda_r^{1/2} W_r^T Sigma_0 W_r Lambda_r^{1/2}
+ *        evaluated strictly inside span(W_r) to avoid unobservable axial nullspace traps.
+ */
+RegistrationGainMetrics evaluateRegistrationStructuralGain(
+    const PlaneRegistrationResult& reg,
+    const Matrix6& prior_rel_cov,
+    double min_gain_thresh = 0.05);
+
+/**
+ * @brief Enforce Proposition 2 structural gain gate (factor-level M3.5a or mode-pruning M3.5b).
+ *        Returns true if registration retains rank >= min_rank and passes gain gate.
+ */
+bool applyStructuralGainGate(
+    PlaneRegistrationResult& reg,
+    const Matrix6& prior_rel_cov,
+    const PlaneRegistrationConfig& config);
 
 } // namespace pgo
 

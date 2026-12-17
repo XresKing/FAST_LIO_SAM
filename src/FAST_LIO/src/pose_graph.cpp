@@ -18,6 +18,7 @@ This file implements loop detection and pose graph optimization.
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <iomanip>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/linear/NoiseModel.h>
@@ -231,11 +232,12 @@ void PgoBackend::stop()
             if(gtsam::Symbol(kv.key).chr() == 'p')
                 ++p_landmark_count;
         }
+        const OdomNisSummary odom_nis = computeOdomNisSummary(0);
         // stop() is idempotent. Replace only this run's completion marker.
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks,reg_rejected_low_gain,reg_gain_min_mean,reg_gain_weak_mean,odom_nis_count,odom_nis_mean,odom_nis_p90,odom_nis_in99_ratio\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
                   << total_estimates << ',' << loop_constraints_.size() << ','
                   << structural_priors_.totalPlaneGravInvChecks() << ','
@@ -250,8 +252,46 @@ void PgoBackend::stop()
                   << structural_priors_.totalRegRejectedLowRank() << ','
                   << structural_priors_.meanRegRank() << ','
                   << structural_priors_.meanMargInfoLossRatio() << ','
-                  << structural_priors_.maxActiveTracksObserved() << '\n';
+                  << structural_priors_.maxActiveTracksObserved() << ','
+                  << structural_priors_.totalRegRejectedLowGain() << ','
+                  << structural_priors_.meanRegGainMin() << ','
+                  << structural_priors_.meanRegGainWeak() << ','
+                  << odom_nis.count << ','
+                  << odom_nis.mean << ','
+                  << odom_nis.p90 << ','
+                  << odom_nis.in99_ratio << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
+        }
+        std::ofstream pos_cov_out;
+        if(diagnostic::open(pos_cov_out, config_.diagnostics_directory + "/pgo_final_pos_cov.csv"))
+        {
+            pos_cov_out << "id,t,c_xx,c_xy,c_xz,c_yy,c_yz,c_zz\n";
+            for(const auto& kf : keyframes_)
+            {
+                const gtsam::Symbol sym('x', kf.id);
+                if(!optimized_estimates_.exists(sym))
+                    continue;
+                try
+                {
+                    const gtsam::Matrix marginal = isam_.marginalCovariance(sym);
+                    if(marginal.rows() == 6 && marginal.cols() == 6 && marginal.allFinite())
+                    {
+                        const pgo::Matrix6 cov6 = 0.5 * (marginal + marginal.transpose());
+                        const Eigen::Matrix3d R_ml =
+                            optimized_estimates_.at<gtsam::Pose3>(sym).rotation().matrix();
+                        Eigen::Matrix3d cov_pos =
+                            R_ml * cov6.bottomRightCorner<3, 3>() * R_ml.transpose();
+                        cov_pos = 0.5 * (cov_pos + cov_pos.transpose());
+                        pos_cov_out << kf.id << ',' << std::setprecision(15) << kf.stamp << ','
+                                    << cov_pos(0, 0) << ',' << cov_pos(0, 1) << ',' << cov_pos(0, 2) << ','
+                                    << cov_pos(1, 1) << ',' << cov_pos(1, 2) << ',' << cov_pos(2, 2) << '\n';
+                    }
+                }
+                catch(const std::exception&)
+                {
+                }
+            }
+            diagnostic::check(pos_cov_out, "pgo_final_pos_cov.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
                         &loop_log_, &gravity_log_, &residual_log_})
@@ -742,7 +782,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                             const double t = std::clamp((eff_res - lo) / (hi - lo), 0.0, 1.0);
                             const double u_res = t * t * (3.0 - 2.0 * t);
                             arb_u = streak_ramp * u_res;
-                            if(!allow_full_override && arb_u > u_struct_cap)
+                            if(config_.enable_legacy_u_struct_cap && !allow_full_override && arb_u > u_struct_cap)
                             {
                                 arb_u = u_struct_cap;
                                 gravity_arb_capped_log = true;
@@ -1226,7 +1266,64 @@ void PgoBackend::addOdomFactor(const KeyFrameData& previous,const KeyFrameData& 
     graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
         gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, noise
     ));
+    odom_edges_.push_back(OdomEdgeRecord{previous.id, current.id, relative_pose, covariance});
     writeFactorDiagnostic("odom", previous.id, current.id, toIsometry(relative_pose), covariance, noise_status);
+}
+
+PgoBackend::OdomNisSummary PgoBackend::computeOdomNisSummary(std::size_t window_size) const
+{
+    std::lock_guard<std::mutex> lock(graph_mutex_);
+    OdomNisSummary out;
+    if(odom_edges_.empty())
+        return out;
+
+    const std::size_t start_idx =
+        (window_size > 0 && odom_edges_.size() > window_size)
+            ? (odom_edges_.size() - window_size)
+            : 0;
+    std::vector<double> nis_vals;
+    nis_vals.reserve(odom_edges_.size() - start_idx);
+    constexpr double kChi2_6_99 = 16.811894;
+    std::size_t in99_cnt = 0;
+    double sum = 0.0;
+
+    for(std::size_t idx = start_idx; idx < odom_edges_.size(); ++idx)
+    {
+        const auto& edge = odom_edges_[idx];
+        const gtsam::Symbol s1('x', edge.prev_id);
+        const gtsam::Symbol s2('x', edge.curr_id);
+        if(!optimized_estimates_.exists(s1) || !optimized_estimates_.exists(s2))
+            continue;
+        const gtsam::Pose3 p1 = optimized_estimates_.at<gtsam::Pose3>(s1);
+        const gtsam::Pose3 p2 = optimized_estimates_.at<gtsam::Pose3>(s2);
+        const gtsam::Pose3 hx = p1.between(p2);
+        const gtsam::Vector6 err = edge.meas_rel.localCoordinates(hx);
+        pgo::Matrix6 cov = 0.5 * (edge.cov + edge.cov.transpose());
+        cov.diagonal().array() += 1e-12;
+        const Eigen::LDLT<pgo::Matrix6> ldlt(cov);
+        if(ldlt.info() != Eigen::Success)
+            continue;
+        const double nis = err.dot(ldlt.solve(err));
+        if(!std::isfinite(nis) || nis < 0.0)
+            continue;
+        nis_vals.push_back(nis);
+        sum += nis;
+        if(nis <= kChi2_6_99)
+            ++in99_cnt;
+    }
+
+    if(nis_vals.empty())
+        return out;
+    std::sort(nis_vals.begin(), nis_vals.end());
+    out.count = nis_vals.size();
+    out.mean = sum / static_cast<double>(out.count);
+    const double pos = 0.90 * static_cast<double>(out.count - 1);
+    const std::size_t lo = static_cast<std::size_t>(std::floor(pos));
+    const std::size_t hi = std::min(out.count - 1, lo + 1);
+    const double frac = pos - static_cast<double>(lo);
+    out.p90 = nis_vals[lo] * (1.0 - frac) + nis_vals[hi] * frac;
+    out.in99_ratio = static_cast<double>(in99_cnt) / static_cast<double>(out.count);
+    return out;
 }
 
 void PgoBackend::addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData &previous, const KeyFrameData &current)
@@ -2618,6 +2715,7 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
         completed_loop_batches_.clear();
     }
     keyframes_.clear();
+    odom_edges_.clear();
     loop_constraints_.clear();
     nav_augmented_ids_.clear();
     structural_priors_.resetSession();

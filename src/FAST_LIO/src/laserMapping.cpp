@@ -475,9 +475,11 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
     nh_.param<double>("pgo_backend/gravity_huber_k_base",
                       pgo_config_.gravity_huber_k_base, 1.345);
     nh_.param<double>("pgo_backend/gravity_huber_k_drift",
-                      pgo_config_.gravity_huber_k_drift, 4.5);
+                      pgo_config_.gravity_huber_k_drift, 1.345);
     nh_.param<bool>("pgo_backend/enable_bidirectional_plane_downweight",
-                    pgo_config_.enable_bidirectional_plane_downweight, true);
+                    pgo_config_.enable_bidirectional_plane_downweight, false);
+    nh_.param<bool>("pgo_backend/enable_legacy_u_struct_cap",
+                    pgo_config_.enable_legacy_u_struct_cap, false);
     nh_.param<double>("pgo_backend/plane_arb_gain",
                       pgo_config_.plane_arb_gain, 1.0);
     nh_.param<double>("pgo_backend/plane_arb_max_sigma_scale",
@@ -516,6 +518,16 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                    pgo_config_.cross_session_max_attempts, 0);
     nh_.param<std::string>("pgo_backend/structural_backend_mode",
                            pgo_config_.structural.structural_backend_mode, "gauge_free");
+    nh_.param<int>("pgo_backend/reg_min_rank",
+                   pgo_config_.structural.reg_min_rank, 5);
+    nh_.param<double>("pgo_backend/reg_min_norm_eigenvalue",
+                      pgo_config_.structural.reg_min_norm_eigenvalue, 0.5);
+    nh_.param<double>("pgo_backend/reg_min_structural_gain",
+                      pgo_config_.structural.reg_min_structural_gain, 0.0);
+    nh_.param<int>("pgo_backend/reg_gain_window_pad_kfs",
+                   pgo_config_.structural.reg_gain_window_pad_kfs, 8);
+    nh_.param<bool>("pgo_backend/reg_prune_redundant_modes",
+                    pgo_config_.structural.reg_prune_redundant_modes, false);
     nh_.param<int>("pgo_backend/max_active_plane_tracks",
                    pgo_config_.structural.max_active_plane_tracks, 16);
     nh_.param<int>("pgo_backend/max_obs_per_track",

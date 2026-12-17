@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <random>
 #include <vector>
 
 #include <gtsam/geometry/OrientedPlane3.h>
@@ -11,6 +13,7 @@
 #include <gtsam/linear/HessianFactor.h>
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/Marginals.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/BetweenFactor.h>
@@ -530,7 +533,14 @@ TEST(TroPlaneRegM3, PartialRankParallelWallsZeroAxialJacobian)
 
     // Seed with axial x error (+1.0 m) AND lateral y error (-0.15 m) & pitch error (+0.04 rad)
     const gtsam::Pose3 seed_T_AB(gtsam::Rot3::RzRyRx(0.02, -0.015 + 0.04, 0.03), gtsam::Point3(6.0, 0.05, -0.05));
+    // Default config (min_rank = 5) rejects incomplete-SO(3) parallel planes (rank = 3)
+    const auto res_default = pgo::registerPlaneConstellations(
+        seg_a, seg_b, seed_T_AB, pgo::Matrix6::Identity() * 0.5);
+    EXPECT_FALSE(res_default.success);
+    EXPECT_EQ(res_default.reject_reason, "low_rank");
+
     pgo::PlaneRegistrationConfig cfg;
+    cfg.min_rank = 2;
     const auto res = pgo::registerPlaneConstellations(
         seg_a, seg_b, seed_T_AB, pgo::Matrix6::Identity() * 0.5, cfg);
     ASSERT_TRUE(res.success);
@@ -651,10 +661,333 @@ TEST(TroPlaneRegM3, SinglePlaneRejectedForZeroRedundancy)
 
     pgo::PlaneRegistrationConfig allow_one;
     allow_one.min_inlier_pairs = 1;
+    allow_one.min_rank = 3;
     const auto res_one = pgo::registerPlaneConstellations(
         seg_a, seg_b, seed, pgo::Matrix6::Identity() * 0.5, allow_one);
     EXPECT_FALSE(res_one.success);
     EXPECT_EQ(res_one.reject_reason, "zero_redundancy");
 }
+
+TEST(TroPlaneRegM35, DeltaSMatchesAnalyticalFisherAndNumericalJacobian)
+{
+    pgo::SegmentConstellation seg_a, seg_b;
+    const gtsam::Pose3 true_T_AB(gtsam::Rot3::RzRyRx(-0.02, 0.03, -0.01), gtsam::Point3(6.0, -0.1, 0.2));
+    const gtsam::OrientedPlane3 wall_l(gtsam::Unit3(0.0, -1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 wall_r(gtsam::Unit3(0.0, 1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 floor_p(gtsam::Unit3(0.0, 0.0, 1.0), 1.0);
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    cov.diagonal() << 0.02 * 0.02, 0.02 * 0.02, 0.03 * 0.03;
+
+    seg_a.planes = {
+        {wall_l, Eigen::Vector3d(0.0, 2.5, 1.0), cov, 4, false},
+        {wall_r, Eigen::Vector3d(0.0, -2.5, 1.0), cov, 4, false},
+        {floor_p, Eigen::Vector3d(0.0, 0.0, -1.0), cov, 4, true},
+    };
+    seg_b.planes = {
+        {wall_l.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(6.0, 2.5, 1.0)), cov, 4, false},
+        {wall_r.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(6.0, -2.5, 1.0)), cov, 4, false},
+        {floor_p.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(6.0, 0.0, -1.0)), cov, 4, true},
+    };
+
+    const auto res = pgo::registerPlaneConstellations(
+        seg_a, seg_b, true_T_AB, pgo::Matrix6::Identity() * 0.25);
+    ASSERT_TRUE(res.success);
+    ASSERT_EQ(res.rank, 5);
+
+    const pgo::Matrix6 expected_S = res.W_r * res.precisions_r.asDiagonal() * res.W_r.transpose();
+    EXPECT_LT((res.delta_S - expected_S).cwiseAbs().maxCoeff(), 1e-10);
+
+    // Compare against PlaneRegistrationFactor Hessian wrt pose B (zero residual at T_AB)
+    const pgo::PlaneRegistrationFactor factor(
+        gtsam::Symbol('x', 0), gtsam::Symbol('x', 1), res.T_AB, res.W_r, res.precisions_r);
+    const gtsam::Pose3 w_T_a = gtsam::Pose3::identity();
+    const gtsam::Pose3 w_T_b = res.T_AB;
+    gtsam::Matrix H1, H2;
+    (void)factor.evaluateError(w_T_a, w_T_b, H1, H2);
+    const pgo::Matrix6 factor_H2 = H2.transpose() * res.precisions_r.asDiagonal() * H2;
+    EXPECT_LT((res.delta_S - factor_H2).cwiseAbs().maxCoeff(), 1e-7);
+}
+
+TEST(TroPlaneRegM35, GainGateRejectsTightPriorAcceptsWeakPriorAndSupportsModePruning)
+{
+    pgo::SegmentConstellation seg_a, seg_b;
+    const gtsam::Pose3 true_T_AB(gtsam::Rot3::RzRyRx(0.015, -0.02, 0.01), gtsam::Point3(7.0, 0.1, -0.05));
+    const gtsam::OrientedPlane3 wall_l(gtsam::Unit3(0.0, -1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 wall_r(gtsam::Unit3(0.0, 1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 floor_p(gtsam::Unit3(0.0, 0.0, 1.0), 1.0);
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    cov.diagonal() << 0.035 * 0.035, 0.035 * 0.035, 0.05 * 0.05;
+
+    seg_a.planes = {
+        {wall_l, Eigen::Vector3d(0.0, 2.5, 1.0), cov, 4, false},
+        {wall_r, Eigen::Vector3d(0.0, -2.5, 1.0), cov, 4, false},
+        {floor_p, Eigen::Vector3d(0.0, 0.0, -1.0), cov, 4, true},
+    };
+    seg_b.planes = {
+        {wall_l.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(7.0, 2.5, 1.0)), cov, 4, false},
+        {wall_r.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(7.0, -2.5, 1.0)), cov, 4, false},
+        {floor_p.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(7.0, 0.0, -1.0)), cov, 4, true},
+    };
+
+    const auto base_res = pgo::registerPlaneConstellations(
+        seg_a, seg_b, true_T_AB, pgo::Matrix6::Identity() * 0.5);
+    ASSERT_TRUE(base_res.success);
+    ASSERT_EQ(base_res.rank, 5);
+
+    pgo::PlaneRegistrationConfig cfg;
+    cfg.min_rank = 3;
+    cfg.min_structural_gain = 0.05;
+
+    // 1. Tight intra-segment prior (sigma_rot = 0.002 rad, sigma_trans = 0.005 m) -> redundant -> rejected
+    pgo::Matrix6 tight_cov = pgo::Matrix6::Zero();
+    tight_cov.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.002 * 0.002);
+    tight_cov.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.005 * 0.005);
+    auto tight_res = base_res;
+    EXPECT_FALSE(pgo::applyStructuralGainGate(tight_res, tight_cov, cfg));
+    EXPECT_EQ(tight_res.reject_reason, "low_structural_gain");
+    EXPECT_LT(tight_res.gain_weak_prior, cfg.min_structural_gain);
+
+    // 2. Weak degenerate prior (sigma_rot = 0.04 rad, sigma_trans = 0.20 m) -> high gain -> accepted
+    pgo::Matrix6 weak_cov = pgo::Matrix6::Zero();
+    weak_cov.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.04 * 0.04);
+    weak_cov.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * (0.20 * 0.20);
+    auto weak_res = base_res;
+    EXPECT_TRUE(pgo::applyStructuralGainGate(weak_res, weak_cov, cfg));
+    EXPECT_GT(weak_res.gain_weak_prior, 0.5);
+    EXPECT_EQ(weak_res.effective_rank, 5);
+
+    // 3. M3.5b mixed prior: tight yaw/pitch/z, weak roll/lateral -> prunes redundant modes cleanly while keeping rank >= 3?
+    // Make 3 modes weak and 2 modes tight in span(W_r):
+    pgo::Matrix6 mixed_cov = weak_cov;
+    mixed_cov(2, 2) = 0.0005 * 0.0005; // tight yaw
+    mixed_cov(5, 5) = 0.001 * 0.001;   // tight z
+    pgo::PlaneRegistrationConfig prune_cfg = cfg;
+    prune_cfg.min_rank = 3;
+    prune_cfg.prune_redundant_gain_modes = true;
+    auto pruned_res = base_res;
+    ASSERT_TRUE(pgo::applyStructuralGainGate(pruned_res, mixed_cov, prune_cfg));
+    EXPECT_LT(pruned_res.rank, base_res.rank);
+    EXPECT_GE(pruned_res.rank, 3);
+    EXPECT_GE(pruned_res.gain_min, prune_cfg.min_structural_gain - 1e-9);
+    // Pruned Fisher sub-factor satisfies 0 <= delta_S_pruned <= delta_S (Loewner order)
+    Eigen::SelfAdjointEigenSolver<pgo::Matrix6> eig_diff(base_res.delta_S - pruned_res.delta_S);
+    EXPECT_GE(eig_diff.eigenvalues().minCoeff(), -1e-9);
+}
+
+TEST(TroPlaneRegM35, StraightCorridorAxialNullspaceDoesNotZeroGain)
+{
+    pgo::SegmentConstellation seg_a, seg_b;
+    const gtsam::Pose3 true_T_AB(gtsam::Rot3(), gtsam::Point3(8.0, 0.0, 0.0));
+    const gtsam::OrientedPlane3 wall_l(gtsam::Unit3(0.0, -1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 wall_r(gtsam::Unit3(0.0, 1.0, 0.0), 2.5);
+    const gtsam::OrientedPlane3 floor_p(gtsam::Unit3(0.0, 0.0, 1.0), 1.0);
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Identity() * (0.025 * 0.025);
+
+    seg_a.planes = {
+        {wall_l, Eigen::Vector3d(0.0, 2.5, 1.0), cov, 4, false},
+        {wall_r, Eigen::Vector3d(0.0, -2.5, 1.0), cov, 4, false},
+        {floor_p, Eigen::Vector3d(0.0, 0.0, -1.0), cov, 4, true},
+    };
+    seg_b.planes = {
+        {wall_l.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(8.0, 2.5, 1.0)), cov, 4, false},
+        {wall_r.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(8.0, -2.5, 1.0)), cov, 4, false},
+        {floor_p.transform(true_T_AB), true_T_AB.inverse().transformFrom(gtsam::Point3(8.0, 0.0, -1.0)), cov, 4, true},
+    };
+
+    const auto res = pgo::registerPlaneConstellations(
+        seg_a, seg_b, true_T_AB, pgo::Matrix6::Identity() * 0.5);
+    ASSERT_TRUE(res.success);
+    ASSERT_EQ(res.rank, 5);
+
+    // Huge unobservable axial variance along e_x (100 m^2) dominates full-space Sigma_0,
+    // while observable directions remain informative. span(W_r)-projected gain must NOT collapse to 0.
+    pgo::Matrix6 corridor_cov = pgo::Matrix6::Zero();
+    corridor_cov.diagonal() << 0.03 * 0.03, 0.03 * 0.03, 0.03 * 0.03, 100.0, 0.15 * 0.15, 0.15 * 0.15;
+    const auto metrics = pgo::evaluateRegistrationStructuralGain(res, corridor_cov, 0.05);
+    ASSERT_TRUE(metrics.valid);
+    EXPECT_GT(metrics.gain_weak_prior, 0.1);
+    EXPECT_GT(metrics.gain_min, 0.1);
+    EXPECT_EQ(metrics.passing_modes, 5);
+}
+
+TEST(TroPlaneRegM35, LocalMarginalsRelativeCovMatchesExactChainAndCancelsGlobalDrift)
+{
+    gtsam::ISAM2Params params;
+    params.relinearizeThreshold = 0.01;
+    params.relinearizeSkip = 1;
+    gtsam::ISAM2 isam(params);
+
+    gtsam::NonlinearFactorGraph full_graph;
+    gtsam::Values full_vals;
+
+    const gtsam::Pose3 p0 = gtsam::Pose3::identity();
+    const auto p0_noise = gtsam::noiseModel::Isotropic::Sigma(6, 1e-6);
+    full_graph.addPrior<gtsam::Pose3>(gtsam::Symbol('x', 0), p0, p0_noise);
+    full_vals.insert(gtsam::Symbol('x', 0), p0);
+
+    const auto odom_noise = gtsam::noiseModel::Diagonal::Sigmas(
+        (gtsam::Vector6() << 0.01, 0.01, 0.015, 0.04, 0.04, 0.04).finished());
+    const gtsam::Pose3 step(gtsam::Rot3::RzRyRx(0.002, -0.001, 0.005), gtsam::Point3(1.0, 0.0, 0.0));
+    gtsam::Pose3 curr = p0;
+    for(int k = 1; k <= 59; ++k)
+    {
+        curr = curr * step;
+        full_graph.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+            gtsam::Symbol('x', k - 1), gtsam::Symbol('x', k), step, odom_noise);
+        full_vals.insert(gtsam::Symbol('x', k), curr);
+    }
+
+    // Add a SmartPlaneTrackFactor spanning poses 40..50 that tightens relative tilt/lateral variance
+    gtsam::KeyVector track_keys;
+    std::vector<pgo::SmartPlaneObs> track_obs;
+    const gtsam::OrientedPlane3 world_wall(gtsam::Unit3(0.0, -1.0, 0.0), 2.5);
+    const Eigen::Matrix3d plane_cov = Eigen::Matrix3d::Identity() * (0.01 * 0.01);
+    for(int k = 40; k <= 50; ++k)
+    {
+        const gtsam::Pose3 pose_k = full_vals.at<gtsam::Pose3>(gtsam::Symbol('x', k));
+        track_keys.push_back(gtsam::Symbol('x', k));
+        track_obs.push_back({world_wall.transform(pose_k), plane_cov, 0.0});
+    }
+    full_graph.add(pgo::SmartPlaneTrackFactor(track_keys, track_obs));
+    isam.update(full_graph, full_vals);
+    const gtsam::Values est = isam.calculateEstimate();
+
+    // Reference exact relative covariance from FULL graph jointMarginalCovariance
+    const gtsam::Symbol xa('x', 40), xb('x', 50);
+    const gtsam::Marginals full_margs(full_graph, est, gtsam::Marginals::QR);
+    const gtsam::JointMarginal full_jm = full_margs.jointMarginalCovariance(gtsam::KeyVector{xa, xb});
+    Eigen::Matrix<double, 12, 12> full_sig = Eigen::Matrix<double, 12, 12>::Zero();
+    full_sig.topLeftCorner<6, 6>() = full_jm(xa, xa);
+    full_sig.topRightCorner<6, 6>() = full_jm(xa, xb);
+    full_sig.bottomLeftCorner<6, 6>() = full_jm(xb, xa);
+    full_sig.bottomRightCorner<6, 6>() = full_jm(xb, xb);
+    gtsam::Matrix66 J_A, J_B;
+    (void)est.at<gtsam::Pose3>(xa).between(est.at<gtsam::Pose3>(xb), &J_A, &J_B);
+    Eigen::Matrix<double, 6, 12> J_rel;
+    J_rel.leftCols<6>() = J_A;
+    J_rel.rightCols<6>() = J_B;
+    const pgo::Matrix6 exact_rel_cov = J_rel * full_sig * J_rel.transpose();
+
+    // Local window pad=15 ([25, 59]) excludes x0 completely yet must match exact relative cov!
+    const pgo::Matrix6 fallback = pgo::Matrix6::Identity() * 9.0;
+    const pgo::Matrix6 local_rel_cov = pgo::estimateLocalRelativePosePriorCov(
+        isam, gtsam::NonlinearFactorGraph(), {}, gtsam::Values(), est, 40, 50, fallback, 15);
+    EXPECT_LT((local_rel_cov - exact_rel_cov).cwiseAbs().maxCoeff(), 1e-6);
+
+    // Naive marginalCovariance(xa) + marginalCovariance(xb) contains global drift from x0..x40 -> >> exact_rel_cov
+    const pgo::Matrix6 naive_sum = isam.marginalCovariance(xa) + isam.marginalCovariance(xb);
+    EXPECT_GT(naive_sum(5, 5), 5.0 * local_rel_cov(5, 5));
+}
+
+TEST(TroM4Lite, M4LiteSyntheticGaussianNeesAndNisMatchChi2Band)
+{
+    // Synthetic linear-Gaussian calibration check:
+    // For N independent 2-node factor chains (x_a pinned to truth, x_b observed by two
+    // independent noisy Pose3 measurements: BetweenFactor Z1 ~ N(true_rel, Cov1) and
+    // PriorFactor Z2 ~ N(true_pose_b, Cov2)):
+    //   1. MAP estimation error vs truth normalized by iSAM2 marginalCovariance gives
+    //      exact 6-DoF NEES ~ chi^2_6 (mean=6) and world-frame 3-DoF translational NEES ~ chi^2_3 (mean=3).
+    //   2. Relative innovation d_nis = Z1.localCoordinates(Z2_rel) with covariance (Cov1 + Cov2)
+    //      and total MAP normalized residual sum both follow exact chi^2_6 (mean=6).
+    std::mt19937_64 rng(20261217ULL);
+    std::normal_distribution<double> std_norm(0.0, 1.0);
+
+    gtsam::Vector6 sig1;
+    sig1 << 0.015, 0.015, 0.025, 0.04, 0.05, 0.03;
+    gtsam::Vector6 sig2;
+    sig2 << 0.020, 0.020, 0.035, 0.06, 0.04, 0.05;
+    const pgo::Matrix6 cov1 = sig1.cwiseProduct(sig1).asDiagonal();
+    const pgo::Matrix6 cov2 = sig2.cwiseProduct(sig2).asDiagonal();
+    const pgo::Matrix6 sum_cov = cov1 + cov2;
+    const auto noise_pin = gtsam::noiseModel::Isotropic::Sigma(6, 1e-8);
+    const auto noise1 = gtsam::noiseModel::Diagonal::Sigmas(sig1);
+    const auto noise2 = gtsam::noiseModel::Diagonal::Sigmas(sig2);
+
+    const gtsam::Pose3 true_a(gtsam::Rot3::RzRyRx(0.10, -0.05, 0.35), gtsam::Point3(2.0, -1.0, 0.5));
+    const gtsam::Pose3 true_rel(gtsam::Rot3::RzRyRx(-0.04, 0.06, 0.45), gtsam::Point3(4.5, 0.3, -0.2));
+    const gtsam::Pose3 true_b = true_a.compose(true_rel);
+
+    constexpr int kTrials = 160;
+    constexpr double kChi2_3_99 = 11.344867;
+    constexpr double kChi2_6_99 = 16.811894;
+    double nees6_sum = 0.0;
+    double nees3_sum = 0.0;
+    double nis6_sum = 0.0;
+    int nees3_in99 = 0;
+    int nis6_in99 = 0;
+
+    gtsam::ISAM2Params params;
+    params.relinearizeThreshold = 0.01;
+    params.relinearizeSkip = 1;
+    gtsam::ISAM2 isam(params);
+    gtsam::NonlinearFactorGraph g;
+    gtsam::Values init_vals;
+
+    for(int j = 0; j < kTrials; ++j)
+    {
+        gtsam::Vector6 eps1, eps2;
+        for(int d = 0; d < 6; ++d)
+        {
+            eps1(d) = sig1(d) * std_norm(rng);
+            eps2(d) = sig2(d) * std_norm(rng);
+        }
+        const gtsam::Pose3 meas_rel = true_rel.compose(gtsam::Pose3::Expmap(eps1));
+        const gtsam::Pose3 meas_b = true_b.compose(gtsam::Pose3::Expmap(eps2));
+
+        const gtsam::Symbol xa('x', 2 * j);
+        const gtsam::Symbol xb('x', 2 * j + 1);
+        g.addPrior<gtsam::Pose3>(xa, true_a, noise_pin);
+        g.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(xa, xb, meas_rel, noise1);
+        g.addPrior<gtsam::Pose3>(xb, meas_b, noise2);
+        init_vals.insert(xa, true_a);
+        init_vals.insert(xb, true_b);
+
+        // Pre-update relative innovation NIS between odom and second sensor observation
+        const gtsam::Pose3 z2_rel = true_a.between(meas_b);
+        const gtsam::Vector6 d_nis = meas_rel.localCoordinates(z2_rel);
+        const double nis6 = d_nis.dot(sum_cov.ldlt().solve(d_nis));
+        nis6_sum += nis6;
+        if(nis6 <= kChi2_6_99)
+            ++nis6_in99;
+    }
+
+    isam.update(g, init_vals);
+    const gtsam::Values est = isam.calculateEstimate();
+    const Eigen::Matrix3d R_wb = true_b.rotation().matrix();
+    for(int j = 0; j < kTrials; ++j)
+    {
+        const gtsam::Symbol xb('x', 2 * j + 1);
+        const gtsam::Pose3 est_b = est.at<gtsam::Pose3>(xb);
+        const pgo::Matrix6 cov6 = 0.5 * (isam.marginalCovariance(xb) + isam.marginalCovariance(xb).transpose());
+        const gtsam::Vector6 e6 = true_b.localCoordinates(est_b);
+        nees6_sum += e6.dot(cov6.ldlt().solve(e6));
+
+        const Eigen::Vector3d e3_world(
+            est_b.x() - true_b.x(),
+            est_b.y() - true_b.y(),
+            est_b.z() - true_b.z());
+        const Eigen::Matrix3d cov3_world = R_wb * cov6.bottomRightCorner<3, 3>() * R_wb.transpose();
+        const double nees3 = e3_world.dot(cov3_world.ldlt().solve(e3_world));
+        nees3_sum += nees3;
+        if(nees3 <= kChi2_3_99)
+            ++nees3_in99;
+    }
+
+    const double nees6_mean = nees6_sum / kTrials;
+    const double nees3_mean = nees3_sum / kTrials;
+    const double nis6_mean = nis6_sum / kTrials;
+    const double nees3_in99_ratio = static_cast<double>(nees3_in99) / kTrials;
+    const double nis6_in99_ratio = static_cast<double>(nis6_in99) / kTrials;
+
+    EXPECT_GT(nees6_mean, 4.8);
+    EXPECT_LT(nees6_mean, 7.2);
+    EXPECT_GT(nees3_mean, 2.3);
+    EXPECT_LT(nees3_mean, 3.7);
+    EXPECT_GT(nis6_mean, 4.8);
+    EXPECT_LT(nis6_mean, 7.2);
+    EXPECT_GE(nees3_in99_ratio, 0.94);
+    EXPECT_GE(nis6_in99_ratio, 0.94);
+}
+
 
 } // namespace

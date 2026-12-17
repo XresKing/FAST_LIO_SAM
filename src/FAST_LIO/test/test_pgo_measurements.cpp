@@ -677,6 +677,7 @@ TEST(PgoMeasurementsTest, PiecewisePlanePriorAnchorsAndSplitsAtBendAndRespectsMu
     };
 
     pgo::StructuralPriorConfig cfg;
+    cfg.structural_backend_mode = "legacy_anchored";
     cfg.enable_plane_priors = true;
     cfg.enable_cylinder_priors = false;
     cfg.plane_min_track_obs = 3;
@@ -1011,6 +1012,7 @@ TEST(PgoDiagnostics, GravityDriftBeyondDeadzoneOverridesLocalMuCutoff)
 TEST(StructuralPriorManagerTest, LocalPlane3FactorUsesDcsWhileAnchorRemainsGaussian)
 {
     pgo::StructuralPriorConfig cfg;
+    cfg.structural_backend_mode = "legacy_anchored";
     cfg.enable_plane_priors = true;
     cfg.plane_min_track_obs = 2;
     cfg.plane_dcs_c = 1.5;
@@ -1093,6 +1095,7 @@ TEST(StructuralPriorManagerTest, LocalPlane3FactorUsesDcsWhileAnchorRemainsGauss
 TEST(StructuralPriorManagerTest, GravityInvarianceZeroBiasOnTiltedPlane)
 {
     pgo::StructuralPriorConfig cfg;
+    cfg.structural_backend_mode = "legacy_anchored";
     cfg.enable_plane_priors = true;
     cfg.plane_min_track_obs = 2;
     cfg.plane_normal_sigma_deg = 2.0;
@@ -1199,6 +1202,7 @@ TEST(StructuralPriorManagerTest, GravityInvarianceZeroBiasOnTiltedPlane)
 TEST(StructuralPriorManagerTest, GravityInvarianceInflatesCurvedWallNormalOnly)
 {
     pgo::StructuralPriorConfig cfg;
+    cfg.structural_backend_mode = "legacy_anchored";
     cfg.enable_plane_priors = true;
     cfg.plane_min_track_obs = 2;
     cfg.plane_normal_sigma_deg = 2.0;
@@ -1313,6 +1317,7 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_arbitration_struct_sigma_scale = 2.0;
     config.gravity_arbitration_min_plane_tracks = 2;
     config.gravity_arbitration_strong_drift_ratio = 2.0;
@@ -1421,6 +1426,7 @@ TEST(PgoDiagnostics, AtomicRollbackRestoresArbitrationEmaAndStreak)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_arb_deadzone_lo_deg = 1.8;
     config.gravity_arb_deadzone_hi_deg = 2.6;
     config.gravity_arb_ema_alpha = 1.0;
@@ -1542,7 +1548,9 @@ TEST(ConfigHygiene, AllYamlPresetsContainWiredS8KeysAndNoDeadKeys)
         EXPECT_NE(content.find("gravity_arb_max_struct_norm_res:"), std::string::npos) << name;
         EXPECT_NE(content.find("gravity_arb_min_chain_span_m:"), std::string::npos) << name;
         EXPECT_NE(content.find("gravity_arb_loop_window_kfs:"), std::string::npos) << name;
-        EXPECT_NE(content.find("enable_bidirectional_plane_downweight:"), std::string::npos) << name;
+        EXPECT_NE(content.find("enable_bidirectional_plane_downweight: false"), std::string::npos) << name;
+        EXPECT_NE(content.find("enable_legacy_u_struct_cap: false"), std::string::npos) << name;
+        EXPECT_NE(content.find("gravity_huber_k_drift: 1.345"), std::string::npos) << name;
         EXPECT_NE(content.find("gravity_max_att_res_deg: 0.0"), std::string::npos) << name;
         EXPECT_NE(content.find("enable_inter_segment_plane_bridge:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_max_angle_deg:"), std::string::npos) << name;
@@ -1555,7 +1563,21 @@ TEST(ConfigHygiene, AllYamlPresetsContainWiredS8KeysAndNoDeadKeys)
         EXPECT_NE(content.find("plane_use_centroid_dist_matching:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_use_uncertainty_scale:"), std::string::npos) << name;
         EXPECT_NE(content.find("plane_bridge_require_multi_obs:"), std::string::npos) << name;
+        EXPECT_NE(content.find("structural_backend_mode: \"gauge_free\""), std::string::npos) << name;
+        EXPECT_NE(content.find("reg_min_rank: 5"), std::string::npos) << name;
+        EXPECT_NE(content.find("reg_min_norm_eigenvalue: 0.5"), std::string::npos) << name;
+        EXPECT_EQ(content.find("reg_min_structural_gain:"), std::string::npos) << name;
+        EXPECT_EQ(content.find("reg_gain_window_pad_kfs:"), std::string::npos) << name;
+        EXPECT_EQ(content.find("reg_prune_redundant_modes:"), std::string::npos) << name;
     }
+
+    const PgoConfig defaults;
+    EXPECT_FALSE(defaults.enable_bidirectional_plane_downweight);
+    EXPECT_FALSE(defaults.enable_legacy_u_struct_cap);
+    EXPECT_DOUBLE_EQ(defaults.gravity_huber_k_drift, 1.345);
+    EXPECT_DOUBLE_EQ(defaults.structural.reg_min_structural_gain, 0.0);
+    EXPECT_DOUBLE_EQ(defaults.structural.reg_min_norm_eigenvalue, 0.5);
+    EXPECT_EQ(defaults.structural.reg_min_rank, 5);
 }
 
 TEST(StructuralPriors, InterSegmentPlaneFactorJacobiansAndFarOriginStability)
@@ -1675,6 +1697,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeConnectsStraightWallAndReject
     auto run_case = [&](const double bend_deg, const double tilt_const_deg, const double odom_pitch_drift_deg,
                         const bool use_grav_hint, std::size_t& bridges_out, double& bridge_sn_deg_out) {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 4.0;
@@ -1799,6 +1822,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeReducesMultiSegmentPitchDrift
     auto run_corridor = [&](const bool enable_bridge, double& final_pitch_deg_out,
                             double& final_z_err_out, std::size_t& bridges_out) {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 6.0;
@@ -1883,6 +1907,7 @@ TEST(PgoDiagnostics, ArbitrationDoesNotCapWithoutResidualStats)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_arbitration_min_plane_tracks = 2;
     config.gravity_arb_min_chain_span_m = 0.0;
     config.gravity_arb_min_consistent_frames = 1;
@@ -1956,6 +1981,7 @@ TEST(PgoDiagnostics, ArbitrationRejectsShortSpanTracks)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_arbitration_min_plane_tracks = 2;
     config.gravity_arb_min_chain_span_m = 4.0;
     config.gravity_arb_min_consistent_frames = 1;
@@ -2015,6 +2041,7 @@ TEST(PgoDiagnostics, ArbitrationRejectsShortSpanTracks)
 TEST(StructuralPriorManagerTest, UninflatedResidualAvoidsCircularityAndArbDownweightsNonAnchorOnly)
 {
     pgo::StructuralPriorConfig cfg;
+    cfg.structural_backend_mode = "legacy_anchored";
     cfg.enable_plane_priors = true;
     cfg.plane_min_track_obs = 2;
     cfg.plane_normal_sigma_deg = 2.0;
@@ -2117,6 +2144,7 @@ TEST(PgoDiagnostics, BidirectionalArbitrationDownweightsNoisyPlanes)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.enable_bidirectional_plane_downweight = true;
     config.plane_arb_gain = 1.0;
     config.plane_arb_max_sigma_scale = 3.0;
@@ -2189,6 +2217,7 @@ TEST(PgoDiagnostics, ArbitrationLoopOverrideExpiresOutsideWindow)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_arb_min_chain_span_m = 0.5;
     config.gravity_arb_min_consistent_frames = 2;
     config.gravity_arb_loop_window_kfs = 2;
@@ -2274,6 +2303,7 @@ TEST(PgoDiagnostics, GravityActiveAbove15DegWithAdaptiveHuber)
     config.gravity_mu_thresh = 1.0;
     config.gravity_mu_hard_cutoff = 50.0;
     config.enable_prior_arbitration = true;
+    config.enable_legacy_u_struct_cap = true;
     config.gravity_max_att_res_deg = 0.0;
     config.gravity_arb_deadzone_lo_deg = 1.8;
     config.gravity_arb_deadzone_hi_deg = 2.6;
@@ -2351,6 +2381,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeMultiObsRejectsFalsePositiveA
     // Part A: Child seam frame k=3 matches parent (0 deg), but k=4 offsets by 0.45 m -> multi-obs gating rejects!
     {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 4.0;
@@ -2390,6 +2421,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeMultiObsRejectsFalsePositiveA
     // Part B: With plane_bridge_use_uncertainty_scale = true and loose odom uncertainty, bridge sn > base 1.5 deg!
     {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 4.0;
@@ -2471,6 +2503,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeRejectsCurvedChainAndNoisyPar
     // Part A: Hop 1 (0 -> 1.8 deg <= 2.0, <= 3.5) succeeds; Hop 2 (1.8 -> 3.6 deg, pairwise <= 2.0, root > 3.5) is rejected!
     {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 4.0;
@@ -2506,6 +2539,7 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeRejectsCurvedChainAndNoisyPar
     // Part B: Noisy parent segment (mean norm_res > 0.45) is rejected from bridging
     {
         pgo::StructuralPriorConfig cfg;
+        cfg.structural_backend_mode = "legacy_anchored";
         cfg.enable_plane_priors = true;
         cfg.plane_min_track_obs = 2;
         cfg.plane_max_segment_arc_m = 4.0;
@@ -2537,5 +2571,110 @@ TEST(StructuralPriorManagerTest, InterSegmentBridgeRejectsCurvedChainAndNoisyPar
         }
         EXPECT_EQ(manager.totalPlaneBridgesAdded(), 0u);
     }
+}
+
+TEST(TroM4Lite, M4LiteDefaultPathDisablesLegacyS8AndGainKnobs)
+{
+    const PgoConfig defaults;
+    EXPECT_FALSE(defaults.enable_bidirectional_plane_downweight);
+    EXPECT_FALSE(defaults.enable_legacy_u_struct_cap);
+    EXPECT_DOUBLE_EQ(defaults.gravity_huber_k_drift, 1.345);
+    EXPECT_EQ(defaults.structural.structural_backend_mode, "gauge_free");
+    EXPECT_EQ(defaults.structural.reg_min_rank, 5);
+    EXPECT_DOUBLE_EQ(defaults.structural.reg_min_norm_eigenvalue, 0.5);
+    EXPECT_DOUBLE_EQ(defaults.structural.reg_min_structural_gain, 0.0);
+
+    // Run default PgoBackend on the 2-wall corridor drift scenario and verify:
+    //   1) legacy u_struct_cap does not trigger (arb_capped == 0)
+    //   2) odom_nis_* and pgo_final_pos_cov.csv are exported with valid finite values
+    char pattern[] = "/tmp/fastlio_m4lite_defaults_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+    PgoConfig config;
+    config.enabled = true;
+    config.enable_gravity_factors = true;
+    config.enable_mu_gravity_gating = true;
+    config.gravity_mu_thresh = 1.0;
+    config.gravity_mu_hard_cutoff = 50.0;
+    config.enable_prior_arbitration = true;
+    config.gravity_arbitration_struct_sigma_scale = 2.0;
+    config.gravity_arbitration_min_plane_tracks = 2;
+    config.gravity_arbitration_strong_drift_ratio = 2.0;
+    config.gravity_arb_max_struct_norm_res = 0.8;
+    config.gravity_arb_min_chain_span_m = 2.0;
+    config.gravity_arb_deadzone_lo_deg = 1.8;
+    config.gravity_arb_deadzone_hi_deg = 2.6;
+    config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_drift_confirm_frames = 3;
+    config.gravity_consensus_frames = 3;
+    config.gravity_consensus_max_spread_deg = 1.5;
+    config.gravity_max_att_res_deg = 15.0;
+    config.structural.enable_plane_priors = true;
+    config.structural.plane_min_track_obs = 2;
+    config.diagnostics_directory = directory;
+
+    auto make_corridor = []() {
+        auto c = boost::make_shared<pcl::PointCloud<PointType>>();
+        for(double x = -3.0; x <= 3.0; x += 0.25)
+        {
+            for(double z = -1.2; z <= 2.4; z += 0.25)
+            {
+                PointType l{}, r{};
+                l.x = static_cast<float>(x); l.y = 2.5f;  l.z = static_cast<float>(z);
+                r.x = static_cast<float>(x); r.y = -2.5f; r.z = static_cast<float>(z);
+                c->push_back(l);
+                c->push_back(r);
+            }
+        }
+        return c;
+    };
+
+    {
+        PgoBackend backend(config);
+        backend.start();
+        const double pitches_deg[10] = {0.0, 0.0, 0.0, 2.5, 2.5, 2.5, 2.5, 1.0, 0.5, 0.2};
+        for(int i = 0; i < 10; ++i)
+        {
+            auto kf = keyframe(1.0 + i, pitches_deg[i] * M_PI / 180.0);
+            kf.odom_pose_lidar = Eigen::Translation3d(1.0 * i, 0.0, 0.0) *
+                Eigen::AngleAxisd(pitches_deg[i] * M_PI / 180.0, Eigen::Vector3d::UnitY());
+            kf.cloud_lidar = make_corridor();
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.mu.setConstant(0.1);
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+        const auto nis_all = backend.computeOdomNisSummary(0);
+        const auto nis_win = backend.computeOdomNisSummary(4);
+        EXPECT_EQ(nis_all.count, 9u);
+        EXPECT_EQ(nis_win.count, 4u);
+        EXPECT_TRUE(std::isfinite(nis_all.mean));
+        EXPECT_GE(nis_all.mean, 0.0);
+        EXPECT_GE(nis_all.in99_ratio, 0.0);
+        EXPECT_LE(nis_all.in99_ratio, 1.0);
+    }
+
+    const auto gravity = readCsv(directory + "/gravity.csv");
+    ASSERT_EQ(gravity.size(), 11u);
+    for(std::size_t row = 1; row < gravity.size(); ++row)
+    {
+        EXPECT_EQ(gravity[row][31], "0"); // legacy arb_capped must stay disabled on default path
+    }
+    const auto final_rows = readCsv(directory + "/pgo_final.csv");
+    ASSERT_EQ(final_rows.size(), 2u);
+    EXPECT_EQ(final_rows[0].back(), "odom_nis_in99_ratio");
+    EXPECT_EQ(final_rows[1][final_rows[1].size() - 4], "9"); // odom_nis_count
+    EXPECT_EQ(final_rows[1][17], "0"); // reg_rejected_low_gain == 0 when reg_min_structural_gain == 0.0
+
+    const auto pos_cov_rows = readCsv(directory + "/pgo_final_pos_cov.csv");
+    ASSERT_EQ(pos_cov_rows.size(), 11u);
+    EXPECT_EQ(pos_cov_rows[0][0], "id");
+    std::filesystem::remove_all(directory);
 }
 }

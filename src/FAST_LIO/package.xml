@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package>
   <name>fast_lio</name>
-  <version>0.5.5</version>
+  <version>0.5.6</version>
 
   <description>
     FAST_LIO_SAM: Degeneracy-aware LiDAR-Inertial SLAM with dual ikd-Tree / VoxelMap++

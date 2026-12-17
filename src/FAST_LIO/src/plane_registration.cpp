@@ -451,9 +451,9 @@ PlaneRegistrationResult registerPlaneConstellations(
     }
     const int r = static_cast<int>(keep_cols.size());
     res.rank = r;
-    if(r <= 0)
+    if(r <= 0 || r < std::max(1, config.min_rank))
     {
-        res.reject_reason = "zero_rank";
+        res.reject_reason = (r <= 0) ? "zero_rank" : "low_rank";
         return res;
     }
 
@@ -480,9 +480,201 @@ PlaneRegistrationResult registerPlaneConstellations(
         res.W_r.col(j) = D_L * eig_f.eigenvectors().col(idx);
         res.precisions_r(j) = eig_f.eigenvalues()(idx);
     }
+    res.delta_S = res.W_r * res.precisions_r.asDiagonal() * res.W_r.transpose();
+    res.delta_S = 0.5 * (res.delta_S + res.delta_S.transpose());
+    res.effective_rank = r;
     res.success = true;
     res.reject_reason = "verified";
     return res;
+}
+
+RegistrationGainMetrics evaluateRegistrationStructuralGain(
+    const PlaneRegistrationResult& reg,
+    const Matrix6& prior_rel_cov,
+    const double min_gain_thresh)
+{
+    RegistrationGainMetrics out;
+    const Eigen::Index r = reg.W_r.cols();
+    if(!reg.success || r <= 0 || reg.W_r.rows() != 6 || reg.precisions_r.size() != r)
+        return out;
+    if(!reg.W_r.allFinite() || !reg.precisions_r.allFinite() || !prior_rel_cov.allFinite())
+        return out;
+
+    const Matrix6 cov_sym = 0.5 * (prior_rel_cov + prior_rel_cov.transpose());
+    Eigen::SelfAdjointEigenSolver<Matrix6> eig_cov(cov_sym);
+    if(eig_cov.info() != Eigen::Success || !eig_cov.eigenvalues().allFinite())
+        return out;
+    Eigen::Matrix<double, 6, 1> cov_evals = eig_cov.eigenvalues();
+    for(int i = 0; i < 6; ++i)
+        cov_evals(i) = std::max(1e-12, cov_evals(i));
+    const Matrix6 safe_cov =
+        eig_cov.eigenvectors() * cov_evals.asDiagonal() * eig_cov.eigenvectors().transpose();
+
+    Eigen::VectorXd sqrt_prec(r);
+    for(Eigen::Index j = 0; j < r; ++j)
+        sqrt_prec(j) = std::sqrt(std::max(1e-12, reg.precisions_r(j)));
+
+    const Eigen::Matrix<double, 6, Eigen::Dynamic> S_sqrt =
+        reg.W_r * sqrt_prec.asDiagonal(); // S_sqrt * S_sqrt^T == delta_S
+    Eigen::MatrixXd G_r = S_sqrt.transpose() * safe_cov * S_sqrt;
+    G_r = 0.5 * (G_r + G_r.transpose());
+
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig_g(G_r);
+    if(eig_g.info() != Eigen::Success || !eig_g.eigenvalues().allFinite())
+        return out;
+
+    out.mode_gains = eig_g.eigenvalues();
+    out.G_eigvecs = eig_g.eigenvectors();
+    for(Eigen::Index k = 0; k < r; ++k)
+    {
+        out.mode_gains(k) = std::max(0.0, out.mode_gains(k));
+        out.shannon_gain += 0.5 * std::log1p(out.mode_gains(k));
+        if(out.mode_gains(k) >= min_gain_thresh)
+            ++out.passing_modes;
+    }
+    out.gain_min = out.mode_gains(0);
+    out.gain_max = out.mode_gains(r - 1);
+
+    // Weakest prior direction strictly inside span(W_r) (orthogonal to any nullspace of delta_S)
+    Eigen::HouseholderQR<Eigen::Matrix<double, 6, Eigen::Dynamic>> qr(reg.W_r);
+    const Eigen::Matrix<double, 6, Eigen::Dynamic> Q_r =
+        qr.householderQ() * Eigen::MatrixXd::Identity(6, r);
+    Eigen::MatrixXd cov_sub = Q_r.transpose() * safe_cov * Q_r;
+    cov_sub = 0.5 * (cov_sub + cov_sub.transpose());
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig_sub(cov_sub);
+    if(eig_sub.info() != Eigen::Success || !eig_sub.eigenvalues().allFinite())
+        return out;
+
+    const double max_sub_var = std::max(1e-12, eig_sub.eigenvalues()(r - 1));
+    const Eigen::Matrix<double, 6, 1> u_weak = Q_r * eig_sub.eigenvectors().col(r - 1);
+    const double dir_info = (S_sqrt.transpose() * u_weak).squaredNorm();
+    out.gain_weak_prior = max_sub_var * dir_info;
+    out.valid = std::isfinite(out.gain_weak_prior) && std::isfinite(out.shannon_gain);
+    return out;
+}
+
+bool applyStructuralGainGate(
+    PlaneRegistrationResult& reg,
+    const Matrix6& prior_rel_cov,
+    const PlaneRegistrationConfig& config)
+{
+    if(!reg.success)
+        return false;
+
+    const double thresh = std::max(0.0, config.min_structural_gain);
+    const RegistrationGainMetrics metrics =
+        evaluateRegistrationStructuralGain(reg, prior_rel_cov, thresh);
+    reg.gain_min = metrics.gain_min;
+    reg.gain_weak_prior = metrics.gain_weak_prior;
+    reg.gain_max = metrics.gain_max;
+    reg.shannon_gain = metrics.shannon_gain;
+
+    if(!metrics.valid)
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "gain_eval_failed";
+        return false;
+    }
+
+    if(thresh <= 0.0)
+    {
+        reg.effective_rank = reg.rank;
+        return true;
+    }
+
+    if(reg.rank < std::max(1, config.min_rank))
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "low_rank";
+        return false;
+    }
+
+    if(!config.prune_redundant_gain_modes)
+    {
+        if(metrics.gain_weak_prior < thresh)
+        {
+            reg.success = false;
+            reg.effective_rank = 0;
+            reg.reject_reason = "low_structural_gain";
+            return false;
+        }
+        reg.effective_rank = reg.rank;
+        return true;
+    }
+
+    // M3.5b: Prune redundant eigenmodes of G_r (mu_k < thresh), preserving exact PSD sub-factor.
+    std::vector<Eigen::Index> keep_modes;
+    const Eigen::Index r = metrics.mode_gains.size();
+    for(Eigen::Index k = r - 1; k >= 0; --k)
+    {
+        if(metrics.mode_gains(k) >= thresh)
+            keep_modes.push_back(k);
+    }
+    const int r_eff = static_cast<int>(keep_modes.size());
+    if(r_eff <= 0 || r_eff < std::max(1, config.min_rank))
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = (r_eff <= 0) ? "low_structural_gain" : "low_rank";
+        return false;
+    }
+
+    if(r_eff < r)
+    {
+        Eigen::VectorXd sqrt_prec(r);
+        for(Eigen::Index j = 0; j < r; ++j)
+            sqrt_prec(j) = std::sqrt(std::max(1e-12, reg.precisions_r(j)));
+        const Eigen::Matrix<double, 6, Eigen::Dynamic> S_sqrt = reg.W_r * sqrt_prec.asDiagonal();
+
+        Eigen::Matrix<double, 6, Eigen::Dynamic> new_W(6, r_eff);
+        Eigen::VectorXd new_prec(r_eff);
+        double new_shannon = 0.0;
+        double new_min_gain = std::numeric_limits<double>::infinity();
+        double new_max_gain = 0.0;
+        int valid_cols = 0;
+        for(int j = 0; j < r_eff; ++j)
+        {
+            const Eigen::Index k = keep_modes[static_cast<std::size_t>(j)];
+            const Eigen::Matrix<double, 6, 1> w_scaled = S_sqrt * metrics.G_eigvecs.col(k);
+            const double norm_sq = w_scaled.squaredNorm();
+            if(norm_sq <= 1e-12)
+                continue;
+            new_W.col(valid_cols) = w_scaled / std::sqrt(norm_sq);
+            new_prec(valid_cols) = norm_sq;
+            const double gk = metrics.mode_gains(k);
+            new_shannon += 0.5 * std::log1p(gk);
+            new_min_gain = std::min(new_min_gain, gk);
+            new_max_gain = std::max(new_max_gain, gk);
+            ++valid_cols;
+        }
+        if(valid_cols <= 0 || valid_cols < std::max(1, config.min_rank))
+        {
+            reg.success = false;
+            reg.effective_rank = 0;
+            reg.reject_reason = "low_structural_gain";
+            return false;
+        }
+        reg.W_r = new_W.leftCols(valid_cols);
+        reg.precisions_r = new_prec.head(valid_cols);
+        reg.delta_S = reg.W_r * reg.precisions_r.asDiagonal() * reg.W_r.transpose();
+        reg.delta_S = 0.5 * (reg.delta_S + reg.delta_S.transpose());
+        reg.rank = valid_cols;
+        reg.effective_rank = valid_cols;
+        reg.gain_min = new_min_gain;
+        reg.gain_max = new_max_gain;
+        reg.shannon_gain = new_shannon;
+        const RegistrationGainMetrics pruned_metrics =
+            evaluateRegistrationStructuralGain(reg, prior_rel_cov, thresh);
+        if(pruned_metrics.valid)
+            reg.gain_weak_prior = pruned_metrics.gain_weak_prior;
+    }
+    else
+    {
+        reg.effective_rank = r;
+    }
+    return true;
 }
 
 } // namespace pgo
