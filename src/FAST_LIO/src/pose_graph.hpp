@@ -1,37 +1,15 @@
+#ifndef POSE_GRAPH_H_
+#define POSE_GRAPH_H_
+
 /***
  * This file is an extension of FAST-LIO2.
  * Developer: XresKing Howard <XresKing1109935337@outlook.com>
-
  * This file implements loop detection and pose graph optimization.
- * As non-invasively modifying pgo seemed impossible, I will do serveal 
- * changes to originanl code of FAST-LIO2(mainly in laserMapping.cpp and its
- * includes), each change begin with the same annotate and also end with
- * the same.
- ****/
- /****
- * [PGO MODIFICATION BEGIN: graph]
- ****/
- /*
-  🟦🟦🟦🟦🟦🟦🟦
-  🟦🟦🟫🟫🟫🟦🟦
-  🟦🟦⬛️🟫⬛️🟦🟦
-  🟦🟦🟫🟫🟫🟦🟦
-  🟦🟫🟨🟨🟨🟫🟦
-  🟦🟫🟨24🟨🟫🟦
-  🟦🏀🟨🟨🟨🟫🟦
-  🟦🟦🟫🟦🟫🟦🟦
-  🟦🟦🟫🟦🟫🟦🟦
-  🟦🟦🟦🟦🟦🟦🟦
-  */
-  /****
- * [PGO MODIFICATION END: graph]
- ****/
+ */
+
+#include <Eigen/Dense>
 #include <Eigen/Geometry>
-#include <Eigen/src/Core/Matrix.h>
 #include <gtsam/linear/NoiseModel.h>
-#include <pcl/point_types.h>
-#ifndef POSE_GRAPH_H_
-#define POSE_GRAPH_H_
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
@@ -102,9 +80,10 @@ struct KeyFrameData {
 
     void reset(void)
     {
-        id    = 0;
+        id = 0;
         session_id = 0;
         export_id = 0;
+        session_generation = 0;
         stamp = 0.0;
         odom_pose_lidar = Eigen::Isometry3d::Identity();
         cloud_lidar.reset();
@@ -167,7 +146,7 @@ struct PgoConfig {
     int diagnostic_full_graph_interval = 50;
 
     bool publish_global_map      = true;
-    double global_map_voxel_lear = 0.1;
+    double global_map_voxel_leaf = 0.1;
     bool enable_gravity_factors = false;
     bool enable_robust_odom = false;
     double gravity_factor_sigma_deg = 3.0;
@@ -252,16 +231,6 @@ struct FrozenSession
     gtsam::Values estimates;
 };
 
-struct CrossSessionStitch
-{
-    std::size_t session_a_id = 0;
-    std::size_t kf_a_id = 0;
-    std::size_t session_b_id = 0;
-    std::size_t kf_b_id = 0;
-    Eigen::Isometry3d relative_pose_a_from_b = Eigen::Isometry3d::Identity();
-    double fitness_score = 0.0;
-};
-
 struct ArchivedSessionSnapshot {
     Eigen::Isometry3d world_from_session = Eigen::Isometry3d::Identity();
     std::vector<pcl::PointCloud<PointType>::ConstPtr> clouds;
@@ -294,8 +263,6 @@ public:
     std::vector<Eigen::Isometry3d> getOptimizedPoses() const;
     std::vector<KeyFrameData> getKeyframesSnapshot() const;
     std::vector<LoopConstraint> getLoopConstraints() const;
-    bool isKeyframe() const;
-    void setKeyframe(bool flg);
     std::size_t getGraphVersion() const {return graph_version_.load(std::memory_order_acquire);};
     struct OdomNisSummary
     {
@@ -356,13 +323,11 @@ private:
     void applyVerifiedLoopConstraint(const KeyFrameData& current_kf, const LoopConstraint& verified_loop);
     bool processKeyframe(KeyFrameData keyframe);
     void addOdomFactor(const KeyFrameData& previous, const KeyFrameData& current);
-    void addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData& previous, const KeyFrameData& current);
     std::vector<std::size_t> detectLoopCandidates(const KeyFrameData& current) const;
     std::vector<std::size_t> detectLoopCandidatesInFrames(
         const KeyFrameData& current,
         const std::vector<LoopFrameSnapshot>& frames,
         const Eigen::Isometry3d& map_to_odom) const;
-    pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmap(std::size_t candidate_index) const;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmapInFrames(
         const std::vector<LoopFrameSnapshot>& frames,
         std::size_t candidate_index) const;
@@ -405,14 +370,15 @@ private:
     void writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& factors,
                                   const gtsam::Values& values, const char* phase,
                                   std::size_t offset = 0);
+    OdomNisSummary computeOdomNisSummaryLocked(std::size_t window_size = 0) const;
 
 private:
     PgoConfig config_;
     std::thread worker_thread_;
     std::atomic<bool> running_{false};
+    bool finalized_ = false;
     std::thread loop_worker_thread_;
     std::atomic<bool> loop_running_{false};
-    std::atomic<bool> loop_worker_busy_{false};
     mutable std::mutex loop_mutex_;
     std::condition_variable loop_cv_;
     bool has_pending_loop_job_ = false;
@@ -454,7 +420,6 @@ private:
     Eigen::Isometry3d map_to_odom_ = Eigen::Isometry3d::Identity();
     
     std::atomic<std::size_t> graph_version_{0};
-    std::atomic<bool> is_keyframe_{false};
 
     gtsam::ISAM2 isam_;
     gtsam::NonlinearFactorGraph graph_;
@@ -486,12 +451,12 @@ private:
     double last_cross_stitch_attempt_stamp_ = -1e9;
     int cross_stitch_attempts_ = 0;
     std::vector<FrozenSession> archived_sessions_;
-    std::vector<CrossSessionStitch> cross_session_stitches_;
     bool has_pending_reset_ = false;
     pgo::FrontendResetCommand pending_reset_;
     int recovery_healthy_count_ = 0;
     std::ofstream keyframe_log_, pose_history_log_, batch_log_, factor_log_;
     std::ofstream loop_log_, gravity_log_, residual_log_;
+    std::atomic<bool> loop_log_enabled_{false};
     std::size_t last_pose_history_batch_ = 0;
     pgo::StructuralPriorManager structural_priors_;
     gtsam::FactorIndices pending_remove_factor_indices_;

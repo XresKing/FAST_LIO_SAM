@@ -166,8 +166,8 @@ void degen::Logger::write(const GeometryMetrics &geo,
     for (int i = 0; i < 3; ++i) fout_ << ',' << (gv ? geo.lambda_r[i] : 0.0);
     for (int i = 0; i < 3; ++i) fout_ << ',' << (gv ? geo.v_t_min(i) : 0.0);
     for (int i = 0; i < 3; ++i) fout_ << ',' << (gv ? geo.v_r_min(i) : 0.0);
-    fout_ << ',' << (gv && geo.degenrate_trans ? 1 : 0)
-          << ',' << (gv && geo.degenrate_rot   ? 1 : 0);
+    fout_ << ',' << (gv && geo.degenerate_trans ? 1 : 0)
+          << ',' << (gv && geo.degenerate_rot   ? 1 : 0);
 
     fout_ << ',' << (grav.quiet ? 1 : 0)
           << ',' << grav.acc_norm_mean
@@ -217,14 +217,14 @@ void degen::printConsole(const GeometryMetrics &geo,
     static fastlio_log::RateGate summary_gate;
     static fastlio_log::RateGate warning_gate;
     static int previous_state = -1;
-    const int state = geo.valid ? (geo.degenrate_trans ? 1 : 0) + (geo.degenrate_rot ? 2 : 0) : 4;
+    const int state = geo.valid ? (geo.degenerate_trans ? 1 : 0) + (geo.degenerate_rot ? 2 : 0) : 4;
     const double now = ros::WallTime::now().toSec();
     // Transitions are emitted once; repeated degradation is reminded at low rate.
     if(warning_gate.ready(now, 5.0, state != previous_state))
     {
         if(state != 0)
         {
-            FL_WARN("STATUS", "geometry_degraded", "valid=" << geo.valid << " translation=" << geo.degenrate_trans << " rotation=" << geo.degenrate_rot);
+            FL_WARN("STATUS", "geometry_degraded", "valid=" << geo.valid << " translation=" << geo.degenerate_trans << " rotation=" << geo.degenerate_rot);
         }
         else if(previous_state > 0)
         {

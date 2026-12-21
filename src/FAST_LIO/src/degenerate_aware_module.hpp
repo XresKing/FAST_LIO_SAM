@@ -1,10 +1,7 @@
 #ifndef DEGENERATE_AWARE_MODULE_HPP_
 #define DEGENERATE_AWARE_MODULE_HPP_
 
-// #include <Eigen/src/Core/Matrix.h>
 #include <Eigen/Dense>
-//#include <Eigen/src/Core/Matrix.h>
-#include <Eigen/src/Core/Matrix.h>
 #include <string>
 #include <fstream>
 #include <cstdint>
@@ -107,7 +104,6 @@ namespace degen {
         double mu[6]            = {0.0};   // 升序
         Eigen::Matrix<double, 6, 6> V           = Eigen::Matrix<double, 6, 6>::Identity();  // 广义特征向量（统一基，V^T A_prior V = I）
         Eigen::Matrix<double, 6, 6> Lambda_body = Eigen::Matrix<double, 6, 6>::Identity();  // 未归一化的量测信息矩阵，给 GTSAM 后端用
-        Eigen::Matrix<double, 6, 6> M_prior     = Eigen::Matrix<double, 6, 6>::Identity();  // 收紧先验的相似变换（h_x 的基）
 
         // IMU 体系下的方向（x 前进 / y 俯仰），
         // 用 state_point.rot 转回世界系。
@@ -121,8 +117,8 @@ namespace degen {
         int effect_feat_num     = 0;
         bool valid              = false;  // 本帧诊断量是否有效（点数不足时为 false）
 
-        bool degenrate_trans    = false;
-        bool degenrate_rot      = false;
+        bool degenerate_trans   = false;
+        bool degenerate_rot     = false;
     };
 
     struct GravityMetrics {

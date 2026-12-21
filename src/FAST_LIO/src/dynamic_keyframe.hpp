@@ -77,10 +77,6 @@ struct DynamicKeyframeDecision
     bool high_leverage_links = false;
 };
 
-// Inverse of imuToLidarJacobian: maps right-local LiDAR Pose3 tangent [omega_L, v_L]
-// to IMU local perturbation [dp_I, dtheta_I].
-Matrix6 lidarToImuJacobian(const Eigen::Isometry3d& imu_T_lidar);
-
 // SE(3) logarithmic map returning right-local tangent [omega, v] matching GTSAM Pose3::Logmap.
 Eigen::Matrix<double, 6, 1> se3Log(const Eigen::Isometry3d& relative_pose);
 

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -57,6 +58,7 @@ class RateGate
 public:
     bool ready(double now, double interval, bool changed = false)
     {
+        std::lock_guard<std::mutex> lock(mutex_);
         if(changed || !has_last_ || now < last_ || now - last_ >= interval)
         {
             has_last_ = true;
@@ -66,6 +68,7 @@ public:
         return false;
     }
 private:
+    std::mutex mutex_;
     bool has_last_ = false;
     double last_ = 0.0;
 };

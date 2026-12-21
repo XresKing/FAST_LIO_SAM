@@ -989,5 +989,130 @@ TEST(TroM4Lite, M4LiteSyntheticGaussianNeesAndNisMatchChi2Band)
     EXPECT_GE(nis6_in99_ratio, 0.94);
 }
 
+TEST(TroStructuralP0P2, GaugeFreeCylinderAccumulatesMultiFrame)
+{
+    pgo::StructuralPriorConfig cfg;
+    cfg.enable_plane_priors = true;
+    cfg.structural_backend_mode = "gauge_free";
+    cfg.enable_cylinder_priors = true;
+    cfg.cylinder_min_points = 24;
+    cfg.cylinder_min_radius_m = 1.0;
+    cfg.cylinder_max_radius_m = 5.0;
+    cfg.cylinder_max_gap_keyframes = 4;
+    cfg.cylinder_max_segment_arc_m = 20.0;
+
+    pgo::StructuralPriorManager mgr(cfg);
+    auto cloud = pcl::PointCloud<pcl::PointXYZINormal>::Ptr(
+        new pcl::PointCloud<pcl::PointXYZINormal>());
+    constexpr double kRadius = 2.5;
+    constexpr int kAngles = 36;
+    constexpr double kPi = 3.14159265358979323846;
+    for(double x : {-1.2, -0.6, 0.0, 0.6, 1.2})
+    {
+        for(int k = 0; k < kAngles; ++k)
+        {
+            const double th = 2.0 * kPi * static_cast<double>(k) / static_cast<double>(kAngles);
+            pcl::PointXYZINormal pt;
+            pt.x = static_cast<float>(x);
+            pt.y = static_cast<float>(kRadius * std::cos(th));
+            pt.z = static_cast<float>(kRadius * std::sin(th));
+            cloud->push_back(pt);
+        }
+    }
+
+    pgo::GeometrySnapshot geom;
+    geom.valid = true;
+    geom.mu_valid = true;
+    geom.mu.setConstant(0.1);
+    geom.V_t_imu = Eigen::Matrix3d::Identity();
+    geom.imu_T_lidar = Eigen::Isometry3d::Identity();
+
+    gtsam::ISAM2 isam;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values init, opt;
+    const Eigen::Vector3d g_down(0.0, 0.0, -1.0);
+
+    for(std::size_t k = 0; k < 3; ++k)
+    {
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        pose.translation().x() = static_cast<double>(k) * 1.5;
+        init.insert(gtsam::Symbol('x', k), gtsam::Pose3(gtsam::Rot3(), pose.translation()));
+        const auto rep = mgr.processKeyframe(
+            k, static_cast<double>(k) * 1.5, pose, cloud, geom, &g_down, false,
+            isam, graph, init, opt, nullptr, 1.0, &pose);
+        EXPECT_TRUE(rep.cylinder_detected);
+        if(k == 0)
+        {
+            EXPECT_EQ(rep.cylinder_segments_created, 1);
+            EXPECT_EQ(rep.cylinder_factors_added, 0);
+        }
+        else
+        {
+            EXPECT_EQ(rep.cylinder_segments_created, 0);
+            EXPECT_EQ(rep.cylinder_factors_added, 1);
+        }
+    }
+    EXPECT_EQ(mgr.totalCylinderFactorsAdded(), 2u);
+}
+
+TEST(TroStructuralP0P2, GaugeFreeArbitrationScaleInflatesCovariance)
+{
+    pgo::StructuralPriorConfig cfg;
+    cfg.enable_plane_priors = true;
+    cfg.structural_backend_mode = "gauge_free";
+    cfg.enable_cylinder_priors = false;
+    cfg.plane_min_track_obs = 2;
+    cfg.plane_min_points = 30;
+    cfg.plane_dcs_c = 100.0; // keep quadratic regime clear for scaling check
+
+    auto cloud = pcl::PointCloud<pcl::PointXYZINormal>::Ptr(
+        new pcl::PointCloud<pcl::PointXYZINormal>());
+    for(int ix = -10; ix <= 10; ++ix)
+    {
+        for(int iy = -10; iy <= 10; ++iy)
+        {
+            pcl::PointXYZINormal pt;
+            pt.x = 0.2f * ix;
+            pt.y = 0.2f * iy;
+            pt.z = -1.0f + 0.001f * (((ix + iy) & 1) ? 1.0f : -1.0f);
+            cloud->push_back(pt);
+        }
+    }
+
+    pgo::GeometrySnapshot geom;
+    geom.valid = true;
+    geom.mu_valid = true;
+    geom.mu.setConstant(0.1);
+    geom.imu_T_lidar = Eigen::Isometry3d::Identity();
+    const Eigen::Vector3d g_down(0.0, 0.0, -1.0);
+
+    auto runWithScale = [&](double arb_scale) -> double {
+        pgo::StructuralPriorManager mgr(cfg);
+        gtsam::ISAM2 isam;
+        gtsam::NonlinearFactorGraph graph;
+        gtsam::Values init, opt;
+        for(std::size_t k = 0; k < 2; ++k)
+        {
+            Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+            pose.translation().x() = static_cast<double>(k) * 0.5;
+            init.insert(gtsam::Symbol('x', k), gtsam::Pose3(gtsam::Rot3(), pose.translation()));
+            mgr.processKeyframe(
+                k, static_cast<double>(k) * 0.5, pose, cloud, geom, &g_down, false,
+                isam, graph, init, opt, nullptr, arb_scale, &pose);
+        }
+        EXPECT_GT(graph.size(), 0u);
+        gtsam::Values perturbed;
+        perturbed.insert(gtsam::Symbol('x', 0), gtsam::Pose3::identity());
+        perturbed.insert(gtsam::Symbol('x', 1),
+                         gtsam::Pose3(gtsam::Rot3::Ry(0.03), gtsam::Point3(0.5, 0.0, 0.0)));
+        return graph.error(perturbed);
+    };
+
+    const double err_base = runWithScale(1.0);
+    const double err_scaled = runWithScale(3.0);
+    EXPECT_GT(err_base, 0.0);
+    EXPECT_LT(err_scaled, err_base * 0.5);
+}
+
 
 } // namespace

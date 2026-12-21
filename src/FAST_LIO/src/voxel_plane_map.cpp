@@ -575,7 +575,7 @@ void VoxelPlaneMap::insertPointIntoNode(OctoTreeNode& node,
     }
 }
 
-void VoxelPlaneMap::dissolveMergedGroup(const std::shared_ptr<MergedPlaneGroup>& group)
+void VoxelPlaneMap::dissolveMergedGroup(std::shared_ptr<MergedPlaneGroup> group)
 {
     if(!group) return;
     for(const auto& k : group->member_keys)
@@ -1047,6 +1047,8 @@ int VoxelPlaneMap::evictOutsideBox(const Eigen::Vector3d& center_world,
                                            std::abs(c.z() - center_world.z())});
         if(dist_cheb > max_half)
         {
+            if(it->second.merged_group)
+                dissolveMergedGroup(it->second.merged_group);
             it = root_map_.erase(it);
             evicted++;
         }
@@ -1071,7 +1073,16 @@ int VoxelPlaneMap::evictOutsideBox(const Eigen::Vector3d& center_world,
                          entries.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
         for(size_t i = 0; i < to_remove; ++i)
-            evicted += static_cast<int>(root_map_.erase(entries[i].second));
+        {
+            auto it = root_map_.find(entries[i].second);
+            if(it != root_map_.end())
+            {
+                if(it->second.merged_group)
+                    dissolveMergedGroup(it->second.merged_group);
+                root_map_.erase(it);
+                evicted++;
+            }
+        }
     }
 
     return evicted;

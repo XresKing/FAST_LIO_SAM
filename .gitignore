@@ -11,6 +11,7 @@ Testing/
 bags/
 docs/*
 !docs/tro_theory_notes.md
+!docs/architecture.md
 *.bag
 *.log
 *.pcd

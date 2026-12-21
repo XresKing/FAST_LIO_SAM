@@ -1,4 +1,4 @@
-# FAST_LIO_SAM (v0.5.6)
+# FAST_LIO_SAM (v0.5.7)
 
 基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**无规范（gauge-free）Schur 消元平面轨因子（`SmartPlaneTrackFactor` / `RelativePlaneFactor`）**、**质心枢轴 $3\times 3$ 平面切空间全协方差**、**命题 1 完整 $SO(3)$ 旋转可观测性门控（`reg_min_rank = 5`）部分秩星座配准桥因子（`PlaneRegistrationFactor`）**，并在 **`v0.5.6`（M3.5 / M4-lite IEEE TIM 冻结基线）** 中完成默认配置收敛（移除 3 项退化 S8 启发式旋钮默认激活、消除热路径 `Marginals` 增益计算开销）与 **在线 6-DoF 相对里程计 NIS / 离线真值 3-DoF 平移 NEES** 一致性校验。
 
@@ -27,6 +27,8 @@
 ---
 
 ## 系统架构概览
+
+> 完整模块化架构图、线程边界 `flowchart`、核心类 `classDiagram`、生命周期时序图与源码结构审计见 [docs/architecture.md](docs/architecture.md)。
 
 ```mermaid
 flowchart LR
@@ -210,6 +212,7 @@ python3 src/FAST_LIO/tools/eval_strict_campaign.py \
 - **`v0.5.4`**：完成算法收敛：升级 S8 v4 真双向先验仲裁（累计链长+5帧未膨胀滑动残差窗+20帧回环窗+50帧锁存上限、对称 `r_g/r_p` 平面降权、漂移自适应 `Huber`、`gravity_max_att_res_deg: 0.0` 去硬悬崖）与 Bridge v2 假阳性治理（子段多帧独立观测门控、增量协方差/弧长缩放、父段质量门控与链根弯曲守卫），统一采用固定参考帧数评测并补齐 3 遍 E1'–E5' 全量实验（公开 4 套件 / 60 用例测试全部通过）
 - **`v0.5.5`**：完成 M0–M3 结构可观测性理论与无规范（gauge-free）结构估计阶段封装（含方案 B 三项机理修正 `v2b`）：新增 `structural_information` 可观测性/Schur 增益模块、`plane_covariance` 质心枢轴 3×3 切空间全协方差（精确入射角投影方差）、`SmartPlaneTrackFactor`/`RelativePlaneFactor`（动态 Schur 消元实现 iSAM2 零 `'p'` 地标、接缝 $\frac{1}{2}+\frac{1}{2}$ Fisher 精度均分与有界轨道密封）、及 `PlaneRegistrationFactor` 部分秩 GNC-TLS 跨段配准桥（强制 $\ge 2$ 对匹配与自由度冗余 $\ge 1$），并保留轻量 A/B 开关 `structural_backend_mode`；公开 5 套件 / 72 用例单元测试及全 10 序列 × 3 遍（114 轮）严格评测全部通过
 - **`v0.5.6`**：完成 M3.5 / M4-lite 收敛并确立冻结版 IEEE TIM 基线：以命题 1 完整 $SO(3)$ 旋转可观测性门槛（`reg_min_rank = 5`、`reg_min_norm_eigenvalue = 0.5`）作为部分秩星座配准默认准入开关（跳过热路径 `Marginals` 增益计算，保留命题 2 增益接口作诊断用途）；从 9 份默认 YAML 与 C++ 默认路径移除 `enable_bidirectional_plane_downweight`、`enable_legacy_u_struct_cap`、`gravity_huber_k_drift` 等 3 项退化启发式旋钮；新增在线 6-DoF 相对里程计 NIS 统计导出（`pgo_final.csv`）与基于 `pgo_final_pos_cov.csv` 的离线 GT 3-DoF 平移 NEES 评估；5 套件核心单测扩展至 **`78 / 78` PASSED**，零参数覆盖默认 YAML 的全 10 序列 × 3 遍（30 轮 `tro_m4_lite`）严格评测 100% 满足完整性硬门与零 `'p'` 地标约束
+- **`v0.5.7`**：架构图谱审计、构建去重与 P0 / P1 / P2 安全及并发隐患闭环修复：新增 `docs/architecture.md`（含 3 张 Mermaid 架构/类/时序图与修复台账）；删除死文件（`Exp_mat.h`、`matplotlibcpp.h`）、移除 `PythonLibs` 死依赖并在 `CMakeLists.txt` 中抽离 `fast_lio_structural_core` / `fast_lio_pgo_core` 静态库实现构建去重，同步清理零调用死代码、修复头文件守卫与内部拼写；修复全部 12 项 P0 / P1 / P2 隐患（`VoxelPlaneMap::dissolveMergedGroup` 值传递防 UAF、`evictOutsideBox` 驱逐解散合并组、`gauge_free` 消除圆柱段双执行、`PgoBackend` `loop_log_enabled_` 原子状态、`clonePimWithRotatedGravity` 与跨会话合并重编号同步、`odom_edges_` 异常回滚、`stop()` 幂等门控与无死锁 `computeOdomNisSummaryLocked`、`LaserMapper` 队列与锁卫生、`plane_registration` 信赖域阻尼与雅可比去重等）；补充 5 项回归单元测试，公开 5 套件核心单测达 **`83 / 83` PASSED**（全 8 套件 `104 / 104`），代表性 6 序列（`m4_lite_v056`）+ `VoxelPlaneMap`（`vox_full`）零精度损失回归验证通过（其中 `Shield_tunnel6_gamma` 从 `42.2423 m` 改善至 `42.1152 m`）
 
 ---
 

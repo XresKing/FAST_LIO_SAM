@@ -325,7 +325,7 @@ PlaneRegistrationResult registerPlaneConstellations(
     const int n_gn = std::max(1, config.max_gn_iters_per_stage);
 
     gtsam::Pose3 T_curr = seed_A_T_B;
-    std::vector<double> weights(res.matches.size(), 1.0);
+    int damped_steps = 0;
 
     for(int stage = 0; stage < n_stages; ++stage)
     {
@@ -345,7 +345,6 @@ PlaneRegistrationResult registerPlaneConstellations(
                 const gtsam::OrientedPlane3 pred_b = pa.plane_seg.transform(T_curr, &H_pa, &H_T);
                 if(pred_b.normal().unitVector().dot(pb.plane_seg.normal().unitVector()) < 0.2)
                 {
-                    weights[m] = 0.0;
                     continue;
                 }
                 const gtsam::Vector3 e_ij = pred_b.errorVector(pb.plane_seg, &H_err);
@@ -355,7 +354,6 @@ PlaneRegistrationResult registerPlaneConstellations(
                 const Eigen::Matrix3d Omega = safeSpdInverse3(Sigma_meas);
                 const double r_sq = std::max(0.0, e_ij.dot(Omega * e_ij));
                 const double w = gncTlsWeight(r_sq, config.gnc_tls_c_sq, mu);
-                weights[m] = w;
                 if(w <= 1e-6)
                     continue;
 
@@ -384,12 +382,32 @@ PlaneRegistrationResult registerPlaneConstellations(
             const gtsam::Vector6 delta_xi = D_L_inv * step_norm;
             if(!delta_xi.allFinite() || delta_xi.norm() < 1e-7)
                 break;
-            // Limit single-step trust region to stay consistent with initial matching
-            const gtsam::Pose3 T_next = T_curr.retract(delta_xi);
-            if(seed_A_T_B.between(T_next).translation().norm() > 1.5 ||
-               Eigen::AngleAxisd(seed_A_T_B.rotation().between(T_next.rotation()).matrix()).angle() > 0.35)
+            // Limit cumulative trust region to stay consistent with initial matching, damping before giving up.
+            auto withinTrustRegion = [&](const gtsam::Pose3& candidate) {
+                return seed_A_T_B.between(candidate).translation().norm() <= 1.5 &&
+                       Eigen::AngleAxisd(seed_A_T_B.rotation().between(candidate.rotation()).matrix()).angle() <= 0.35;
+            };
+            gtsam::Pose3 T_next = T_curr.retract(delta_xi);
+            if(!withinTrustRegion(T_next))
             {
-                break;
+                bool accepted_damped = false;
+                if(damped_steps < 3)
+                {
+                    double step_scale = 0.5;
+                    for(int attempt = 0; attempt < 3; ++attempt, step_scale *= 0.5)
+                    {
+                        const gtsam::Pose3 T_damped = T_curr.retract(step_scale * delta_xi);
+                        if(withinTrustRegion(T_damped))
+                        {
+                            T_next = T_damped;
+                            accepted_damped = true;
+                            ++damped_steps;
+                            break;
+                        }
+                    }
+                }
+                if(!accepted_damped)
+                    break;
             }
             T_curr = T_next;
         }

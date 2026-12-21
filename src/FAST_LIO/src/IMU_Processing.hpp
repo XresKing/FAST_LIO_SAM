@@ -1,3 +1,6 @@
+#ifndef FAST_LIO_IMU_PROCESSING_HPP
+#define FAST_LIO_IMU_PROCESSING_HPP
+
 #include <cmath>
 #include "console_log.hpp"
 #include <math.h>
@@ -444,3 +447,5 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
   
   // cout<<"[ IMU Process ]: Time: "<<t3 - t1<<endl;
 }
+
+#endif // FAST_LIO_IMU_PROCESSING_HPP

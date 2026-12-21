@@ -12,9 +12,10 @@ This file implements loop detection and pose graph optimization.
 #include "degenerate_aware_module.hpp"
 #include "ros/console.h"
 
-#include <Eigen/src/Core/Matrix.h>
-#include <Eigen/src/Geometry/Transform.h>
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <algorithm>
+#include <boost/make_shared.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -152,6 +153,25 @@ gtsam::ISAM2Params makeIsamParams()
   params.relinearizeSkip = 1;
   return params;
 }
+
+gtsam::PreintegratedCombinedMeasurements clonePimWithRotatedGravity(
+    const gtsam::PreintegratedCombinedMeasurements& src,
+    const Eigen::Matrix3d& R_A_B)
+{
+  struct PimCloner : public gtsam::PreintegratedCombinedMeasurements
+  {
+    PimCloner(const gtsam::PreintegratedCombinedMeasurements& base,
+              const Eigen::Matrix3d& R)
+        : gtsam::PreintegratedCombinedMeasurements(base)
+    {
+      auto new_params =
+          boost::make_shared<gtsam::PreintegratedCombinedMeasurements::Params>(this->p());
+      new_params->n_gravity = R * new_params->n_gravity;
+      this->p_ = new_params;
+    }
+  };
+  return PimCloner(src, R_A_B);
+}
 }  // namespace
 
 // 超绝构建函数
@@ -173,6 +193,10 @@ void PgoBackend::start()
     //const Eigen::Isometry3d &transform;
     bool expected = false;
     if(!running_.compare_exchange_strong(expected, true)) return;
+    {
+        std::lock_guard<std::mutex> graph_lock(graph_mutex_);
+        finalized_ = false;
+    }
     {
         std::lock_guard<std::mutex> loop_lock(loop_mutex_);
         loop_running_.store(true);
@@ -199,13 +223,29 @@ void PgoBackend::stop()
     loop_cv_.notify_all();
     if(loop_worker_thread_.joinable())
         loop_worker_thread_.join();
+    loop_log_enabled_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(graph_mutex_);
+    if(finalized_)
+        return;
+    finalized_ = true;
     if(drainCompletedLoopBatches(nullptr))
     {
-        updateIsam();
-        updateMapToOdomCorrection();
-        ++graph_version_;
-        publishReadState();
-        writeOptimizationDiagnostics(0);
+        try
+        {
+            updateIsam();
+            updateMapToOdomCorrection();
+            ++graph_version_;
+            publishReadState();
+            writeOptimizationDiagnostics(0);
+        }
+        catch(const std::exception& error)
+        {
+            FL_ERROR("PGO", "stop_update_failed", "reason=" << error.what());
+        }
+        catch(...)
+        {
+            FL_ERROR("PGO", "stop_update_failed", "reason=unknown");
+        }
     }
     writePoseHistory();
     if(!config_.diagnostics_directory.empty())
@@ -232,7 +272,7 @@ void PgoBackend::stop()
             if(gtsam::Symbol(kv.key).chr() == 'p')
                 ++p_landmark_count;
         }
-        const OdomNisSummary odom_nis = computeOdomNisSummary(0);
+        const OdomNisSummary odom_nis = computeOdomNisSummaryLocked(0);
         // stop() is idempotent. Replace only this run's completion marker.
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
@@ -460,6 +500,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const std::vector<pgo::StructuralStepReport::PendingSmartFactorSlot> saved_pending_smart_slots =
         pending_smart_factor_slots_;
     const std::size_t saved_loop_count = loop_constraints_.size();
+    const std::size_t saved_odom_edges_size = odom_edges_.size();
     const bool saved_has_entry_anchor = has_active_entry_anchor_;
     const std::size_t saved_entry_anchor_id = active_entry_anchor_id_;
     const double saved_covis_stamp = last_covisibility_stamp_;
@@ -1101,6 +1142,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         pending_smart_factor_slots_ = saved_pending_smart_slots;
         if(loop_constraints_.size() > saved_loop_count)
             loop_constraints_.resize(saved_loop_count);
+        if(odom_edges_.size() > saved_odom_edges_size)
+            odom_edges_.resize(saved_odom_edges_size);
         has_active_entry_anchor_ = saved_has_entry_anchor;
         active_entry_anchor_id_ = saved_entry_anchor_id;
         last_covisibility_stamp_ = saved_covis_stamp;
@@ -1273,6 +1316,11 @@ void PgoBackend::addOdomFactor(const KeyFrameData& previous,const KeyFrameData& 
 PgoBackend::OdomNisSummary PgoBackend::computeOdomNisSummary(std::size_t window_size) const
 {
     std::lock_guard<std::mutex> lock(graph_mutex_);
+    return computeOdomNisSummaryLocked(window_size);
+}
+
+PgoBackend::OdomNisSummary PgoBackend::computeOdomNisSummaryLocked(std::size_t window_size) const
+{
     OdomNisSummary out;
     if(odom_edges_.empty())
         return out;
@@ -1324,18 +1372,6 @@ PgoBackend::OdomNisSummary PgoBackend::computeOdomNisSummary(std::size_t window_
     out.p90 = nis_vals[lo] * (1.0 - frac) + nis_vals[hi] * frac;
     out.in99_ratio = static_cast<double>(in99_cnt) / static_cast<double>(out.count);
     return out;
-}
-
-void PgoBackend::addOdomFactor(const gtsam::SharedNoiseModel &odom_noise, const KeyFrameData &previous, const KeyFrameData &current)
-{
-  const gtsam::Pose3 relative_pose = toPose3(previous.odom_pose_lidar).between(toPose3(current.odom_pose_lidar));
-  
-  //gtsam::Vector6 sigmas = Eigen::Map<const gtsam::Vector6>(sigma.data());
-  
-  //auto noise = calculateDynamicNoiseModel(loop_constraints_.at(graph_version_ - 1));
-  graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
-      gtsam::Symbol('x', previous.id), gtsam::Symbol('x', current.id), relative_pose, odom_noise
-    ));
 }
 
 struct PgoBackend::SourceRegCache
@@ -1404,7 +1440,6 @@ void PgoBackend::loopWorkerLoop()
                 break;
             job = std::move(pending_loop_job_);
             has_pending_loop_job_ = false;
-            loop_worker_busy_.store(true, std::memory_order_release);
         }
 
         CompletedLoopBatch result;
@@ -1437,7 +1472,7 @@ void PgoBackend::loopWorkerLoop()
                 const bool verified = verifyLoopInFrames(
                     job.current, job.frames, job.map_to_odom,
                     candidate_index, candidate_constraint, source_cache.get());
-                if(loop_log_.is_open())
+                if(loop_log_enabled_.load(std::memory_order_acquire))
                 {
                     result.attempted_loops.push_back(candidate_constraint);
                 }
@@ -1464,7 +1499,6 @@ void PgoBackend::loopWorkerLoop()
                 completed_loop_batches_.push_back(std::move(result));
             }
         }
-        loop_worker_busy_.store(false, std::memory_order_release);
     }
 }
 
@@ -1854,26 +1888,6 @@ pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmapInFrames(
     return submap;
 }
 
-pcl::PointCloud<PointType>::Ptr PgoBackend::buildCandidatesSubmap(const std::size_t candidate_index) const
-{
-    std::vector<LoopFrameSnapshot> frames;
-    frames.reserve(keyframes_.size());
-    for(const auto& kf : keyframes_)
-    {
-        LoopFrameSnapshot snap;
-        snap.id = kf.id;
-        snap.stamp = kf.stamp;
-        snap.odom_pose_lidar = kf.odom_pose_lidar;
-        const gtsam::Symbol sym('x', kf.id);
-        snap.map_pose_lidar = optimized_estimates_.exists(sym)
-            ? toIsometry(optimized_estimates_.at<gtsam::Pose3>(sym))
-            : kf.odom_pose_lidar;
-        snap.cloud_lidar = kf.cloud_lidar;
-        frames.push_back(std::move(snap));
-    }
-    return buildCandidatesSubmapInFrames(frames, candidate_index);
-}
-
 bool PgoBackend::verifyLoopInFrames(
     const KeyFrameData& current,
     const std::vector<LoopFrameSnapshot>& frames,
@@ -2144,6 +2158,7 @@ void PgoBackend::initializeDiagnostics()
         diagnostic::poseHeader(loop_log_, "initial_target_T_source_");
         diagnostic::poseHeader(loop_log_, "target_T_source_");
         loop_log_ << '\n';
+        loop_log_enabled_.store(true, std::memory_order_release);
     }
     if(diagnostic::open(gravity_log_, prefix + "gravity.csv"))
         gravity_log_ << "batch,id,frame_id,t,inserted,enabled,observation_valid,observation_frame_id,observation_t,samples,first_imu_t,last_imu_t,acc_norm_mean,acc_norm_std,gyr_norm_max,acc_lidar_x,acc_lidar_y,acc_lidar_z,measured_down_x,measured_down_y,measured_down_z,reference_map_x,reference_map_y,reference_map_z,sigma_rad,reference_initialized,mu_att,att_res_ema_deg,arb_u,struct_tracks,struct_norm_res,arb_capped,plane_arb_scale,r_g,r_p,bridge_norm_res,mean_chain_span_m\n";
@@ -2180,6 +2195,8 @@ void PgoBackend::writeLoopDiagnostic(const KeyFrameData& current, const LoopCons
     diagnostic::pose(loop_log_, loop.relative_pose);
     loop_log_ << '\n';
     diagnostic::check(loop_log_, "loop_candidates.csv");
+    if(!loop_log_.is_open())
+        loop_log_enabled_.store(false, std::memory_order_release);
 }
 
 void PgoBackend::writeResidualDiagnostics(const gtsam::NonlinearFactorGraph& factors,
@@ -2233,6 +2250,8 @@ void PgoBackend::writeOptimizationDiagnostics(std::size_t candidate_count)
     for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
                     &loop_log_, &gravity_log_, &residual_log_})
         diagnostic::check(*out, "PGO logs", true);
+    if(!loop_log_.is_open())
+        loop_log_enabled_.store(false, std::memory_order_release);
 }
 
 void PgoBackend::writePoseHistory()
@@ -2382,15 +2401,6 @@ std::vector<LoopConstraint> PgoBackend::getLoopConstraints() const
   std::lock_guard<std::mutex> lock(graph_mutex_);
   return loop_constraints_;
 }
-
- bool PgoBackend::isKeyframe() const
- {
-   return is_keyframe_.load(std::memory_order_acquire);
- }
- void PgoBackend::setKeyframe(bool flg)
- {
-   is_keyframe_.store(flg, std::memory_order_release);
- }
 
 bool PgoBackend::popPendingReset(pgo::FrontendResetCommand& command_out)
 {
@@ -2964,12 +2974,32 @@ bool PgoBackend::tryCrossSessionStitchLocked(
                 continue;
             }
         }
-        if(merge_into_active_session)
+        if(const auto* imu_b = dynamic_cast<const gtsam::CombinedImuFactor*>(f.get()))
         {
-            if(const auto* imu_b = dynamic_cast<const gtsam::CombinedImuFactor*>(f.get()))
+            const auto& keys = imu_b->keys();
+            if(keys.size() == 6u)
             {
-                imu_b->preintegratedMeasurements().p().n_gravity =
-                    wA_T_wB.linear() * imu_b->preintegratedMeasurements().p().n_gravity;
+                bool all_mapped = true;
+                std::array<gtsam::Key, 6> mapped_keys{};
+                for(std::size_t ki = 0; ki < 6u; ++ki)
+                {
+                    const auto key_it = map_b.find(keys[ki]);
+                    if(key_it == map_b.end())
+                    {
+                        all_mapped = false;
+                        break;
+                    }
+                    mapped_keys[ki] = key_it->second;
+                }
+                if(all_mapped)
+                {
+                    const auto rotated_pim = clonePimWithRotatedGravity(
+                        imu_b->preintegratedMeasurements(), wA_T_wB.linear());
+                    joint_graph.add(gtsam::CombinedImuFactor(
+                        mapped_keys[0], mapped_keys[1], mapped_keys[2],
+                        mapped_keys[3], mapped_keys[4], mapped_keys[5], rotated_pim));
+                    continue;
+                }
             }
         }
         joint_graph.add(f->rekey(map_b));
@@ -3000,15 +3030,6 @@ bool PgoBackend::tryCrossSessionStitchLocked(
             }
         }
     }
-
-    CrossSessionStitch stitch;
-    stitch.session_a_id = session_a.session_id;
-    stitch.kf_a_id = kf_a.id;
-    stitch.session_b_id = current_session_id_;
-    stitch.kf_b_id = kf_b.id;
-    stitch.relative_pose_a_from_b = measured_a_from_b;
-    stitch.fitness_score = fitness;
-    cross_session_stitches_.push_back(stitch);
 
     if(merge_into_active_session)
     {
@@ -3045,6 +3066,27 @@ bool PgoBackend::tryCrossSessionStitchLocked(
         optimized_estimates_ = isam_.calculateEstimate();
         graph_.resize(0);
         initial_estimates_.clear();
+        session_generation_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> loop_lock(loop_mutex_);
+            has_pending_loop_job_ = false;
+            completed_loop_batches_.clear();
+        }
+        for(auto& e : odom_edges_)
+        {
+            e.prev_id += offset_b;
+            e.curr_id += offset_b;
+        }
+        for(auto& c : loop_constraints_)
+        {
+            c.source_id += offset_b;
+            c.target_id += offset_b;
+        }
+        structural_priors_.resetSession();
+        pending_remove_factor_indices_.clear();
+        pending_smart_factor_slots_.clear();
+        has_active_entry_anchor_ = false;
+        active_entry_anchor_id_ = 0;
 
         std::vector<KeyFrameData> merged_kfs = session_a.keyframes;
         std::size_t max_unified_id = max_id_a;

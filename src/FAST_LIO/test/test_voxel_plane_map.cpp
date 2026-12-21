@@ -441,4 +441,109 @@ TEST(VoxelPlaneMapTest, SlidingWindowEvictionAndFreezeMemoryRelease)
     EXPECT_LE(map.rootVoxelCount(), cfg.max_root_voxels);
 }
 
+TEST(VoxelPlaneMapTest, DissolveMergedGroupNoUseAfterFree)
+{
+    VoxelMapConfig cfg;
+    cfg.voxel_size = 0.8;
+    cfg.max_layer = 2;
+    cfg.min_points_for_plane = {6, 5, 5};
+    cfg.max_points_size = 64;
+    cfg.refit_stride = 1;
+    cfg.plane_eval_thresh = {0.01, 0.008, 0.005};
+    cfg.plane_min_lambda2 = {0.001, 0.0005, 0.0002};
+    cfg.plane_flatness_ratio = 0.1;
+    cfg.enable_plane_merging = true;
+
+    VoxelPlaneMap map(cfg);
+    const Eigen::Matrix3d cov = 2e-4 * Eigen::Matrix3d::Identity();
+
+    std::vector<Eigen::Vector3d> pts_w;
+    std::vector<Eigen::Matrix3d> covs;
+    for(int ix = 0; ix < 6; ++ix)
+    {
+        for(int iy = 0; iy < 3; ++iy)
+        {
+            const double x = (ix < 3 ? 0.15 + 0.2 * ix : 0.95 + 0.2 * (ix - 3));
+            const double y = 0.15 + 0.2 * iy;
+            pts_w.emplace_back(x, y, 0.40 + 0.001 * ((ix + iy) % 2 ? 1.0 : -1.0));
+            covs.push_back(cov);
+        }
+    }
+    map.insertWorldPointsWithCov(pts_w, covs, 1, true, true);
+    ASSERT_EQ(map.rootVoxelCount(), 2u);
+    auto it0 = map.rootMap().begin();
+    auto it1 = std::next(it0);
+    ASSERT_TRUE(it0->second.merged_group != nullptr);
+    ASSERT_EQ(it0->second.merged_group, it1->second.merged_group);
+
+    // Push non-planar scatter into the first root voxel to split it and trigger
+    // dissolveMergedGroup(entry.merged_group) on itself (would UAF if passed by const&).
+    std::vector<Eigen::Vector3d> scatter_pts;
+    std::vector<Eigen::Matrix3d> scatter_covs;
+    const Eigen::Vector3d c0 = (it0->first.x + 0.5) * cfg.voxel_size * Eigen::Vector3d::UnitX() +
+                               (it0->first.y + 0.5) * cfg.voxel_size * Eigen::Vector3d::UnitY() +
+                               (it0->first.z + 0.5) * cfg.voxel_size * Eigen::Vector3d::UnitZ();
+    for(int i = 0; i < 16; ++i)
+    {
+        const double ox = 0.18 * ((i % 2) ? 1.0 : -1.0);
+        const double oy = 0.18 * (((i / 2) % 2) ? 1.0 : -1.0);
+        const double oz = 0.25 * (((i / 4) % 2) ? 1.0 : -1.0);
+        scatter_pts.push_back(c0 + Eigen::Vector3d(ox, oy, oz));
+        scatter_covs.push_back(cov);
+    }
+    map.insertWorldPointsWithCov(scatter_pts, scatter_covs, 2, true, true);
+
+    for(const auto& kv : map.rootMap())
+        EXPECT_EQ(kv.second.merged_group, nullptr);
+    EXPECT_GT(map.validPlaneCount(), 0u);
+}
+
+TEST(VoxelPlaneMapTest, EvictOutsideBoxDissolvesMergedGroup)
+{
+    VoxelMapConfig cfg;
+    cfg.voxel_size = 0.8;
+    cfg.max_layer = 2;
+    cfg.min_points_for_plane = {6, 5, 5};
+    cfg.max_points_size = 64;
+    cfg.refit_stride = 4;
+    cfg.plane_eval_thresh = {0.01, 0.008, 0.005};
+    cfg.plane_min_lambda2 = {0.001, 0.0005, 0.0002};
+    cfg.plane_flatness_ratio = 0.1;
+    cfg.enable_plane_merging = true;
+    cfg.local_map_half_len = 2.0;
+
+    VoxelPlaneMap map(cfg);
+    const Eigen::Matrix3d cov = 2e-4 * Eigen::Matrix3d::Identity();
+    std::vector<Eigen::Vector3d> pts_w;
+    std::vector<Eigen::Matrix3d> covs;
+    for(int ix = 0; ix < 6; ++ix)
+    {
+        for(int iy = 0; iy < 3; ++iy)
+        {
+            const double x = (ix < 3 ? 0.15 + 0.2 * ix : 0.95 + 0.2 * (ix - 3));
+            const double y = 0.15 + 0.2 * iy;
+            pts_w.emplace_back(x, y, 0.40 + 0.001 * ((ix + iy) % 2 ? 1.0 : -1.0));
+            covs.push_back(cov);
+        }
+    }
+    map.insertWorldPointsWithCov(pts_w, covs, 1, true, true);
+    ASSERT_EQ(map.rootVoxelCount(), 2u);
+    ASSERT_TRUE(map.rootMap().begin()->second.merged_group != nullptr);
+
+    // Center x = 2.6 keeps root [0.8, 1.6) (center x=1.2, dx=1.4 <= 2.0)
+    // and evicts root [0.0, 0.8) (center x=0.4, dx=2.2 > 2.0).
+    const int evicted = map.evictOutsideBox(Eigen::Vector3d(2.6, 0.4, 0.4), 2);
+    EXPECT_EQ(evicted, 1);
+    ASSERT_EQ(map.rootVoxelCount(), 1u);
+    EXPECT_EQ(map.rootMap().begin()->second.merged_group, nullptr);
+
+    const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+    const Eigen::Vector3d zero3 = Eigen::Vector3d::Zero();
+    const Eigen::Matrix<double, 6, 6> P_zero = Eigen::Matrix<double, 6, 6>::Zero();
+    const Eigen::Vector3d q(1.15, 0.35, 0.41);
+    const PlaneMatchResult m = map.matchPoint(q, q, I3, I3, zero3, P_zero);
+    ASSERT_TRUE(m.valid);
+    EXPECT_GT(std::abs(m.normal.z()), 0.99);
+}
+
 }  // namespace

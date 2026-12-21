@@ -474,6 +474,7 @@ private:
 
     struct PlaneLandmarkTrack
     {
+        // Common track identity & kinematics
         std::size_t plane_id = 0;
         std::size_t anchor_kf_id = 0;
         bool initialized_in_graph = false;
@@ -482,13 +483,20 @@ private:
         double d_map = 0.0;
         double start_arc_len_m = 0.0;
         double last_arc_len_m = 0.0;
-        double inherited_chain_span_m = 0.0;
-        double parent_start_arc_len_m = 0.0;
         std::size_t last_kf_id = 0;
+        bool is_floor_candidate = false;
+        Eigen::Vector3d anchor_centroid_lidar = Eigen::Vector3d::Zero();
+        double norm_res_sum = 0.0;
+        int norm_res_count = 0;
+
+        // Gravity-invariance arbitration
         bool has_anchor_grav_angle = false;
         double anchor_grav_angle_rad = 0.0;
         double anchor_grav_sigma_rad = 0.0;
-        bool is_floor_candidate = false;
+
+        // Legacy anchored backend state
+        double inherited_chain_span_m = 0.0;
+        double parent_start_arc_len_m = 0.0;
         bool has_bridged_successor = false;
         bool has_parent_bridge = false;
         std::size_t parent_plane_id = 0;
@@ -496,16 +504,14 @@ private:
         bool has_chain_root = false;
         std::size_t chain_root_plane_id = 0;
         std::size_t chain_root_anchor_kf_id = 0;
-        double norm_res_sum = 0.0;
-        int norm_res_count = 0;
         double parent_mean_norm_res = 0.0;
         int parent_norm_res_count = 0;
         bool parent_has_grav_angle = false;
         double parent_grav_angle_rad = 0.0;
         double parent_grav_sigma_rad = 0.0;
         double bridge_mu_scale = 1.0;
-        Eigen::Vector3d anchor_centroid_lidar = Eigen::Vector3d::Zero();
         std::vector<BufferedPlaneObs> buffered_obs;
+
         // Gauge-free SmartPlaneTrackFactor state
         std::vector<SmartPlaneObs> smart_obs;
         std::vector<std::size_t> pose_kf_ids;
@@ -580,7 +586,8 @@ private:
         gtsam::NonlinearFactorGraph& graph,
         gtsam::Values& initial_estimates,
         const gtsam::Values& optimized_estimates,
-        const MeasuredGravityHint* measured_gravity);
+        const MeasuredGravityHint* measured_gravity,
+        double plane_arb_sigma_scale = 1.0);
 
     void sealOrTrimTrack(
         PlaneLandmarkTrack& tr,
@@ -634,8 +641,6 @@ private:
     std::size_t max_active_tracks_observed_ = 0;
     double last_median_plane_norm_res_ = 0.0;
     double last_median_bridge_norm_res_ = 0.0;
-    double last_grav_inconsistent_ratio_ = 0.0;
-    bool last_has_residual_stats_ = false;
     std::deque<FrameResidualEntry> plane_res_window_;
     std::deque<BridgeResidualEntry> bridge_res_window_;
     std::vector<BridgeRecord> recent_bridges_;

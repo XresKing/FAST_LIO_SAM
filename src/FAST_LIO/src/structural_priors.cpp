@@ -895,8 +895,6 @@ void StructuralPriorManager::resetSession()
     matured_segments_.clear();
     last_median_plane_norm_res_ = 0.0;
     last_median_bridge_norm_res_ = 0.0;
-    last_grav_inconsistent_ratio_ = 0.0;
-    last_has_residual_stats_ = false;
     plane_res_window_.clear();
     bridge_res_window_.clear();
     recent_bridges_.clear();
@@ -1264,7 +1262,8 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
                 : world_T_lidar;
         report = processKeyframeGaugeFree(
             kf_id, arc_len_m, world_T_lidar, odom_T, cloud_lidar, geometry,
-            gravity_down_lidar, isam, graph, initial_estimates, optimized_estimates, measured_gravity);
+            gravity_down_lidar, isam, graph, initial_estimates, optimized_estimates,
+            measured_gravity, arb_scale);
     }
     else if(config_.enable_plane_priors)
     {
@@ -1658,8 +1657,6 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
             {
                 const double med = computeMedian(std::move(step_norm_residuals));
                 last_median_plane_norm_res_ = med;
-                last_grav_inconsistent_ratio_ = step_grav_inc_ratio;
-                last_has_residual_stats_ = true;
                 report.median_plane_norm_res = med;
                 plane_res_window_.push_back(FrameResidualEntry{kf_id, med, step_grav_inc_ratio});
             }
@@ -2089,9 +2086,11 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
     gtsam::NonlinearFactorGraph& graph,
     gtsam::Values& initial_estimates,
     const gtsam::Values& optimized_estimates,
-    const MeasuredGravityHint* measured_gravity)
+    const MeasuredGravityHint* measured_gravity,
+    const double plane_arb_sigma_scale)
 {
     StructuralStepReport report;
+    const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
     const gtsam::Symbol curr_sym('x', kf_id);
     const double min_mu = (geometry.mu_valid && geometry.mu.allFinite())
         ? std::max(0.0, geometry.mu(0))
@@ -2171,6 +2170,11 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
             }
             active_seg_.end_arc_len_m = arc_len_m;
             active_seg_.last_kf_id = kf_id;
+            constexpr std::size_t kMaxSegmentFrames = 64u;
+            if(active_seg_.frames.size() >= kMaxSegmentFrames)
+            {
+                active_seg_.frames.erase(active_seg_.frames.begin());
+            }
             active_seg_.frames.push_back(SegmentFrameObs{kf_id, arc_len_m, odom_T_lidar, planes, mu_scale});
         }
 
@@ -2314,7 +2318,7 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                     obs.cov_tangent_lidar,
                     obs.normal_lidar,
                     obs.centroid_lidar,
-                    mu_scale * floor_scale * grav_inv_scale,
+                    mu_scale * floor_scale * grav_inv_scale * arb_scale,
                     mu_scale * floor_scale);
                 tr.smart_obs.push_back(SmartPlaneObs{
                     gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
@@ -2407,7 +2411,7 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                     obs.cov_tangent_lidar,
                     obs.normal_lidar,
                     obs.centroid_lidar,
-                    mu_scale * floor_scale,
+                    mu_scale * floor_scale * arb_scale,
                     mu_scale * floor_scale);
                 tr.smart_obs.push_back(SmartPlaneObs{
                     gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
@@ -2426,8 +2430,6 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
         {
             const double med = computeMedian(std::move(step_norm_residuals));
             last_median_plane_norm_res_ = med;
-            last_grav_inconsistent_ratio_ = step_grav_inc_ratio;
-            last_has_residual_stats_ = true;
             report.median_plane_norm_res = med;
             plane_res_window_.push_back(FrameResidualEntry{kf_id, med, step_grav_inc_ratio});
         }
@@ -2667,97 +2669,6 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
           (kf_id - plane_res_window_.front().kf_id) > plane_win)
     {
         plane_res_window_.pop_front();
-    }
-
-    // 3. 4-DoF Circular Pipe / Shield Tunnel Section Factor (pose-to-pose, zero landmarks)
-    if(config_.enable_cylinder_priors && geometry.valid)
-    {
-        const bool mu_admits_cyl = !geometry.mu_valid || config_.cylinder_mu_hard_cutoff <= 0.0 ||
-            min_mu <= config_.cylinder_mu_hard_cutoff;
-        Eigen::Vector3d axis_hint = (geometry.imu_T_lidar.linear().transpose() * geometry.V_t_imu.col(0));
-        if(axis_hint.norm() < 0.5)
-            axis_hint = Eigen::Vector3d::UnitX();
-        else
-            axis_hint.normalize();
-
-        CylinderSectionObservation cyl_obs;
-        if(mu_admits_cyl && detectCylinderSection(*cloud_lidar, axis_hint, config_, cyl_obs))
-        {
-            report.cylinder_detected = true;
-            if(cylinder_track_.active)
-            {
-                const gtsam::Symbol root_sym('x', cylinder_track_.root_kf_id);
-                const bool gap_ok = (kf_id > cylinder_track_.last_kf_id) &&
-                    (static_cast<int>(kf_id - cylinder_track_.last_kf_id) <= config_.cylinder_max_gap_keyframes);
-                const bool arc_ok = (arc_len_m - cylinder_track_.start_arc_len_m) <= config_.cylinder_max_segment_arc_m;
-                const bool rad_ok = std::abs(cyl_obs.radius_m - cylinder_track_.radius_m) <= config_.cylinder_radius_tol_m;
-                const bool root_ok = isPoseAvailable(root_sym, isam, initial_estimates, optimized_estimates);
-
-                Eigen::Vector3d u_curr_map = (world_T_lidar.linear() * cyl_obs.axis_lidar).normalized();
-                if(u_curr_map.dot(cylinder_track_.root_axis_map) < 0.0)
-                {
-                    cyl_obs.axis_lidar = -cyl_obs.axis_lidar;
-                    u_curr_map = -u_curr_map;
-                }
-                const double bend_sin = u_curr_map.cross(cylinder_track_.root_axis_map).norm();
-                const bool bend_ok = bend_sin <= std::sin(config_.cylinder_max_bend_deg * kDeg2Rad);
-
-                Eigen::Isometry3d root_pose_iso = Eigen::Isometry3d::Identity();
-                const bool have_poses = root_ok &&
-                    getCurrentPose(root_sym, initial_estimates, optimized_estimates, root_pose_iso);
-
-                if(gap_ok && arc_ok && rad_ok && bend_ok && have_poses)
-                {
-                    const gtsam::Pose3 p0(
-                        gtsam::Rot3(root_pose_iso.linear()), gtsam::Point3(root_pose_iso.translation()));
-                    const gtsam::Pose3 pk(
-                        gtsam::Rot3(world_T_lidar.linear()), gtsam::Point3(world_T_lidar.translation()));
-                    const double mu_scale = geometry.mu_valid
-                        ? std::min(4.0, std::sqrt(1.0 + min_mu / std::max(1e-6, config_.cylinder_mu_thresh)))
-                        : 1.0;
-                    const double s_pos = config_.cylinder_pos_sigma_m * mu_scale;
-                    const double s_dir = (config_.cylinder_dir_sigma_deg * kDeg2Rad) * mu_scale;
-                    gtsam::Vector4 sigmas(s_pos, s_pos, s_dir, s_dir);
-                    const gtsam::SharedNoiseModel gauss = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
-                    const gtsam::SharedNoiseModel robust = gtsam::noiseModel::Robust::Create(
-                        gtsam::noiseModel::mEstimator::Cauchy::Create(1.5), gauss);
-
-                    CylinderSectionFactor factor(
-                        root_sym, curr_sym,
-                        cylinder_track_.root_c_lidar,
-                        cyl_obs.center_perp_lidar,
-                        cyl_obs.axis_lidar,
-                        cylinder_track_.B_perp_root,
-                        robust);
-                    const gtsam::Vector err = factor.evaluateError(p0, pk);
-                    if(err.head<2>().norm() < 0.75 && err.tail<2>().norm() < std::sin(12.0 * kDeg2Rad))
-                    {
-                        graph.add(factor);
-                        cylinder_track_.last_kf_id = kf_id;
-                        ++report.cylinder_factors_added;
-                        ++total_cylinder_factors_;
-                        return report;
-                    }
-                }
-                cylinder_track_.active = false;
-            }
-
-            cylinder_track_.active = true;
-            cylinder_track_.segment_id = next_cylinder_seg_id_++;
-            cylinder_track_.root_kf_id = kf_id;
-            cylinder_track_.last_kf_id = kf_id;
-            cylinder_track_.start_arc_len_m = arc_len_m;
-            cylinder_track_.radius_m = cyl_obs.radius_m;
-            cylinder_track_.root_c_lidar = cyl_obs.center_perp_lidar;
-            cylinder_track_.root_axis_lidar = cyl_obs.axis_lidar;
-            cylinder_track_.root_axis_map = (world_T_lidar.linear() * cyl_obs.axis_lidar).normalized();
-            cylinder_track_.B_perp_root = buildPerpBasis(cyl_obs.axis_lidar);
-            ++report.cylinder_segments_created;
-        }
-        else
-        {
-            cylinder_track_.active = false;
-        }
     }
 
     return report;

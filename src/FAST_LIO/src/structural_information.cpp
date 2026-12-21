@@ -22,14 +22,10 @@ double SchurGainResult::varianceReductionRatio(const Eigen::VectorXd& u) const
     return 1.0 + std::max(0.0, gain) / base;
 }
 
+// Equivalent Jacobian mapping [omega_L, v_L] -> [v_I, omega_I]; delegates to pgo::lidarToImuJacobian.
 Matrix6 lidarRightToImuJacobian(const Eigen::Isometry3d& imu_T_lidar)
 {
-    Matrix6 result = Matrix6::Zero();
-    const Eigen::Matrix3d R_il = imu_T_lidar.linear();
-    result.topLeftCorner<3, 3>() = skew(imu_T_lidar.translation()) * R_il;
-    result.topRightCorner<3, 3>() = R_il;
-    result.bottomLeftCorner<3, 3>() = R_il;
-    return result;
+    return lidarToImuJacobian(imu_T_lidar);
 }
 
 Matrix6 transformInfoImuToLidarRight(const Matrix6& info_imu, const Eigen::Isometry3d& imu_T_lidar)

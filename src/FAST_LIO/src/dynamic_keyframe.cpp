@@ -5,17 +5,6 @@
 namespace pgo
 {
 
-Matrix6 lidarToImuJacobian(const Eigen::Isometry3d& imu_T_lidar)
-{
-    Matrix6 result = Matrix6::Zero();
-    const Eigen::Matrix3d& R_il = imu_T_lidar.linear();
-    const Eigen::Vector3d& t_il = imu_T_lidar.translation();
-    result.topLeftCorner<3, 3>() = skew(t_il) * R_il;
-    result.topRightCorner<3, 3>() = R_il;
-    result.bottomLeftCorner<3, 3>() = R_il;
-    return result;
-}
-
 Eigen::Matrix<double, 6, 1> se3Log(const Eigen::Isometry3d& relative_pose)
 {
     const Eigen::Matrix3d& R = relative_pose.linear();

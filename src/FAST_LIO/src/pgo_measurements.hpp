@@ -3,7 +3,6 @@
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
-#include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -263,6 +262,19 @@ inline Matrix6 imuToLidarJacobian(const Eigen::Isometry3d& imu_T_lidar)
     result.topRightCorner<3, 3>() = R_li;
     result.bottomLeftCorner<3, 3>() = R_li;
     result.bottomRightCorner<3, 3>() = -R_li * skew(imu_T_lidar.translation());
+    return result;
+}
+
+// Inverse of imuToLidarJacobian: maps right-local LiDAR Pose3 tangent [omega_L, v_L]
+// to IMU local perturbation [dp_I, dtheta_I].
+inline Matrix6 lidarToImuJacobian(const Eigen::Isometry3d& imu_T_lidar)
+{
+    Matrix6 result = Matrix6::Zero();
+    const Eigen::Matrix3d& R_il = imu_T_lidar.linear();
+    const Eigen::Vector3d& t_il = imu_T_lidar.translation();
+    result.topLeftCorner<3, 3>() = skew(t_il) * R_il;
+    result.topRightCorner<3, 3>() = R_il;
+    result.bottomLeftCorner<3, 3>() = R_il;
     return result;
 }
 

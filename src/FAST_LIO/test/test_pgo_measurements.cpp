@@ -2677,4 +2677,36 @@ TEST(TroM4Lite, M4LiteDefaultPathDisablesLegacyS8AndGainKnobs)
     EXPECT_EQ(pos_cov_rows[0][0], "id");
     std::filesystem::remove_all(directory);
 }
+
+TEST(PgoDiagnostics, PgoBackendStopIsIdempotent)
+{
+    char pattern[] = "/tmp/fastlio_stop_idem_XXXXXX";
+    const char* temporary = mkdtemp(pattern);
+    ASSERT_NE(temporary, nullptr);
+    const std::string directory(temporary);
+
+    PgoConfig config;
+    config.enabled = true;
+    config.diagnostics_directory = directory;
+    {
+        PgoBackend backend(config);
+        backend.start();
+        for(int i = 0; i < 2; ++i)
+        {
+            auto kf = keyframe(1.0 + i, 0.0);
+            kf.odom_pose_lidar.translation().x() = static_cast<double>(i);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+        backend.stop();
+        backend.stop();
+    }
+
+    const auto final_rows = readCsv(directory + "/pgo_final.csv");
+    ASSERT_EQ(final_rows.size(), 2u);
+    const auto pos_cov_rows = readCsv(directory + "/pgo_final_pos_cov.csv");
+    ASSERT_EQ(pos_cov_rows.size(), 3u);
+    std::filesystem::remove_all(directory);
+}
 }

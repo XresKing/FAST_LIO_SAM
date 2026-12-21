@@ -37,9 +37,6 @@ find_package(OpenMP QUIET)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
 
-find_package(PythonLibs REQUIRED)
-find_path(MATPLOTLIB_CPP_INCLUDE_DIRS "matplotlibcpp.h")
-
 find_package(catkin REQUIRED COMPONENTS
   geometry_msgs
   nav_msgs
@@ -65,7 +62,6 @@ include_directories(
 	${catkin_INCLUDE_DIRS} 
   ${EIGEN3_INCLUDE_DIR}
   ${PCL_INCLUDE_DIRS}
-  ${PYTHON_INCLUDE_DIRS}
   ${GTSAM_INCLUDE_DIR}
   include
   src)
@@ -86,35 +82,50 @@ catkin_package(
   INCLUDE_DIRS
 )
 
-add_executable(fastlio_mapping src/laserMapping_node.cpp src/laserMapping.cpp src/ikdtree_map_backend.cpp src/voxel_plane_map.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
- src/degenerate_aware_module.cpp
- src/c1_keyframe.cpp
- src/dynamic_keyframe.cpp
- src/inertial_takeover.cpp
- src/structural_information.cpp
- src/plane_covariance.cpp
- src/relative_plane_factor.cpp
- src/plane_registration.cpp
- src/structural_priors.cpp
- src/pose_graph.cpp)
+add_library(fast_lio_structural_core STATIC
+  src/plane_covariance.cpp
+  src/relative_plane_factor.cpp
+  src/plane_registration.cpp
+  src/structural_priors.cpp
+)
+add_dependencies(fast_lio_structural_core ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(fast_lio_structural_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam)
+
+add_library(fast_lio_pgo_core STATIC
+  src/degenerate_aware_module.cpp
+  src/dynamic_keyframe.cpp
+  src/inertial_takeover.cpp
+  src/pose_graph.cpp
+)
+add_dependencies(fast_lio_pgo_core ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(fast_lio_pgo_core fast_lio_structural_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
+
+add_executable(fastlio_mapping
+  src/laserMapping_node.cpp
+  src/laserMapping.cpp
+  src/ikdtree_map_backend.cpp
+  src/voxel_plane_map.cpp
+  include/ikd-Tree/ikd_Tree.cpp
+  src/preprocess.cpp
+  src/c1_keyframe.cpp
+)
 add_dependencies(fastlio_mapping ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES} gtsam small_gicp::small_gicp)
-target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
+target_link_libraries(fastlio_mapping fast_lio_pgo_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
 
 if(CATKIN_ENABLE_TESTING)
   catkin_add_gtest(test_subspace_projection test/test_subspace_projection.cpp)
   if(TARGET test_subspace_projection)
     target_link_libraries(test_subspace_projection ${catkin_LIBRARIES})
   endif()
-  catkin_add_gtest(test_dynamic_keyframe test/test_dynamic_keyframe.cpp src/dynamic_keyframe.cpp src/inertial_takeover.cpp src/structural_information.cpp src/plane_covariance.cpp src/relative_plane_factor.cpp src/plane_registration.cpp src/structural_priors.cpp src/pose_graph.cpp src/degenerate_aware_module.cpp)
+  catkin_add_gtest(test_dynamic_keyframe test/test_dynamic_keyframe.cpp)
   if(TARGET test_dynamic_keyframe)
     add_dependencies(test_dynamic_keyframe ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-    target_link_libraries(test_dynamic_keyframe ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
+    target_link_libraries(test_dynamic_keyframe fast_lio_pgo_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
   endif()
-  catkin_add_gtest(test_pgo_measurements test/test_pgo_measurements.cpp src/structural_information.cpp src/plane_covariance.cpp src/relative_plane_factor.cpp src/plane_registration.cpp src/structural_priors.cpp src/pose_graph.cpp src/inertial_takeover.cpp src/dynamic_keyframe.cpp src/degenerate_aware_module.cpp)
+  catkin_add_gtest(test_pgo_measurements test/test_pgo_measurements.cpp)
   if(TARGET test_pgo_measurements)
     add_dependencies(test_pgo_measurements ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-    target_link_libraries(test_pgo_measurements ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
+    target_link_libraries(test_pgo_measurements fast_lio_pgo_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
     if(TARGET gtest_main)
       target_link_libraries(test_pgo_measurements gtest_main)
     elseif(TARGET GTest::Main)
@@ -131,10 +142,10 @@ if(CATKIN_ENABLE_TESTING)
       target_link_libraries(test_voxel_plane_map GTest::Main)
     endif()
   endif()
-  catkin_add_gtest(test_tro_structural test/test_tro_structural.cpp src/structural_information.cpp src/plane_covariance.cpp src/relative_plane_factor.cpp src/plane_registration.cpp src/structural_priors.cpp)
+  catkin_add_gtest(test_tro_structural test/test_tro_structural.cpp src/structural_information.cpp)
   if(TARGET test_tro_structural)
     add_dependencies(test_tro_structural ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-    target_link_libraries(test_tro_structural ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam)
+    target_link_libraries(test_tro_structural fast_lio_structural_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam)
     if(TARGET gtest_main)
       target_link_libraries(test_tro_structural gtest_main)
     elseif(TARGET GTest::Main)

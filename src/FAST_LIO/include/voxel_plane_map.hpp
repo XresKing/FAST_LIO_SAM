@@ -267,7 +267,7 @@ private:
                               const Eigen::Vector3d& p_world,
                               const Eigen::Matrix3d& cov_world,
                               bool allow_merge);
-    void dissolveMergedGroup(const std::shared_ptr<MergedPlaneGroup>& group);
+    void dissolveMergedGroup(std::shared_ptr<MergedPlaneGroup> group);
     const OctoTreeNode* findLeafNode(const OctoTreeNode* node,
                                      const Eigen::Vector3d& p_world) const noexcept;
     void evaluatePlaneCandidate(const VoxelPlane& plane,
