@@ -144,6 +144,7 @@ struct PgoConfig {
     double covisibility_min_interval = 2.0;
     int covisibility_max_registrations = 1;
     int diagnostic_full_graph_interval = 50;
+    int final_cov_export_stride = 1;
 
     bool publish_global_map      = true;
     double global_map_voxel_leaf = 0.1;
@@ -462,6 +463,12 @@ private:
     gtsam::FactorIndices pending_remove_factor_indices_;
     std::vector<pgo::StructuralStepReport::PendingSmartFactorSlot> pending_smart_factor_slots_;
     double arc_len_m_ = 0.0;
+    std::vector<double> pgo_kf_total_ms_;
+    std::vector<double> pgo_structural_ms_;
+    std::vector<double> pgo_isam_ms_;
+    std::vector<double> loop_job_ms_;
+    double stop_cov_export_ms_ = 0.0;
+    double stop_total_ms_ = 0.0;
 };
 
 

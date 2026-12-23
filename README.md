@@ -1,6 +1,6 @@
-# FAST_LIO_SAM (v0.5.7)
+# FAST_LIO_SAM (v0.5.8)
 
-基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**无规范（gauge-free）Schur 消元平面轨因子（`SmartPlaneTrackFactor` / `RelativePlaneFactor`）**、**质心枢轴 $3\times 3$ 平面切空间全协方差**、**命题 1 完整 $SO(3)$ 旋转可观测性门控（`reg_min_rank = 5`）部分秩星座配准桥因子（`PlaneRegistrationFactor`）**，并在 **`v0.5.6`（M3.5 / M4-lite IEEE TIM 冻结基线）** 中完成默认配置收敛（移除 3 项退化 S8 启发式旋钮默认激活、消除热路径 `Marginals` 增益计算开销）与 **在线 6-DoF 相对里程计 NIS / 离线真值 3-DoF 平移 NEES** 一致性校验。
+基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**无规范（gauge-free）Schur 消元平面轨因子（`SmartPlaneTrackFactor` / `RelativePlaneFactor`）**、**质心枢轴 $3\times 3$ 平面切空间全协方差**、**命题 1 完整 $SO(3)$ 旋转可观测性门控（`reg_min_rank = 5`）部分秩星座配准桥因子（`PlaneRegistrationFactor`）**，并在 **`v0.5.8`（IEEE TIM Phase 5 可复现收口基线）** 中合入零行为变化的 PGO/前端计时遥测、19 序列统一严格评测脚本、Holm–Bonferroni/Bootstrap 统计与后验残差诊断工具链。
 
 ---
 
@@ -12,17 +12,17 @@
 2. **全局 $\mu$-统一可观性监督（Frontend & Backend）**
    - 前端计算 LiDAR 测量信息相对先验信息的广义特征值信息增益比 $\mu \in \mathbb{R}^6$，通过 `mu_ieskf_decouple_en` 在退化子空间收紧偏置先验，抑制退化轴偏置泄漏而不畸变正常方向。
    - 后端将同一 $\mu$ 谱贯通至 **动态关键帧门控**（`use_mu_dynamic_keyframe`）、**各向异性 6×6 里程计协方差耦合**（`enable_mu_coupled_covariance`）、**方向性重力准入** 与 **结构先验门控**。
-3. **双向一致性仲裁重力因子（S8 v4）+ 分块回环协方差**
-   - 在 `enable_prior_arbitration` 下采用 **同量纲可比残差 `(r_g, r_p)` 驱动的真双向仲裁**：① **结构 → 重力上限保护**：基于跨桥接累计链长 `gravity_arb_min_chain_span_m`（`4.0 m`）、连续一致帧窗（3 帧）与 5 帧滑动**未膨胀**结构残差窗（含 `bridge_norm_res`，强制 `has_residual_stats == true`），仅在强全局一致结构下对重力覆盖设限（`arb_u <= 1 / s_scale^2`），并在 `20 KF` 近期回环窗与 `50 KF` 锁存超时控制下释放；② **重力 → 结构对称降权**：当重力清洁而结构异常时按 `(r_g, r_p)` 比值通过 `plane_arb_sigma_scale ∈ [1.0, 3.0]` 仅降权非锚点 `LocalPlane3Factor` 与桥接法向，严守锚点规范不变性；③ **大漂移纠偏保护**：移除 `15°` 残差硬悬崖（`gravity_max_att_res_deg: 0.0`，改由 IMU 静止/质量门控），`Pose3AttitudeFactor` 的 `Huber` 阈值随 `arb_u` 从 `1.345 → 4.5` 平滑放宽，避免“修正饥饿”。
+3. **重力先验 Smoothstep 门控与分块回环协方差**
+   - 在 `enable_prior_arbitration` 下，默认仅启用基于持续姿态漂移死区到全权的连续 Smoothstep 重力信息混合与固定 `Huber`（`k = 1.345`），配合 IMU 静止/质量门控移除 `15°` 残差硬悬崖（`gravity_max_att_res_deg: 0.0`）。历史 S8 启发式旋钮（`enable_bidirectional_plane_downweight`、`enable_legacy_u_struct_cap`、`gravity_huber_k_drift > 1.345`）已在 `v0.5.6+` 默认路径关闭，仅保留为可复现消融开关。
    - 异步 `small_gicp` 回环配准采用旋转/平移解耦分块 Hessian 协方差与 Cauchy/Huber 自适应核，并对 GTSAM TBB 调度序列化与原子回滚（含 EMA/streak/回环窗状态）保护。
 4. **$\mu$-门控、重力不变性校准与 Bridge v2 跨段共面桥接**
    - 按弧长分段提取并追踪局部锚定平面（`LocalPlaneAnchorFactor` + `LocalPlane3Factor`，局部质心物理点面距消除远原点杠杆放大）与圆管截面（4-DoF `CylinderSectionFactor`）；引入零曼哈顿假设的跨帧重力夹角不变性 $\Delta\theta_g$ 校准（`enable_plane_gravity_invariance`，锚点保持未膨胀高斯噪声）与 3-DoF `DCS`。
    - **跨段共面桥接因子 v2（`InterSegmentPlaneFactor`）**（`enable_inter_segment_plane_bridge`）：仅依赖段间局部相对位姿 $a_1 T_{a_2}$ 桥接连续分段平面地标，集成**子段多帧独立观测门控**、`ISAM2` 增量协方差与超弧长**不确定度感知 $\sigma$ 缩放**、**父段质量门槛**（未膨胀均值残差 `<= 0.45`）与**链根累计弯曲守卫**（`<= 3.5°`、单跳 `<= 2.0° / 0.08 m`），抑制弯曲毛面隧道多跳假桥链并跨段传递全局姿态/高度约束。
-5. **M1–M4-lite 结构可观测性分析、无规范结构后端与一致性校验（`v0.5.6` 冻结 TIM 基线，通过 `pgo_backend/structural_backend_mode` 切换）**
-   - **可观测性与结构增益模块（`structural_information`）**：在 GTSAM 右切空间实现点面/圆柱/重力先验 Hessian 累积及外参伴随传输（`lidarRightToImuJacobian`），计算轨迹局部与全局不可观测零空间（命题 1）及 Schur 补增广结构可观度 $\mu_k(S, B_{\text{prior}})$（命题 2）。
+5. **M1–M4-lite 结构可观测性分析、无规范结构后端与后验残差诊断（`v0.5.6+` 冻结 TIM 基线，通过 `pgo_backend/structural_backend_mode` 切换）**
+   - **可观测性与结构增益模块（`structural_information`）**（离线理论分析与单元测试模块，不链接进在线节点）：在 GTSAM 右切空间实现点面/圆柱/重力先验 Hessian 累积及外参伴随传输（`lidarRightToImuJacobian`），计算轨迹局部与全局不可观测零空间（命题 1）及 Schur 补增广结构可观度 $\mu_k(S, B_{\text{prior}})$（命题 2）。
    - **无规范平面轨因子与质心枢轴协方差（`SmartPlaneTrackFactor` / `RelativePlaneFactor` + `plane_covariance`）**：当 `structural_backend_mode: "gauge_free"` 时，在因子内部完成对潜平面变量的动态 $3\times 3$ Schur 消元，使 `iSAM2` 中 **`p` 地标数为 `0`**；采用基于点散射矩与传感器距离/方位角方差的质心枢轴 $3\times 3$ 切空间全协方差（消除前向 LiDAR 远原点假杠杆力矩），并对跨段接缝观测执行 $\frac{1}{2}+\frac{1}{2}$ Fisher 精度均分与有界轨道密封边缘化。
-   - **命题 1 完整旋转可观测性部分秩星座配准桥（`PlaneRegistrationFactor`）**：独立拟合前后弧段局部多平面星座，通过马氏二分匹配 + 5 阶段 Yang GNC-TLS 求解 $SE(3)$，按 $D_L$ 归一化 Fisher 信息 SVD 构造仅约束可观测子空间的部分秩位姿因子；`v0.5.6` 默认以 **命题 1 完整 $SO(3)$ 可观测性门槛（`reg_min_rank: 5`、`reg_min_norm_eigenvalue: 0.5`）** 作为决定性准入条件（拒绝 `rank <= 3` 平行平面漂移桥），跳过热路径 `Marginals` 增益计算，并保留命题 2 增益计算与剪枝接口供诊断选用。
-   - **在线 6-DoF 相对里程计 NIS 与离线真值 3-DoF NEES 一致性检验**：`PgoBackend` 记录全部相对里程计边，在 `stop()` 导出 `pgo_final.csv`（含 `odom_nis_count / odom_nis_mean / odom_nis_p90 / odom_nis_in99_ratio`）及 `pgo_final_pos_cov.csv`，严格评测脚本 `eval_strict_campaign.py` 在真值对齐后同步计算离线 3-DoF 平移 NEES，区分良定闭环态、弱曲率无回环拉伸态与绝对不可观零空间态。
+   - **命题 1 完整旋转可观测性部分秩星座配准桥（`PlaneRegistrationFactor`）**：独立拟合前后弧段局部多平面星座，通过马氏二分匹配 + 5 阶段 Yang GNC-TLS 求解 $SE(3)$，按 $D_L$ 归一化 Fisher 信息 SVD 构造仅约束可观测子空间的部分秩位姿因子；`v0.5.6+` 默认以 **命题 1 完整 $SO(3)$ 可观测性门槛（`reg_min_rank: 5`，配套将 `reg_min_norm_eigenvalue` 从 `4.0` 调整至 `0.5`）** 作为决定性准入条件（拒绝 `rank <= 3` 平行平面漂移桥），跳过热路径 `Marginals` 增益计算。命题 2 增益门（`reg_min_structural_gain > 0`，即 `m3_gain_gated`）与剪枝接口仅保留作诊断与消融用途，默认路径不启用、论文主线不主张增益门。
+   - **后验 6-DoF 里程计边残差统计与离线 3-DoF 后验归一化平移误差诊断**：`PgoBackend` 记录全部相对里程计边，在 `stop()` 导出 `pgo_final.csv`（含 `odom_nis_count / odom_nis_mean / odom_nis_p90 / odom_nis_in99_ratio`）及 `pgo_final_pos_cov.csv`，严格评测脚本 `eval_strict_campaign.py` 在真值对齐与未对齐对照下同步计算离线 3-DoF 后验归一化平移误差及 `eigvalsh < 1e-7` 过滤比例，用于诊断良定闭环态（偏保守）与不可观零空间态（过自信），不作为经典预拟 Kalman 一致性通过检验。
 
 ---
 
@@ -159,7 +159,7 @@ rosbag play --clock <your_bag.bag>
 
 ## 精简单元测试与严格评测脚本使用说明
 
-本仓库公开的 `master` 分支保留 **5 组精简核心 C++ 单元测试套件（共 78 个测试用例）**、M1 可观测性合成曲率仿真脚本及严格门控批测脚本（零本机硬编码路径），用于验证因子 Jacobian、命题 1–3 可观测性/Loewner 无偏融合理论（[docs/tro_theory_notes.md](docs/tro_theory_notes.md)）、无规范 Schur 消元、部分秩星座配准、合成高斯 $\chi^2_3 / \chi^2_6$ NEES/NIS 标定与全长退化数据集指标：
+本仓库公开的 `master` 分支保留 **5 组精简核心 C++ 单元测试套件（共 83 个测试用例）**、M1 可观测性合成曲率仿真脚本及严格门控批测/统计脚本（零本机硬编码路径），用于验证因子 Jacobian、命题 1–3 可观测性/Loewner 无偏融合理论（[docs/tro_theory_notes.md](docs/tro_theory_notes.md)）、无规范 Schur 消元、部分秩星座配准、合成高斯 $\chi^2_3 / \chi^2_6$ 后验残差标定与全长退化数据集指标：
 
 ### 1. 编译并运行公开核心 5 套件单元测试
 
@@ -188,12 +188,20 @@ python3 src/FAST_LIO/tools/tro_observability_sim.py --out-csv /tmp/m1_curvature_
 ```bash
 source /opt/ros/noetic/setup.bash
 source <path_to_fastlio_ws>/devel/setup.bash
-# 支持 --part: tro_m4_lite / tro_m35 / tro_m3 / tro_m2 / tro_m0 / v054_e1_core 等，支持 --resume
+# 支持 --part: tim_default / tim_main / tim_noloop / tim_noloop_ext / tim_baseline / tim_ablation / tim_runtime / tim_ladder / tim_ext_default / tim_t3_geode / tim_t3_ours_avia / tim_baseline_1x / tim_v058_verify 等，支持 --resume
 python3 src/FAST_LIO/tools/eval_strict_campaign.py \
     --bags-root <path_to_bags_root> \
-    --part tro_m4_lite \
+    --part tim_main \
     --out /tmp/fastlio_strict_eval \
     --resume
+# 统计汇总（Bootstrap 95% CI、exact/approx Wilcoxon、Holm-Bonferroni、Win/Tie/Loss、后验残差诊断）
+python3 src/FAST_LIO/tools/tim_stats_report.py --self-test
+python3 src/FAST_LIO/tools/tim_stats_report.py /tmp/fastlio_strict_eval/results_tim_*.json --out /tmp/tim_stats.md
+# 生成 TIM 终版 Tables I-IX 与 CSV（可搭配物理隔离的外部 SOTA 结果目录）
+python3 src/FAST_LIO/tools/tim_final_tables.py \
+    --p4-dir /tmp/fastlio_strict_eval \
+    --sota-dir <path_to_sota_results> \
+    --out /tmp/tim_final_tables.md
 ```
 
 ---
@@ -212,7 +220,8 @@ python3 src/FAST_LIO/tools/eval_strict_campaign.py \
 - **`v0.5.4`**：完成算法收敛：升级 S8 v4 真双向先验仲裁（累计链长+5帧未膨胀滑动残差窗+20帧回环窗+50帧锁存上限、对称 `r_g/r_p` 平面降权、漂移自适应 `Huber`、`gravity_max_att_res_deg: 0.0` 去硬悬崖）与 Bridge v2 假阳性治理（子段多帧独立观测门控、增量协方差/弧长缩放、父段质量门控与链根弯曲守卫），统一采用固定参考帧数评测并补齐 3 遍 E1'–E5' 全量实验（公开 4 套件 / 60 用例测试全部通过）
 - **`v0.5.5`**：完成 M0–M3 结构可观测性理论与无规范（gauge-free）结构估计阶段封装（含方案 B 三项机理修正 `v2b`）：新增 `structural_information` 可观测性/Schur 增益模块、`plane_covariance` 质心枢轴 3×3 切空间全协方差（精确入射角投影方差）、`SmartPlaneTrackFactor`/`RelativePlaneFactor`（动态 Schur 消元实现 iSAM2 零 `'p'` 地标、接缝 $\frac{1}{2}+\frac{1}{2}$ Fisher 精度均分与有界轨道密封）、及 `PlaneRegistrationFactor` 部分秩 GNC-TLS 跨段配准桥（强制 $\ge 2$ 对匹配与自由度冗余 $\ge 1$），并保留轻量 A/B 开关 `structural_backend_mode`；公开 5 套件 / 72 用例单元测试及全 10 序列 × 3 遍（114 轮）严格评测全部通过
 - **`v0.5.6`**：完成 M3.5 / M4-lite 收敛并确立冻结版 IEEE TIM 基线：以命题 1 完整 $SO(3)$ 旋转可观测性门槛（`reg_min_rank = 5`、`reg_min_norm_eigenvalue = 0.5`）作为部分秩星座配准默认准入开关（跳过热路径 `Marginals` 增益计算，保留命题 2 增益接口作诊断用途）；从 9 份默认 YAML 与 C++ 默认路径移除 `enable_bidirectional_plane_downweight`、`enable_legacy_u_struct_cap`、`gravity_huber_k_drift` 等 3 项退化启发式旋钮；新增在线 6-DoF 相对里程计 NIS 统计导出（`pgo_final.csv`）与基于 `pgo_final_pos_cov.csv` 的离线 GT 3-DoF 平移 NEES 评估；5 套件核心单测扩展至 **`78 / 78` PASSED**，零参数覆盖默认 YAML 的全 10 序列 × 3 遍（30 轮 `tro_m4_lite`）严格评测 100% 满足完整性硬门与零 `'p'` 地标约束
-- **`v0.5.7`**：架构图谱审计、构建去重与 P0 / P1 / P2 安全及并发隐患闭环修复：新增 `docs/architecture.md`（含 3 张 Mermaid 架构/类/时序图与修复台账）；删除死文件（`Exp_mat.h`、`matplotlibcpp.h`）、移除 `PythonLibs` 死依赖并在 `CMakeLists.txt` 中抽离 `fast_lio_structural_core` / `fast_lio_pgo_core` 静态库实现构建去重，同步清理零调用死代码、修复头文件守卫与内部拼写；修复全部 12 项 P0 / P1 / P2 隐患（`VoxelPlaneMap::dissolveMergedGroup` 值传递防 UAF、`evictOutsideBox` 驱逐解散合并组、`gauge_free` 消除圆柱段双执行、`PgoBackend` `loop_log_enabled_` 原子状态、`clonePimWithRotatedGravity` 与跨会话合并重编号同步、`odom_edges_` 异常回滚、`stop()` 幂等门控与无死锁 `computeOdomNisSummaryLocked`、`LaserMapper` 队列与锁卫生、`plane_registration` 信赖域阻尼与雅可比去重等）；补充 5 项回归单元测试，公开 5 套件核心单测达 **`83 / 83` PASSED**（全 8 套件 `104 / 104`），代表性 6 序列（`m4_lite_v056`）+ `VoxelPlaneMap`（`vox_full`）零精度损失回归验证通过（其中 `Shield_tunnel6_gamma` 从 `42.2423 m` 改善至 `42.1152 m`）
+- **`v0.5.7`**：架构图谱审计、构建去重与 P0 / P1 / P2 安全及并发隐患闭环修复：新增 `docs/architecture.md`（含 3 张 Mermaid 架构/类/时序图与修复台账）；删除死文件（`Exp_mat.h`、`matplotlibcpp.h`）、移除 `PythonLibs` 死依赖并在 `CMakeLists.txt` 中抽离 `fast_lio_structural_core` / `fast_lio_pgo_core` 静态库实现构建去重，同步清理零调用死代码、修复头文件守卫与内部拼写；修复全部 12 项 P0 / P1 / P2 隐患（`VoxelPlaneMap::dissolveMergedGroup` 值传递防 UAF、`evictOutsideBox` 驱逐解散合并组、`gauge_free` 消除圆柱段双执行、`PgoBackend` `loop_log_enabled_` 原子状态、`clonePimWithRotatedGravity` 与跨会话合并重编号同步、`odom_edges_` 异常回滚、`stop()` 幂等门控与无死锁 `computeOdomNisSummaryLocked`、`LaserMapper` 队列与锁卫生、`plane_registration` 信赖域阻尼与雅可比去重等）；补充 5 项回归单元测试，公开 5 套件核心单测达 **`83 / 83` PASSED**，代表性 6 序列（`m4_lite_v056`）+ `VoxelPlaneMap`（`vox_full`）零精度损失回归验证通过（其中 `Shield_tunnel6_gamma` 从 `42.2423 m` 改善至 `42.1152 m`）
+- **`v0.5.8`**：IEEE TIM Phase 5 可复现收口版本（核心算法与默认 YAML 相对 `v0.5.7` 零改动）：将开发分支 `5e396c5` 上零行为变化的 PGO/前端计时遥测（`pgo_timing_summary.csv`、`pose_graph.{hpp,cpp}`）与全套 TIM 评测/诊断工具（`eval_strict_campaign.py` 新增 `tim_*` 模式与 `baseline_odom.bag` 冲洗同步、`tim_stats_report.py` 升级 exact/approx Wilcoxon + Holm–Bonferroni + Win/Tie/Loss + 后验残差诊断口径、`tim_final_tables.py` 生成 Tables I–IX 及 CSV）合并入公开 `master`；同步修复 `README.md` 默认门控描述、测试计数（`78 → 83`）、`structural_information` 离线模块声明与 `package.xml` 版本号
 
 ---
 

@@ -16,6 +16,7 @@ This file implements loop detection and pose graph optimization.
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <boost/make_shared.hpp>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -228,6 +229,7 @@ void PgoBackend::stop()
     if(finalized_)
         return;
     finalized_ = true;
+    const auto t_stop0 = std::chrono::steady_clock::now();
     if(drainCompletedLoopBatches(nullptr))
     {
         try
@@ -303,11 +305,17 @@ void PgoBackend::stop()
             diagnostic::check(final, "pgo_final.csv", true);
         }
         std::ofstream pos_cov_out;
+        const auto t_cov0 = std::chrono::steady_clock::now();
         if(diagnostic::open(pos_cov_out, config_.diagnostics_directory + "/pgo_final_pos_cov.csv"))
         {
+            const std::size_t cov_stride =
+                static_cast<std::size_t>(std::max(1, config_.final_cov_export_stride));
             pos_cov_out << "id,t,c_xx,c_xy,c_xz,c_yy,c_yz,c_zz\n";
-            for(const auto& kf : keyframes_)
+            for(std::size_t ki = 0; ki < keyframes_.size(); ++ki)
             {
+                if(cov_stride > 1 && ki != 0 && ki + 1 != keyframes_.size() && (ki % cov_stride) != 0)
+                    continue;
+                const auto& kf = keyframes_[ki];
                 const gtsam::Symbol sym('x', kf.id);
                 if(!optimized_estimates_.exists(sym))
                     continue;
@@ -332,6 +340,48 @@ void PgoBackend::stop()
                 }
             }
             diagnostic::check(pos_cov_out, "pgo_final_pos_cov.csv", true);
+        }
+        stop_cov_export_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_cov0).count();
+        stop_total_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_stop0).count();
+
+        auto percentileMs = [](std::vector<double> vals, double q) -> double {
+            if(vals.empty()) return 0.0;
+            std::sort(vals.begin(), vals.end());
+            const double idx = q * static_cast<double>(vals.size() - 1);
+            const std::size_t lo = static_cast<std::size_t>(std::floor(idx));
+            const std::size_t hi = std::min(vals.size() - 1, lo + 1);
+            const double frac = idx - static_cast<double>(lo);
+            return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+        };
+        std::vector<double> loop_ms_copy;
+        {
+            std::lock_guard<std::mutex> loop_lock(loop_mutex_);
+            loop_ms_copy = loop_job_ms_;
+        }
+        std::ofstream timing_out;
+        if(diagnostic::open(timing_out, config_.diagnostics_directory + "/pgo_timing_summary.csv"))
+        {
+            timing_out << "kf_count,kf_total_p50_ms,kf_total_p90_ms,kf_total_p99_ms,"
+                       << "structural_p50_ms,structural_p90_ms,isam_p50_ms,isam_p90_ms,"
+                       << "loop_jobs,loop_p50_ms,loop_p90_ms,final_factors,"
+                       << "stop_cov_export_ms,stop_total_ms\n"
+                       << pgo_kf_total_ms_.size() << ','
+                       << percentileMs(pgo_kf_total_ms_, 0.50) << ','
+                       << percentileMs(pgo_kf_total_ms_, 0.90) << ','
+                       << percentileMs(pgo_kf_total_ms_, 0.99) << ','
+                       << percentileMs(pgo_structural_ms_, 0.50) << ','
+                       << percentileMs(pgo_structural_ms_, 0.90) << ','
+                       << percentileMs(pgo_isam_ms_, 0.50) << ','
+                       << percentileMs(pgo_isam_ms_, 0.90) << ','
+                       << loop_ms_copy.size() << ','
+                       << percentileMs(loop_ms_copy, 0.50) << ','
+                       << percentileMs(loop_ms_copy, 0.90) << ','
+                       << isam_.getFactorsUnsafe().size() << ','
+                       << stop_cov_export_ms_ << ','
+                       << stop_total_ms_ << '\n';
+            diagnostic::check(timing_out, "pgo_timing_summary.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
                         &loop_log_, &gravity_log_, &residual_log_})
@@ -409,6 +459,7 @@ bool PgoBackend::getFrameResult(std::uint64_t frame_id, bool& accepted) const
 bool PgoBackend::processKeyframe(KeyFrameData keyframe)
 {
     std::lock_guard<std::mutex> lock(graph_mutex_);
+    const auto t_kf0 = std::chrono::steady_clock::now();
 
     if(keyframe.session_generation != session_generation_.load(std::memory_order_acquire))
     {
@@ -1016,6 +1067,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 (acc_err + gravity.acc_norm_std + 0.5 * gravity.gyr_norm_max) / G_m_s2, 0.0, 0.5));
         }
     }
+    const auto t_struct0 = std::chrono::steady_clock::now();
     const pgo::StructuralStepReport struct_report = structural_priors_.processKeyframe(
         keyframe.id,
         arc_len_m_,
@@ -1031,6 +1083,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         &med_grav_hint,
         plane_arb_sigma_scale,
         &keyframe.odom_pose_lidar);
+    pgo_structural_ms_.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_struct0).count());
     pending_remove_factor_indices_.insert(
         pending_remove_factor_indices_.end(),
         struct_report.remove_factor_indices.begin(),
@@ -1282,6 +1336,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         const double dt = keyframes_.size() > 1 ? accepted.stamp - keyframes_[keyframes_.size() - 2].stamp : 0.0;
         FL_INFO("KEYFRAME", "accepted", "session=" << current_session_id_ << " kf=" << accepted.id << " frame=" << accepted.frontend_frame_id << " action=" << (accepted.quarantined ? "quarantine" : action) << " nodes=" << keyframes_.size() << " points=" << (accepted.cloud_lidar ? accepted.cloud_lidar -> size() : 0) << " dt_s=" << dt << " stamp=" << accepted.stamp);
     }
+    pgo_kf_total_ms_.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_kf0).count());
     return true;
 }
 
@@ -1445,6 +1501,7 @@ void PgoBackend::loopWorkerLoop()
         CompletedLoopBatch result;
         result.session_generation = job.session_generation;
         result.current = job.current;
+        const auto t_loop0 = std::chrono::steady_clock::now();
 
         try
         {
@@ -1491,10 +1548,13 @@ void PgoBackend::loopWorkerLoop()
             FL_WARN("LOOP", "async_error", "frame=" << job.current.frontend_frame_id << " reason=" << error.what());
         }
 
-        if(!result.attempted_loops.empty() || result.has_verified_loop)
+        const double loop_dt_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_loop0).count();
         {
             std::lock_guard<std::mutex> lock(loop_mutex_);
-            if(result.session_generation == session_generation_.load(std::memory_order_acquire))
+            loop_job_ms_.push_back(loop_dt_ms);
+            if((!result.attempted_loops.empty() || result.has_verified_loop) &&
+               result.session_generation == session_generation_.load(std::memory_order_acquire))
             {
                 completed_loop_batches_.push_back(std::move(result));
             }
@@ -2089,6 +2149,7 @@ void PgoBackend::updateIsam()
     }
     gtsam::ISAM2 isam_backup = isam_;
     gtsam::ISAM2Result isam_res;
+    const auto t_isam0 = std::chrono::steady_clock::now();
     try
     {
         isam_res = isam_.update(graph_, initial_estimates_, pending_remove_factor_indices_);
@@ -2110,6 +2171,8 @@ void PgoBackend::updateIsam()
     graph_.resize(0);
     initial_estimates_.clear();
     optimized_estimates_ = isam_.calculateEstimate();
+    pgo_isam_ms_.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_isam0).count());
     if(residual_log_.is_open() && full_diagnostics)
     {
         try { writeResidualDiagnostics(isam_.getFactorsUnsafe(), optimized_estimates_, "after"); }
