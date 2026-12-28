@@ -1682,6 +1682,29 @@ MODE_OVERRIDES = {
             "deterministic_loop_mode": False,
         },
     },
+    # v0.6.19b: N15 pure-frontend parity & variance audit vs upstream U0
+    "v0619b_fe_sync": {
+        "pgo_enable": False,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+    },
+    "v0619b_fe_async": {
+        "pgo_enable": False,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": False},
+    },
+    "v0619b_fe_pfn2_it3": {
+        "pgo_enable": False,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 3},
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -3400,6 +3423,16 @@ def build_jobs(part):
             jobs.append(("exp01_construction_ground_level", "v0619a_det", r))
         for r in (1, 2, 3):
             jobs.append(("exp01_construction_ground_level", "v0619a_async", r))
+    elif part == "v0619b_n15_audit":
+        # Gamma: isolate async ikd-Tree rebuild variance (sync 1x + async 3x)
+        for seq in ("Offroad7_gamma", "Tunneling_tunnel1_gamma", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "v0619b_fe_sync", 1))
+            for r in (1, 2, 3):
+                jobs.append((seq, "v0619b_fe_async", r))
+        # Hesai: isolate pfn/it protocol diff (pfn=3/it=4 vs pfn=2/it=3) including exp16 sensitivity
+        for seq in ("exp01_construction_ground_level", "exp06_construction_upper_level_3", "exp07_long_corridor", "exp16_attic_to_upper_gallery_2"):
+            jobs.append((seq, "v0619b_fe_sync", 1))
+            jobs.append((seq, "v0619b_fe_pfn2_it3", 1))
     return jobs
 
 
@@ -3414,7 +3447,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit",
         ],
         required=True,
     )

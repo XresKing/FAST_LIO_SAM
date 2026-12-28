@@ -66,3 +66,41 @@
 | `v0619a_async` (3×) | 0.0584×3 | `0` (hash `8745e408`) | 0.0577–0.0578 | `4.24 mm` | 0.0577–0.0578 | `4.24 mm` | 0.0575–0.0578 | `5.71 mm` | 11×3 | 29 / 29 / 28 |
 
 结论：`v0619a_det` 仅保证前端轨迹逐位一致及最终图 `~3 nm` 级别稳定；在线轨迹受后台异步回环线程到达顺序影响，仍存在 `~4–13 mm` 抖动，今后所有报告将如实披露两档方差。
+
+---
+
+## Part B（`v0.6.19b`）：`N15` 前端 `FE` vs 上游 `U0` 根因审计与协议归因
+
+> 全量 20 次纯前端（`pgo_backend/enable: false`, `1.0×`）对照实验输出：`/tmp/tim_v0619b/n15_audit`（**20/20 manifest verified**）。
+
+### B.1 源码级差异审计结论（vs `slam_bench_ws/src/fast_lio_upstream`）
+
+- **`use-ikfom.hpp`**：数学完全一致（仅加 `inline`）；
+- **`esekfom.hpp`**：仅增加可选 `bool* update_committed` 回滚标志，未改动更新方程；
+- **`laserMapping.cpp`**：`FOV_DEG`, `HALF_FOV_COS`, `filter_size_surf/map`, `cube_len`, `det_range`, `extrinsic`, `epsi` 均一致；
+- **`CMakeLists.txt`**：上游 `-O3`，本仓库 `-O2`；
+- **`IMU_Processing.hpp`（关键发现：上游原版存在 3 处真实 Bug 已被本仓库修复！）**：
+  1. 上游 `dt = note * (pcl_end_time - imu_end_time)` 在 IMU 领先时仍**向前预测**，本仓库修复为 `std::max(0.0, pcl_end_time - imu_end_time)`；
+  2. 上游 `if (it_pcl == pcl_out.points.begin()) break;` 缺失外层退出标志，导致外层循环对首点**反复去畸变**，本仓库已加 `reached_begin` 修复；
+  3. 上游 `IMU_init` 结束后未设置 `last_lidar_end_time_ = meas.lidar_end_time;`，导致初始化后首帧引用**未初始化值**，本仓库已修复。
+- **YAML / 预处理协议差异**：
+  - `gamma`（Livox Avia）：YAML 完全一致（`fov=90, pfn=3, it=4, blind=0.5, acc_cov=0.1, gyr_cov=0.1`），`avia_handler` 数学逻辑一致；
+  - `hesai`（`exp01/06/07/16`）：上游 `U0` 运行在 `lidar_type=2` (`/bench/points_xyzirt`)、`pfn=2, it=3`；本仓库运行在 `lidar_type=5` (`hesai_handler`)、`pfn=3, it=4`。
+
+### B.2 20 次纯前端单因素 A/B 实测对照表（`1.0×`）
+
+| 序列 | `FE sync` (`pfn=3,it=4`) | `FE async` (3×) | `FE sync` (`pfn=2,it=3`) | 上游 `U0` | 根因归属 |
+| :--- | ---: | :---: | ---: | :---: | :--- |
+| `Offroad7_gamma` | `0.1535` | `0.1535 / 0.1535 / 0.1535` | - | `0.1485` | **零异步波动**；第 0 帧即差 `5.6 mm`（精准对应 `IMU_Processing.hpp` 上游 3 Bug 修复） |
+| `Tunneling_tunnel1_gamma` | `0.4261` | `0.4261 / 0.4117 / 0.4117` | - | `0.4016` | `async` 波动 `14.4 mm`，修复上游 Bug 后 `+2.5%`（`async`）/ `+6.1%`（`sync`） |
+| `Tunneling_tunnel5_gamma` | `0.2382` | `0.2382 / 0.2382 / 0.2382` | - | `0.1578 / 0.1783 / 0.5076` | 上游自身存在 **3.2× 异步重建波动**，本地落入其波动带内 |
+| `exp01_construction_ground_level` | `0.0596` | - | **`0.0578`** | `0.0558 / 0.0576` | 匹配 `pfn=2,it=3` 后与 `U0` 仅差 `1.1 mm`（协议差异） |
+| `exp06_construction_upper_level_3` | `0.0648` | - | **`0.0590`** | `0.0638` | 匹配 `pfn=2,it=3` 后优于 `U0` **`-7.5%`** |
+| `exp07_long_corridor` | **`0.0710`** | - | `0.0785` | `0.0729 / 0.0854` | 匹配 `pfn=2,it=3` 后精准落入 `U0` 区间（`pfn=3,it=4` 更稳） |
+| `exp16_attic_to_upper_gallery_2` | **`5.6648`** (`valid=True`) | - | **`15094.21`** (`kinD=True`) | 失稳敏感 | **诚实撤回 `36×` 宣称**：`exp16` 为剧烈点采样/迭代敏感边界，而非后端增益 |
+
+### B.3 `v0.6.19b` 工程决策
+
+1. **保留 3 处 `IMU_Processing.hpp` 物理 Bug 修复**（禁止为了迎合 `Offroad7` 单包 `+5.0 mm` 差异而倒退引入上游已确认的未初始化与负 `dt` 前向预测 Bug！）。
+2. **保留全局统一 `pfn=3, max_iteration=4` 默认值**（因为切回 `pfn=2, it=3` 会导致 `exp16` 灾难性发散至 **`15.09 km`**，严禁为常规 2 包增益引入发散风险）。
+3. **诚实归因纪律**：今后所有与 `U0` 的对比表均显式披露 `pfn/it` 协议与上游 3 处 `IMU_Processing.hpp` Bug 差异，并撤回 `exp16` 的“36× 增益”宣称，改为稳定性敏感边界分析。
