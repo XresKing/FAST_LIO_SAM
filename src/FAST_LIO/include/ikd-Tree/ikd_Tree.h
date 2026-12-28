@@ -258,6 +258,7 @@ private:
     // Multi-thread Tree Rebuild
     bool termination_flag = false;
     bool rebuild_flag = false;
+    bool sync_rebuild_mode = false;
     pthread_t rebuild_thread;
     pthread_mutex_t termination_flag_mutex_lock, rebuild_ptr_mutex_lock, working_flag_mutex, search_flag_mutex;
     pthread_mutex_t rebuild_logger_mutex_lock, points_deleted_rebuild_mutex_lock;
@@ -308,6 +309,7 @@ private:
 public:
     KD_TREE(float delete_param = 0.5, float balance_param = 0.6, float box_length = 0.2);
     ~KD_TREE();
+    void set_sync_rebuild(bool enable) { sync_rebuild_mode = enable; }
     void Set_delete_criterion_param(float delete_param)
     {
         delete_criterion_param = delete_param;

@@ -20,8 +20,10 @@
 #include "structural_priors.hpp"
 
 #include <condition_variable>
-#include<atomic>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <queue>
@@ -45,6 +47,7 @@ struct KeyFrameData {
     std::size_t export_id = 0;
     std::size_t session_generation = 0;
     double stamp = 0.0;
+    double cumulative_arc_len_m = 0.0;
 
     Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr cloud_lidar;
@@ -85,6 +88,7 @@ struct KeyFrameData {
         export_id = 0;
         session_generation = 0;
         stamp = 0.0;
+        cumulative_arc_len_m = 0.0;
         odom_pose_lidar = Eigen::Isometry3d::Identity();
         cloud_lidar.reset();
 
@@ -133,13 +137,27 @@ struct PgoConfig {
     int loop_submap_half_width   = 10;
     double loop_min_time_gap     = 30.0;
     double loop_search_radius    = 15.0;
+    double loop_min_travel_m     = 0.0;
+    double loop_min_detour_ratio = 0.0;
 
     int icp_max_iterations       = 50;
     int icp_min_inliers          = 150;
     double icp_min_inlier_ratio  = 0.2;
     double icp_max_correspondence= 1.5;
     double icp_fitness_threshold = 0.25;
+    double icp_fitness_voxel_ratio = 0.0;
     double gicp_voxel_leaf       = 0.3;
+
+    double effectiveIcpFitnessThreshold() const
+    {
+        if(icp_fitness_voxel_ratio > 0.0)
+        {
+            const double leaf = std::max(0.05, gicp_voxel_leaf);
+            const double r = icp_fitness_voxel_ratio * leaf;
+            return r * r;
+        }
+        return icp_fitness_threshold;
+    }
     bool enable_covisibility_factors = false;
     double covisibility_min_interval = 2.0;
     int covisibility_max_registrations = 1;
@@ -156,6 +174,18 @@ struct PgoConfig {
     double gravity_max_acc_norm_error = 0.35;
     double gravity_max_acc_std = 0.25;
     double gravity_max_gyr_norm = 0.15;
+    std::string gravity_model_mode = "legacy"; // "off" | "static" | "dynamic" | "legacy"
+    double gravity_static_max_acc_err = 0.25;
+    double gravity_static_max_acc_std = 0.15;
+    double gravity_static_max_gyr_norm = 0.08;
+    double gravity_static_max_speed_mps = 0.15;
+    double gravity_static_max_lin_acc_mps2 = 0.30;
+    double gravity_dynamic_max_comp_norm_err = 0.35;
+    double gravity_dynamic_max_acc_std = 0.60;
+    double gravity_dynamic_max_gyr_norm = 0.35;
+    double gravity_dynamic_max_lin_acc_mps2 = 1.50;
+    double gravity_dynamic_cosource_scale = 2.0;
+    double gravity_dynamic_min_sigma_deg = 4.5;
     bool enable_mu_gravity_gating = false;
     double gravity_mu_thresh = 1.0;
     double gravity_mu_hard_cutoff = 0.0;
@@ -186,6 +216,20 @@ struct PgoConfig {
     int gravity_consensus_frames = 1;
     double gravity_consensus_max_spread_deg = 1.5;
     double gravity_max_att_res_deg = 0.0;
+    double gravity_arb_max_gap_sec = 3.0;
+    double gravity_arb_ema_tau_sec = 2.0;
+    double gravity_arb_max_latch_sec = 15.0;
+    int gravity_min_keyframe_gap = 0;
+    double gravity_min_arc_gap_m = 0.0;
+    // M2: S^2 tangent-space body-tilt + world-reference bias-decoupled gravity factor
+    bool gravity_bias_decouple_en = false;
+    double gravity_bias_prior_sigma_deg = 2.0;
+    double gravity_decoupled_min_sigma_deg = 0.5;
+    double gravity_decoupled_chi2_gate = 25.0;
+    bool enable_entry_exit_bridge = false;
+    bool log_loop_candidates_when_disabled = false;
+    bool deterministic_loop_mode = false;
+    bool native_fidelity_bypass_en = true;
 
     bool enable_mu_loop_covariance = false;
     double loop_mu_min_thresh = 0.02;
@@ -193,6 +237,15 @@ struct PgoConfig {
     double loop_sigma_min = 0.05;
     double loop_sigma_max = 1.0;
     double loop_rot_sigma_max = 0.20;
+    bool enable_adjoint_loop_covariance = true;
+    double loop_cosource_sigma_scale = 1.0;
+    double loop_fitness_var_divisor = 1.0;
+    bool loop_use_macro_patch_divisor = false;
+    bool loop_enable_consistency_gate = false;
+    double loop_max_chi2 = 25.0;
+    double loop_min_norm_eig_ratio = 0.0;
+    double loop_min_info_gain = 0.0;
+    int loop_cooldown_kfs = 0;
     bool enable_scan_context_loop = false;
     double scan_context_dist_thresh = 0.35;
 
@@ -208,6 +261,7 @@ struct LoopConstraint {
     Eigen::Isometry3d relative_pose = Eigen::Isometry3d::Identity();
     double fitness_score = std::numeric_limits<double>::infinity();
     int inlier_count = 0;
+    int macro_patch_count = 0;
     double inlier_ratio = 0.0;
     bool converged = false;
     bool verified = false;
@@ -219,6 +273,10 @@ struct LoopConstraint {
     pgo::Matrix6 hessian = pgo::Matrix6::Zero();
     bool hessian_valid = false;
     double mu_loop_min = 0.0;
+    double char_length_m = 10.0;
+    double norm_eig_ratio = 0.0;
+    double loop_nis = 0.0;
+    double loop_info_gain = 0.0;
 };
 
 struct FrozenSession
@@ -282,6 +340,9 @@ public:
     void acknowledgeFrontendReset(std::size_t session_id);
     std::size_t currentSessionId() const;
     std::size_t archivedSessionCount() const;
+    std::uint64_t gicpCallCount() const { return gicp_call_count_.load(std::memory_order_relaxed); }
+    std::uint64_t droppedLoopJobs() const { return dropped_loop_jobs_.load(std::memory_order_relaxed); }
+    std::size_t nonOdomInterventions() const { std::lock_guard<std::mutex> lock(graph_mutex_); return non_odom_interventions_; }
     bool tryCrossSessionStitch(std::size_t archived_idx,
                                std::size_t kf_a_idx,
                                std::size_t kf_b_idx,
@@ -291,14 +352,22 @@ public:
 
 private:
     struct SourceRegCache;
+    struct TargetSubmapCache;
     struct LoopFrameSnapshot
     {
         std::size_t id = 0;
         double stamp = 0.0;
+        double cumulative_arc_len_m = 0.0;
         Eigen::Isometry3d odom_pose_lidar = Eigen::Isometry3d::Identity();
         Eigen::Isometry3d map_pose_lidar = Eigen::Isometry3d::Identity();
         pcl::PointCloud<PointType>::Ptr cloud_lidar;
         pgo::ScanContextDescriptor scan_context;
+    };
+    struct SparseCandidateWindow
+    {
+        std::size_t target_local_idx = 0;
+        std::size_t begin_local = 0;
+        std::size_t end_local = 0;
     };
     struct LoopSearchJob
     {
@@ -306,6 +375,7 @@ private:
         KeyFrameData current;
         std::vector<LoopFrameSnapshot> frames;
         std::vector<std::size_t> candidate_indices;
+        std::vector<SparseCandidateWindow> candidate_windows;
         Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
     };
     struct CompletedLoopBatch
@@ -319,6 +389,7 @@ private:
 
     void workerLoop();
     void loopWorkerLoop();
+    void executeLoopSearchJob(LoopSearchJob job, TargetSubmapCache* target_cache = nullptr);
     void enqueueLoopSearchJob(const KeyFrameData& current_kf, std::vector<std::size_t> candidate_indices);
     bool drainCompletedLoopBatches(std::size_t* candidate_attempts_out = nullptr);
     void applyVerifiedLoopConstraint(const KeyFrameData& current_kf, const LoopConstraint& verified_loop);
@@ -331,7 +402,10 @@ private:
         const Eigen::Isometry3d& map_to_odom) const;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr buildCandidatesSubmapInFrames(
         const std::vector<LoopFrameSnapshot>& frames,
-        std::size_t candidate_index) const;
+        std::size_t candidate_index,
+        std::size_t window_begin = 0,
+        std::size_t window_end = 0,
+        double voxel_leaf_override = -1.0) const;
     bool verifyLoopByRegistration(const KeyFrameData& current, std::size_t candidate_index, LoopConstraint& constraint, bool frontend_seed = false) const;
     bool verifyLoopInFrames(
         const KeyFrameData& current,
@@ -339,7 +413,10 @@ private:
         const Eigen::Isometry3d& map_to_odom,
         std::size_t candidate_index,
         LoopConstraint& constraint,
-        const SourceRegCache* source_cache = nullptr) const;
+        const SourceRegCache* source_cache = nullptr,
+        std::size_t window_begin = 0,
+        std::size_t window_end = 0,
+        TargetSubmapCache* target_cache = nullptr) const;
     // gtsam::noiseModel::Diagonal::shared_ptr calculateDynamicNoiseModel(const LoopConstraint& constraint) const;
     void updateIsam();
     void updateMapToOdomCorrection();
@@ -382,9 +459,10 @@ private:
     std::atomic<bool> loop_running_{false};
     mutable std::mutex loop_mutex_;
     std::condition_variable loop_cv_;
-    bool has_pending_loop_job_ = false;
-    LoopSearchJob pending_loop_job_;
+    std::deque<LoopSearchJob> pending_loop_jobs_;
     std::vector<CompletedLoopBatch> completed_loop_batches_;
+    mutable std::atomic<std::uint64_t> gicp_call_count_{0};
+    std::atomic<std::uint64_t> dropped_loop_jobs_{0};
     std::atomic<std::size_t> next_keyframe_id_{0};
     std::atomic<std::size_t> next_export_id_{0};
     std::atomic<std::size_t> session_generation_{0};
@@ -429,12 +507,34 @@ private:
     bool gravity_reference_initialized_ = false;
     gtsam::Unit3 gravity_reference_map_ = gtsam::Unit3(0.0, 0.0, 1.0);
     std::vector<Eigen::Vector3d> gravity_consensus_buffer_;
+    // M2 bias-decoupled gravity calibration state (key: Symbol('g', current_session_id_))
+    bool gravity_bias_node_inserted_ = false;
+    Eigen::Vector3d gravity_nominal_down_lidar_ = Eigen::Vector3d(0.0, 0.0, -1.0);
+    Eigen::Matrix<double, 3, 2> gravity_body_basis_ = Eigen::Matrix<double, 3, 2>::Zero();
+    Eigen::Matrix<double, 3, 2> gravity_world_basis_ = Eigen::Matrix<double, 3, 2>::Zero();
+    Eigen::Matrix3d gravity_init_R_wl_ = Eigen::Matrix3d::Identity();
+    double gravity_init_arc_len_m_ = 0.0;
+    std::vector<Eigen::Vector3d> gravity_body_consensus_buffer_;
     int gravity_drift_streak_ = 0;
     bool gravity_drift_active_ = false;
     int gravity_drift_latch_kfs_ = 0;
+    double last_valid_gravity_stamp_ = -1.0;
+    double gravity_drift_latch_start_stamp_ = -1.0;
+    std::size_t non_odom_interventions_ = 0;
+    std::size_t loop_rejected_low_mu_ = 0;
+    std::size_t loop_rejected_consistency_ = 0;
+    std::size_t loop_rejected_degenerate_ = 0;
+    struct PreUpdateNisSample { double nis = 0.0; int dof = 0; };
+    std::vector<PreUpdateNisSample> pre_nis_loop_;
+    std::vector<PreUpdateNisSample> pre_nis_loop_all_;
+    std::vector<PreUpdateNisSample> pre_nis_loop_rejected_;
+    std::vector<PreUpdateNisSample> pre_nis_grav_;
     int struct_consistent_streak_ = 0;
     bool has_last_loop_kf_ = false;
     std::size_t last_loop_kf_id_ = 0;
+    bool has_last_gravity_kf_ = false;
+    std::size_t last_gravity_kf_id_ = 0;
+    double last_gravity_arc_len_m_ = 0.0;
     double gravity_att_res_ema_deg_ = 0.0;
     double gravity_drift_score_ = 0.0;
     bool has_latest_marginal_cov_ = false;

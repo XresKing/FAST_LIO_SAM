@@ -55,6 +55,10 @@ struct PlaneRegistrationConfig
     int min_rank = 5;
     double min_structural_gain = 0.0; // <= 0.0 disables Proposition-2 gain gating (diagnostic only by default)
     bool prune_redundant_gain_modes = false; // M3.5b: retain only G_r modes with gain >= min_structural_gain
+    bool enable_consistency_gate = false;
+    double consistency_chi2_scale = 1.0;
+    double max_prior_rot_diff_deg = 3.0;
+    double max_prior_trans_diff_m = 0.20;
 };
 
 struct PlaneMatchPair
@@ -85,6 +89,10 @@ struct PlaneRegistrationResult
     double gain_weak_prior = 0.0;
     double gain_max = 0.0;
     double shannon_gain = 0.0;
+    double prior_consistency_chi2 = 0.0;
+    double prior_consistency_thresh = 0.0;
+    double prior_rot_diff_deg = 0.0;
+    double prior_trans_diff_m = 0.0;
     std::vector<PlaneMatchPair> matches;
 };
 
@@ -177,6 +185,17 @@ RegistrationGainMetrics evaluateRegistrationStructuralGain(
 bool applyStructuralGainGate(
     PlaneRegistrationResult& reg,
     const Matrix6& prior_rel_cov,
+    const PlaneRegistrationConfig& config);
+
+/**
+ * @brief P1.2 condition 2: innovation consistency check comparing registered A_T_B against
+ *        local graph prior A_T_B within span(W_r) and bounding raw odometry discrepancy.
+ */
+bool applyBridgeConsistencyGate(
+    PlaneRegistrationResult& reg,
+    const gtsam::Pose3& prior_graph_A_T_B,
+    const Matrix6& prior_rel_cov,
+    const gtsam::Pose3& prior_odom_A_T_B,
     const PlaneRegistrationConfig& config);
 
 } // namespace pgo

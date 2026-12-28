@@ -1616,12 +1616,13 @@ public:
 	}
 	
 	//iterated error state EKF update modified for one specific system.
-	void update_iterated_dyn_share_modified(double R, double &solve_time) {
+	void update_iterated_dyn_share_modified(double R, double &solve_time, bool *update_committed = nullptr) {
 		
 		dyn_share_datastruct<scalar_type> dyn_share;
 		dyn_share.valid = true;
 		dyn_share.converge = true;
 		int t = 0;
+		bool committed = false;
 		state x_propagated = x_;
 		cov P_propagated = P_;
 		int dof_Measurement; 
@@ -1923,10 +1924,18 @@ public:
 				//{
 					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
 				//}
+				committed = true;
+				if(update_committed) *update_committed = true;
 				solve_time += omp_get_wtime() - solve_start;
 				return;
 			}
 			solve_time += omp_get_wtime() - solve_start;
+		}
+		if(!committed)
+		{
+			x_ = x_propagated;
+			P_ = P_propagated;
+			if(update_committed) *update_committed = false;
 		}
 	}
 

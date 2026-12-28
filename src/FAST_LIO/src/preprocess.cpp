@@ -312,7 +312,16 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     std::vector<float> time_last(N_SCANS, 0.0);  // last offset time
     /*****************************************************************/
 
-    if (pl_orig.points[plsize - 1].time > 0)
+    double max_time = 0.0;
+    for (int i = 0; i < plsize; i++)
+    {
+      const auto &p = pl_orig.points[i];
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.time))
+        continue;
+      if (p.time > max_time)
+        max_time = p.time;
+    }
+    if (max_time > 0.0)
     {
       given_offset_time = true;
     }
@@ -409,58 +418,115 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     }
     else
     {
-      for (int i = 0; i < plsize; i++)
+      const int stride = std::max(1, point_filter_num);
+      const double blind_sq = blind * blind;
+      if (given_offset_time)
       {
-        PointType added_pt;
-        // cout<<"!!!!!!"<<i<<" "<<plsize<<endl;
-        
-        added_pt.normal_x = 0;
-        added_pt.normal_y = 0;
-        added_pt.normal_z = 0;
-        added_pt.x = pl_orig.points[i].x;
-        added_pt.y = pl_orig.points[i].y;
-        added_pt.z = pl_orig.points[i].z;
-        added_pt.intensity = pl_orig.points[i].intensity;
-        added_pt.curvature = pl_orig.points[i].time * time_unit_scale;  // curvature unit: ms // cout<<added_pt.curvature<<endl;
-
-        if (!given_offset_time)
+        std::vector<PointType> valid_pts;
+        valid_pts.reserve(plsize);
+        for (int i = 0; i < plsize; i++)
         {
-          int layer = pl_orig.points[i].ring;
+          const auto &src = pl_orig.points[i];
+          if (!std::isfinite(src.x) || !std::isfinite(src.y) || !std::isfinite(src.z) || !std::isfinite(src.time))
+            continue;
+          const double r2 = static_cast<double>(src.x) * src.x +
+                            static_cast<double>(src.y) * src.y +
+                            static_cast<double>(src.z) * src.z;
+          if (r2 <= blind_sq)
+            continue;
+          PointType added_pt;
+          added_pt.normal_x = 0;
+          added_pt.normal_y = 0;
+          added_pt.normal_z = 0;
+          added_pt.x = src.x;
+          added_pt.y = src.y;
+          added_pt.z = src.z;
+          added_pt.intensity = std::isfinite(src.intensity) ? src.intensity : 0.0f;
+          added_pt.curvature = std::max(0.0f, src.time * time_unit_scale);
+          valid_pts.push_back(added_pt);
+        }
+        std::stable_sort(valid_pts.begin(), valid_pts.end(),
+                         [](const PointType &a, const PointType &b) {
+                           return a.curvature < b.curvature;
+                         });
+        const std::size_t n = valid_pts.size();
+        for (std::size_t idx = 0; idx < n; idx += static_cast<std::size_t>(stride))
+        {
+          pl_surf.points.push_back(valid_pts[idx]);
+        }
+        if (stride > 1 && n > 0 && ((n - 1) % static_cast<std::size_t>(stride)) != 0)
+        {
+          pl_surf.points.push_back(valid_pts.back());
+        }
+      }
+      else
+      {
+        std::vector<PointType> valid_pts;
+        valid_pts.reserve(plsize);
+        for (int i = 0; i < plsize; i++)
+        {
+          const auto &src = pl_orig.points[i];
+          if (!std::isfinite(src.x) || !std::isfinite(src.y) || !std::isfinite(src.z))
+            continue;
+          PointType added_pt;
+          added_pt.normal_x = 0;
+          added_pt.normal_y = 0;
+          added_pt.normal_z = 0;
+          added_pt.x = src.x;
+          added_pt.y = src.y;
+          added_pt.z = src.z;
+          added_pt.intensity = std::isfinite(src.intensity) ? src.intensity : 0.0f;
+          added_pt.curvature = 0.0f;
+
+          int layer = src.ring;
+          if (layer < 0 || layer >= N_SCANS)
+            continue;
           double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
           if (is_first[layer])
           {
-            // printf("layer: %d; is first: %d", layer, is_first[layer]);
-              yaw_fp[layer]=yaw_angle;
-              is_first[layer]=false;
-              added_pt.curvature = 0.0;
-              yaw_last[layer]=yaw_angle;
-              time_last[layer]=added_pt.curvature;
-              continue;
+            yaw_fp[layer] = yaw_angle;
+            is_first[layer] = false;
+            added_pt.curvature = 0.0;
+            yaw_last[layer] = yaw_angle;
+            time_last[layer] = added_pt.curvature;
+            continue;
           }
 
-          // compute offset time
           if (yaw_angle <= yaw_fp[layer])
           {
-            added_pt.curvature = (yaw_fp[layer]-yaw_angle) / omega_l;
+            added_pt.curvature = (yaw_fp[layer] - yaw_angle) / omega_l;
           }
           else
           {
-            added_pt.curvature = (yaw_fp[layer]-yaw_angle+360.0) / omega_l;
+            added_pt.curvature = (yaw_fp[layer] - yaw_angle + 360.0) / omega_l;
           }
 
-          if (added_pt.curvature < time_last[layer])  added_pt.curvature+=360.0/omega_l;
+          if (added_pt.curvature < time_last[layer]) added_pt.curvature += 360.0 / omega_l;
 
           yaw_last[layer] = yaw_angle;
-          time_last[layer]=added_pt.curvature;
-        }
+          time_last[layer] = added_pt.curvature;
 
-        if (i % point_filter_num == 0)
-        {
-          if(added_pt.x*added_pt.x+added_pt.y*added_pt.y+added_pt.z*added_pt.z > (blind * blind))
+          const double r2 = static_cast<double>(added_pt.x) * added_pt.x +
+                            static_cast<double>(added_pt.y) * added_pt.y +
+                            static_cast<double>(added_pt.z) * added_pt.z;
+          if (r2 > blind_sq)
           {
-            pl_surf.points.push_back(added_pt);
+            valid_pts.push_back(added_pt);
           }
+        }
+        std::stable_sort(valid_pts.begin(), valid_pts.end(),
+                         [](const PointType &a, const PointType &b) {
+                           return a.curvature < b.curvature;
+                         });
+        const std::size_t n = valid_pts.size();
+        for (std::size_t idx = 0; idx < n; idx += static_cast<std::size_t>(stride))
+        {
+          pl_surf.points.push_back(valid_pts[idx]);
+        }
+        if (stride > 1 && n > 0 && ((n - 1) % static_cast<std::size_t>(stride)) != 0)
+        {
+          pl_surf.points.push_back(valid_pts.back());
         }
       }
     }
@@ -499,35 +565,74 @@ void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
 
   pcl::PointCloud<hesai_ros::Point> cloud;
   pcl::fromROSMsg(*msg, cloud);
-  pl_surf.reserve(cloud.size());
+  if (cloud.empty())
+    return;
 
   const double scan_start = msg -> header.stamp.toSec();
   const int stride = std::max(1, point_filter_num);
+  const double blind_sq = blind * blind;
 
-  for(std::size_t i = 0; i < cloud.size(); ++i)
+  double first_valid_ts = 0.0;
+  bool has_first_valid_ts = false;
+  for (std::size_t i = 0; i < cloud.size(); ++i)
   {
     const auto &src = cloud.points[i];
-    if(i % stride != 0 || src.ring >= N_SCANS
-      || !std::isfinite(src.x)
-      || !std::isfinite(src.y)
-      || !std::isfinite(src.z)
-      || !std::isfinite(src.timestamp))
+    if (std::isfinite(src.x) && std::isfinite(src.y) && std::isfinite(src.z) &&
+        std::isfinite(src.timestamp))
+    {
+      first_valid_ts = src.timestamp;
+      has_first_valid_ts = true;
+      break;
+    }
+  }
+  if (!has_first_valid_ts)
+    return;
+
+  std::vector<PointType> valid_pts;
+  valid_pts.reserve(cloud.size());
+  for (std::size_t i = 0; i < cloud.size(); ++i)
+  {
+    const auto &src = cloud.points[i];
+    if (src.ring >= N_SCANS ||
+        !std::isfinite(src.x) || !std::isfinite(src.y) ||
+        !std::isfinite(src.z) || !std::isfinite(src.timestamp))
+      continue;
+    const double r2 = static_cast<double>(src.x) * src.x +
+                      static_cast<double>(src.y) * src.y +
+                      static_cast<double>(src.z) * src.z;
+    if (r2 <= blind_sq)
       continue;
 
-      const double offset_ms = (src.timestamp - scan_start) * 1000.0;
-      if(offset_ms < -1.0 || offset_ms > 200.0)
-        continue;
-      if(src.x * src.x + src.y * src.y + src.z * src.z <= blind * blind)
-        continue;
+    double dt = src.timestamp - scan_start;
+    if (dt < -0.001 || dt > 0.5)
+      dt = std::clamp(src.timestamp - first_valid_ts, 0.0, 0.25);
 
-      PointType dst;
-      dst.x = src.x;
-      dst.y = src.y;
-      dst.z = src.z;
-      dst.intensity = src.intensity;
-      dst.normal_x = dst.normal_y = dst.normal_z = 0.0f;
-      dst.curvature = static_cast<float>(std::max(0.0, offset_ms));
-      pl_surf.push_back(dst);
+    PointType dst;
+    dst.x = src.x;
+    dst.y = src.y;
+    dst.z = src.z;
+    dst.intensity = std::isfinite(src.intensity) ? src.intensity : 0.0f;
+    dst.normal_x = dst.normal_y = dst.normal_z = 0.0f;
+    dst.curvature = static_cast<float>(std::max(0.0, dt * 1000.0));
+    valid_pts.push_back(dst);
+  }
+  if (valid_pts.empty())
+    return;
+
+  std::stable_sort(valid_pts.begin(), valid_pts.end(),
+                   [](const PointType &a, const PointType &b) {
+                     return a.curvature < b.curvature;
+                   });
+
+  pl_surf.reserve((valid_pts.size() + static_cast<std::size_t>(stride) - 1) / static_cast<std::size_t>(stride) + 1);
+  const std::size_t n = valid_pts.size();
+  for (std::size_t idx = 0; idx < n; idx += static_cast<std::size_t>(stride))
+  {
+    pl_surf.push_back(valid_pts[idx]);
+  }
+  if (stride > 1 && ((n - 1) % static_cast<std::size_t>(stride)) != 0)
+  {
+    pl_surf.push_back(valid_pts.back());
   }
 }
 

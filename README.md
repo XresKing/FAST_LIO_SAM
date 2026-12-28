@@ -1,4 +1,8 @@
-# FAST_LIO_SAM (v0.5.8)
+# FAST_LIO_SAM (v0.6.18)
+
+> **IEEE TIM 终局冻结版本（`v0.6.18`）**：在 `v0.5.8` 基础上完成 **`v0.6.0–v0.6.18`** 全链路重构与方法论跃升——前端原生保真止血、定向可观测谱平面门控与 4× 共标定、`M1` 首原理 15 维 `RelativeOdomPropagator` + $\mathbb{S}^2$ `10×6` 立体角宏面片随机积分、`M2` 耦合 2-DoF `BiasDecoupledGravityFactor`（默认关闭，归档 `ba` 同源污染与稀疏静止边界负消融）、`M3` `0.5 s` 纯 IMU 饥饿兜底与 `50 m` 锚点抽稀无规范 `SmartPlaneTrackFactor`、`v0.6.17` 零精度损失回环有界性能优化（弧长/绕行比门控、零拷贝候选筛选、稀疏窗口打包、`128 MiB / 32` 条目 LRU 目标子图缓存与统一 $\mathbb{S}^2$ 宏面片回环协方差）。
+>
+> **冻结基准成绩（`1.0×` 串行、F24 共同时间戳、43/43 `MANIFEST VERIFIED`）**：16 序列全通过率 **`11/16`**（全场第一），**`program_failed = 0/16`**，**`integrity_failed = 0/16`**，中位 CPU **`225.7 s`**（较 `v0.6.11` 降 **`-17.3%`**，回环 `lp50` 提速 **`1.5×–5.1×`**），中位 RSS **`560.7 MB`**，核心 8 序列 × 3 遍确定性 **`σ = 0.0000 m`**。完整报告见 [docs/v0618_tim_final_benchmark_report.md](docs/v0618_tim_final_benchmark_report.md)（及 [v0.6.14 M1](docs/v0614_m1_stochastic_odom_report.md) / [v0.6.15 M2](docs/v0615_m2_bias_decoupled_gravity_report.md) / [v0.6.16 M3](docs/v0616_m3_unified_observability_report.md) / [v0.6.17](docs/v0617_loop_perf_and_cov_report.md)）。
 
 基于 **FAST-LIO2** 与 **GTSAM iSAM2** 构建的退化感知激光惯性 SLAM 系统。在保持高实时性前端 IESKF 紧耦合里程计的基础上，引入**全局信息增益比 $\mu$ 统一可观性监督**、**`ikd-Tree` 主用后端（及可选 `VoxelMap++` 工程前端选项）**、**异步 `small_gicp` 分块协方差回环检测**、**无规范（gauge-free）Schur 消元平面轨因子（`SmartPlaneTrackFactor` / `RelativePlaneFactor`）**、**质心枢轴 $3\times 3$ 平面切空间全协方差**、**命题 1 完整 $SO(3)$ 旋转可观测性门控（`reg_min_rank = 5`）部分秩星座配准桥因子（`PlaneRegistrationFactor`）**，并在 **`v0.5.8`（IEEE TIM Phase 5 可复现收口基线）** 中合入零行为变化的 PGO/前端计时遥测、19 序列统一严格评测脚本、Holm–Bonferroni/Bootstrap 统计与后验残差诊断工具链。
 

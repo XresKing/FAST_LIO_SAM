@@ -48,6 +48,13 @@ struct StructuralPriorConfig
     double reg_min_structural_gain = 0.0;
     int reg_gain_window_pad_kfs = 8;
     bool reg_prune_redundant_modes = false;
+    SupervisionConfig supervision;
+    double plane_cosource_sigma_scale = 1.0;
+    double bridge_cosource_sigma_scale = 1.0;
+    bool reg_enable_consistency_gate = false;
+    double reg_consistency_chi2_scale = 1.0;
+    double reg_max_prior_rot_diff_deg = 3.0;
+    double reg_max_prior_trans_diff_m = 0.20;
 
     bool enable_plane_priors = false;
     int max_planes_per_frame = 4;
@@ -60,12 +67,17 @@ struct StructuralPriorConfig
     double plane_max_angle_deg = 6.0;
     double plane_max_dist_m = 0.15;
     double plane_max_segment_arc_m = 8.0;
+    bool plane_long_horizon_striding_en = false;
+    double plane_long_horizon_max_arc_m = 50.0;
+    int plane_strided_tail_size = 4;
     int plane_max_gap_keyframes = 6;
     int plane_min_track_obs = 3;
     double plane_normal_sigma_deg = 2.0;
     double plane_dist_sigma_m = 0.04;
     double plane_mu_thresh = 1.0;
     double plane_mu_hard_cutoff = 1.5;
+    double plane_max_obs_norm_res = 0.0;
+    bool enable_plane_subspace_mu_gate = false;
     double plane_floor_sigma_scale = 2.5;
     double plane_dcs_c = 0.0;
     bool enable_plane_gravity_invariance = false;
@@ -312,6 +324,53 @@ private:
     Eigen::Matrix<double, 3, 2> B_perp_ = Eigen::Matrix<double, 3, 2>::Zero();
 };
 
+/**
+ * @brief M2: Coupled 2-DoF S^2 tangent-space bias-decoupled gravity factor.
+ *        Initial world gravity reference is coupled to the constant body/extrinsic tilt bias b_tilt:
+ *          b_tilt in R^2  (key Symbol('g', session_id)).
+ *          g_W(b_tilt) = (g_ref_world - M_world * b_tilt).normalized(),  M_world = R_0 * B_body.
+ *          e(T_WL, b_tilt) = B_body^T (R_WL^T g_W(b_tilt) - meas_down_lidar) + b_tilt in R^2.
+ */
+class BiasDecoupledGravityFactor
+    : public gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Vector2>
+{
+public:
+    using Base = gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Vector2>;
+
+    BiasDecoupledGravityFactor() = default;
+
+    BiasDecoupledGravityFactor(gtsam::Key pose_key,
+                               gtsam::Key calib_key,
+                               const Eigen::Vector3d& g_ref_world,
+                               const Eigen::Matrix<double, 3, 2>& M_world,
+                               const Eigen::Vector3d& meas_down_lidar,
+                               const Eigen::Matrix<double, 3, 2>& B_body,
+                               const gtsam::SharedNoiseModel& noise_model);
+
+    ~BiasDecoupledGravityFactor() override = default;
+
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3& w_T_l,
+        const gtsam::Vector2& b_tilt,
+        boost::optional<gtsam::Matrix&> H1 = boost::none,
+        boost::optional<gtsam::Matrix&> H2 = boost::none) const override;
+
+    gtsam::NonlinearFactor::shared_ptr clone() const override;
+
+    bool equals(const gtsam::NonlinearFactor& other, double tol = 1e-9) const override;
+
+    const Eigen::Vector3d& refWorldDown() const { return g_ref_world_; }
+    const Eigen::Matrix<double, 3, 2>& worldCoupling() const { return M_world_; }
+    const Eigen::Vector3d& measDownLidar() const { return meas_down_lidar_; }
+    const Eigen::Matrix<double, 3, 2>& bodyBasis() const { return B_body_; }
+
+private:
+    Eigen::Vector3d g_ref_world_ = Eigen::Vector3d(0.0, 0.0, -1.0);
+    Eigen::Matrix<double, 3, 2> M_world_ = Eigen::Matrix<double, 3, 2>::Zero();
+    Eigen::Vector3d meas_down_lidar_ = Eigen::Vector3d(0.0, 0.0, -1.0);
+    Eigen::Matrix<double, 3, 2> B_body_ = Eigen::Matrix<double, 3, 2>::Zero();
+};
+
 struct MeasuredGravityHint
 {
     bool valid = false;
@@ -353,6 +412,7 @@ struct StructuralStepReport
     int reg_rejected_chi2 = 0;
     int reg_rejected_low_rank = 0;
     int reg_rejected_low_gain = 0;
+    int reg_rejected_consistency = 0;
     int last_reg_rank = 0;
     double last_reg_gain_min = 0.0;
     double last_reg_gain_weak = 0.0;
@@ -429,6 +489,7 @@ public:
     std::size_t totalRegRejectedChi2() const { return total_reg_rejected_chi2_; }
     std::size_t totalRegRejectedLowRank() const { return total_reg_rejected_low_rank_; }
     std::size_t totalRegRejectedLowGain() const { return total_reg_rejected_low_gain_; }
+    std::size_t totalRegRejectedConsistency() const { return total_reg_rejected_consistency_; }
     double meanRegGainMin() const
     {
         return reg_gain_eval_cnt_ > 0
@@ -515,6 +576,7 @@ private:
         // Gauge-free SmartPlaneTrackFactor state
         std::vector<SmartPlaneObs> smart_obs;
         std::vector<std::size_t> pose_kf_ids;
+        std::vector<double> pose_arc_lens_m;
         bool in_isam = false;
         gtsam::FactorIndex isam_factor_idx = 0;
     };
@@ -632,6 +694,7 @@ private:
     std::size_t total_reg_rejected_chi2_ = 0;
     std::size_t total_reg_rejected_low_rank_ = 0;
     std::size_t total_reg_rejected_low_gain_ = 0;
+    std::size_t total_reg_rejected_consistency_ = 0;
     double reg_gain_min_sum_ = 0.0;
     double reg_gain_weak_sum_ = 0.0;
     std::size_t reg_gain_eval_cnt_ = 0;
@@ -661,6 +724,13 @@ Matrix6 estimateLocalRelativePosePriorCov(
     std::size_t kf_b,
     const Matrix6& fallback_cov,
     int window_pad_kfs = 8);
+
+void stridePlaneTrackObservations(
+    std::vector<std::size_t>& pose_kf_ids,
+    std::vector<SmartPlaneObs>& smart_obs,
+    std::vector<double>& pose_arc_lens_m,
+    std::size_t max_keep,
+    std::size_t tail_keep);
 
 } // namespace pgo
 

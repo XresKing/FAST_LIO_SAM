@@ -775,7 +775,7 @@ template <typename PointType>
 void KD_TREE<PointType>::Rebuild(KD_TREE_NODE **root)
 {
     KD_TREE_NODE *father_ptr;
-    if ((*root)->TreeSize >= Multi_Thread_Rebuild_Point_Num)
+    if (!sync_rebuild_mode && (*root)->TreeSize >= Multi_Thread_Rebuild_Point_Num)
     {
         if (!pthread_mutex_trylock(&rebuild_ptr_mutex_lock))
         {

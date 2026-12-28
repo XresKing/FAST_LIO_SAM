@@ -695,4 +695,92 @@ bool applyStructuralGainGate(
     return true;
 }
 
+bool applyBridgeConsistencyGate(
+    PlaneRegistrationResult& reg,
+    const gtsam::Pose3& prior_graph_A_T_B,
+    const Matrix6& prior_rel_cov,
+    const gtsam::Pose3& prior_odom_A_T_B,
+    const PlaneRegistrationConfig& config)
+{
+    if(!reg.success || reg.W_r.cols() <= 0 || reg.W_r.rows() != 6 ||
+       reg.precisions_r.size() != reg.W_r.cols() ||
+       !reg.W_r.allFinite() || !reg.precisions_r.allFinite() ||
+       !prior_rel_cov.allFinite())
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "prior_consistency_exceeded";
+        return false;
+    }
+
+    const int r = static_cast<int>(reg.W_r.cols());
+    const gtsam::Vector6 xi_graph = gtsam::Pose3::Logmap(reg.T_AB.between(prior_graph_A_T_B));
+    const gtsam::Vector6 xi_odom = gtsam::Pose3::Logmap(reg.T_AB.between(prior_odom_A_T_B));
+    if(!xi_graph.allFinite() || !xi_odom.allFinite())
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "prior_consistency_exceeded";
+        return false;
+    }
+
+    reg.prior_rot_diff_deg = xi_odom.head<3>().norm() / kDeg2Rad;
+    reg.prior_trans_diff_m = xi_odom.tail<3>().norm();
+
+    const Matrix6 cov_sym = 0.5 * (prior_rel_cov + prior_rel_cov.transpose());
+    Eigen::SelfAdjointEigenSolver<Matrix6> eig_cov(cov_sym);
+    if(eig_cov.info() != Eigen::Success || !eig_cov.eigenvalues().allFinite())
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "prior_consistency_exceeded";
+        return false;
+    }
+    Eigen::Matrix<double, 6, 1> cov_evals = eig_cov.eigenvalues().cwiseMax(1e-12);
+    const Matrix6 safe_cov =
+        eig_cov.eigenvectors() * cov_evals.asDiagonal() * eig_cov.eigenvectors().transpose();
+
+    const Eigen::VectorXd z = reg.W_r.transpose() * xi_graph;
+    Eigen::MatrixXd S_pred = reg.W_r.transpose() * safe_cov * reg.W_r;
+    for(int j = 0; j < r; ++j)
+    {
+        S_pred(j, j) += 1.0 / std::max(1e-12, reg.precisions_r(j));
+    }
+    S_pred = 0.5 * (S_pred + S_pred.transpose());
+
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig_s(S_pred);
+    if(eig_s.info() != Eigen::Success || !eig_s.eigenvalues().allFinite())
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "prior_consistency_exceeded";
+        return false;
+    }
+    const Eigen::VectorXd inv_evals = eig_s.eigenvalues().cwiseMax(1e-12).cwiseInverse();
+    const Eigen::MatrixXd S_pred_inv =
+        eig_s.eigenvectors() * inv_evals.asDiagonal() * eig_s.eigenvectors().transpose();
+
+    reg.prior_consistency_chi2 = std::max(0.0, z.dot(S_pred_inv * z));
+    reg.prior_consistency_thresh =
+        chi2Upper99(r) * std::max(0.1, config.consistency_chi2_scale);
+
+    if(!config.enable_consistency_gate)
+        return true;
+
+    const bool chi2_bad = !std::isfinite(reg.prior_consistency_chi2) ||
+                          reg.prior_consistency_chi2 > reg.prior_consistency_thresh;
+    const bool rot_bad = (config.max_prior_rot_diff_deg > 0.0) &&
+                         (reg.prior_rot_diff_deg > config.max_prior_rot_diff_deg);
+    const bool trn_bad = (config.max_prior_trans_diff_m > 0.0) &&
+                         (reg.prior_trans_diff_m > config.max_prior_trans_diff_m);
+    if(chi2_bad || rot_bad || trn_bad)
+    {
+        reg.success = false;
+        reg.effective_rank = 0;
+        reg.reject_reason = "prior_consistency_exceeded";
+        return false;
+    }
+    return true;
+}
+
 } // namespace pgo

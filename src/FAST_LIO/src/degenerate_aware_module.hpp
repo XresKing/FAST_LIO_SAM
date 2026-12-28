@@ -2,6 +2,7 @@
 #define DEGENERATE_AWARE_MODULE_HPP_
 
 #include <Eigen/Dense>
+#include <algorithm>
 #include <string>
 #include <fstream>
 #include <cstdint>
@@ -27,6 +28,42 @@ namespace degen {
     constexpr double EPS = 1e-9;
     const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
     const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
+
+    // Spectral Moore-Penrose Schur complement S = A - B C^+ B^T projected onto PSD cone.
+    // Avoids discontinuous jumps when C is rank-deficient or near-singular.
+    inline Eigen::Matrix3d schurComplementPSD(const Eigen::Matrix3d& A,
+                                              const Eigen::Matrix3d& B,
+                                              const Eigen::Matrix3d& C)
+    {
+        const Eigen::Matrix3d A_sym = 0.5 * (A + A.transpose());
+        const Eigen::Matrix3d C_sym = 0.5 * (C + C.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_c(C_sym);
+        Eigen::Matrix3d C_pinv = Eigen::Matrix3d::Zero();
+        if(es_c.info() == Eigen::Success && es_c.eigenvalues().allFinite() &&
+           es_c.eigenvectors().allFinite())
+        {
+            const double lam_max = std::max(0.0, es_c.eigenvalues().maxCoeff());
+            const double tol = std::max(1e-8, 1e-6 * lam_max);
+            Eigen::Vector3d inv_vals = Eigen::Vector3d::Zero();
+            for(int k = 0; k < 3; ++k)
+            {
+                const double lam = es_c.eigenvalues()(k);
+                if(lam > tol)
+                    inv_vals(k) = 1.0 / lam;
+            }
+            C_pinv = es_c.eigenvectors() * inv_vals.asDiagonal() * es_c.eigenvectors().transpose();
+        }
+        Eigen::Matrix3d S = A_sym - B * C_pinv * B.transpose();
+        S = 0.5 * (S + S.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es_s(S);
+        if(es_s.info() != Eigen::Success || !es_s.eigenvalues().allFinite() ||
+           !es_s.eigenvectors().allFinite())
+        {
+            return Eigen::Matrix3d::Zero();
+        }
+        const Eigen::Vector3d clamped = es_s.eigenvalues().cwiseMax(0.0);
+        return es_s.eigenvectors() * clamped.asDiagonal() * es_s.eigenvectors().transpose();
+    }
 
     struct Params {
         bool degeneracy_aware_subspace_projection;

@@ -9,12 +9,14 @@ namespace fast_lio {
 IkdTreeMapBackend::IkdTreeMapBackend(const IkdTreeBackendConfig& cfg)
     : cfg_(cfg)
 {
+    ikdtree_.set_sync_rebuild(cfg_.sync_rebuild_en);
 }
 
 void IkdTreeMapBackend::initialize(const PointCloudXYZI& /*cloud_body*/,
                                    const PointCloudXYZI& cloud_world,
                                    const MapInsertContext& /*ctx*/)
 {
+    ikdtree_.set_sync_rebuild(cfg_.sync_rebuild_en);
     ikdtree_.set_downsample_param(static_cast<float>(cfg_.filter_size_map_min));
     ikdtree_.Build(cloud_world.points);
 }
@@ -128,7 +130,7 @@ MapMatchResult IkdTreeMapBackend::matchPoint(size_t idx,
     {
         const float pd2 = pabcd(0) * point_world.x + pabcd(1) * point_world.y +
                           pabcd(2) * point_world.z + pabcd(3);
-        const float s = 1.0f - 0.9f * std::fabs(pd2) / std::sqrt(static_cast<float>(p_lidar.norm()));
+        const float s = static_cast<float>(1.0 - 0.9 * std::fabs(pd2) / std::sqrt(p_lidar.norm()));
         if(s > 0.9f)
         {
             selected_surf_cache_[idx] = 1;

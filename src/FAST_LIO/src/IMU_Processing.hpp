@@ -28,6 +28,7 @@
 #include <geometry_msgs/Vector3.h>
 #include "use-ikfom.hpp"
 #include "preprocess.h"
+#include "relative_odom_propagator.hpp"
 
 /// *************Preconfiguration
 
@@ -54,7 +55,10 @@ class ImuProcess
   void set_gyr_bias_cov(const V3D &b_g);
   void set_acc_bias_cov(const V3D &b_a);
   Eigen::Matrix<double, 12, 12> Q;
-  void Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI::Ptr pcl_un_);
+  void Process(const MeasureGroup &meas,
+               esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
+               PointCloudXYZI::Ptr pcl_un_,
+               pgo::RelativeOdomPropagator *odom_prop = nullptr);
 
   ofstream fout_imu;
   V3D cov_acc;
@@ -115,7 +119,10 @@ void resetAfterTakeover(double stamp,
 
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
-  void UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI &pcl_in_out);
+  void UndistortPcl(const MeasureGroup &meas,
+                    esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
+                    PointCloudXYZI &pcl_in_out,
+                    pgo::RelativeOdomPropagator *odom_prop = nullptr);
 
   PointCloudXYZI::Ptr cur_pcl_un_;
   sensor_msgs::ImuConstPtr last_imu_;
@@ -268,7 +275,10 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
 
 }
 
-void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI &pcl_out)
+void ImuProcess::UndistortPcl(const MeasureGroup &meas,
+                              esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
+                              PointCloudXYZI &pcl_out,
+                              pgo::RelativeOdomPropagator *odom_prop)
 {
   /*** add the imu of the last frame-tail to the of current frame-head ***/
   auto v_imu = meas.imu;
@@ -336,7 +346,14 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
     Q.block<3, 3>(3, 3).diagonal() = cov_acc;
     Q.block<3, 3>(6, 6).diagonal() = cov_bias_gyr;
     Q.block<3, 3>(9, 9).diagonal() = cov_bias_acc;
+    const state_ikfom x_before_imu = kf_state.get_x();
     kf_state.predict(dt, Q, in);
+    if (odom_prop && odom_prop->isInitialized())
+    {
+      odom_prop->propagateImuStep(
+          dt, x_before_imu.rot.toRotationMatrix(), acc_avr - x_before_imu.ba,
+          cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc);
+    }
 
     /* save the poses at each IMU measurements */
     imu_state = kf_state.get_x();
@@ -351,8 +368,18 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
   }
 
   /*** calculated the pos and attitude prediction at the frame-end ***/
-  dt = pcl_end_time - imu_end_time;
-  kf_state.predict(dt, Q, in);
+  dt = std::max(0.0, pcl_end_time - imu_end_time);
+  if (dt > 1e-9)
+  {
+    const state_ikfom x_before_tail = kf_state.get_x();
+    kf_state.predict(dt, Q, in);
+    if (odom_prop && odom_prop->isInitialized())
+    {
+      odom_prop->propagateImuStep(
+          dt, x_before_tail.rot.toRotationMatrix(), in.acc - x_before_tail.ba,
+          cov_gyr, cov_acc, cov_bias_gyr, cov_bias_acc);
+    }
+  }
   
   imu_state = kf_state.get_x();
   last_imu_ = meas.imu.back();
@@ -404,11 +431,18 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
   }
 }
 
-void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, PointCloudXYZI::Ptr cur_pcl_un_)
+void ImuProcess::Process(const MeasureGroup &meas,
+                         esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
+                         PointCloudXYZI::Ptr cur_pcl_un_,
+                         pgo::RelativeOdomPropagator *odom_prop)
 {
   double t1,t2,t3;
   t1 = omp_get_wtime();
 
+  if (cur_pcl_un_)
+  {
+    cur_pcl_un_->clear();
+  }
   if(meas.imu.empty()) {return;};
   ROS_ASSERT(meas.lidar != nullptr);
 
@@ -440,7 +474,7 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     return;
   }
 
-  UndistortPcl(meas, kf_state, *cur_pcl_un_);
+  UndistortPcl(meas, kf_state, *cur_pcl_un_, odom_prop);
 
   t2 = omp_get_wtime();
   t3 = omp_get_wtime();

@@ -1,0 +1,162 @@
+#ifndef FAST_LIO_RELATIVE_ODOM_PROPAGATOR_HPP
+#define FAST_LIO_RELATIVE_ODOM_PROPAGATOR_HPP
+
+#include "pgo_measurements.hpp"
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
+#include <cstdint>
+#include <vector>
+
+namespace pgo
+{
+
+/**
+ * @brief First-principles 15-DoF keyframe-relative stochastic odometry error propagator (M1).
+ *
+ * Propagates the world-anchored relative error covariance from keyframe anchor t_a to t_k:
+ *   delta_z = [dp_rel_W(3), dtheta_rel_W(3), dv_W(3), dbg(3), dba(3)]^T in R^15,
+ * where at k = a:
+ *   dp_rel_W(a) == 0,  dtheta_rel_W(a) == 0,
+ *   and (dv_W, dbg, dba) inherits the posterior IESKF covariance P_{(v,bg,ba)|a}.
+ *
+ * Strictly read-only wrt the frontend IESKF state and trajectory.
+ */
+class RelativeOdomPropagator
+{
+public:
+    using Matrix15 = Eigen::Matrix<double, 15, 15>;
+    using Matrix9 = Eigen::Matrix<double, 9, 9>;
+
+    struct PriorCapConfig
+    {
+        double max_vel_sigma_mps = 0.20;
+        double max_bg_sigma_rps = 0.03;
+        double max_ba_sigma_mps2 = 0.15;
+    };
+
+    RelativeOdomPropagator() = default;
+
+    void clear();
+
+    bool isInitialized() const noexcept { return initialized_; }
+    double anchorStamp() const noexcept { return anchor_stamp_; }
+    double accumulatedDt() const noexcept { return accumulated_dt_; }
+    std::uint64_t imuSteps() const noexcept { return imu_steps_; }
+    std::uint64_t lidarUpdates() const noexcept { return lidar_updates_; }
+    const Matrix15& covariance15() const noexcept { return sigma_15_; }
+    const Eigen::Isometry3d& effectiveStartPoseLidar() const noexcept
+    {
+        return effective_start_pose_lidar_;
+    }
+
+    /**
+     * @brief Extracts the 9x9 [vel(12..14), bg(15..17), ba(18..20)] block from an IKFoM
+     *        state covariance matrix (>= 21x21) without coupling headers to esekfom.
+     */
+    template <typename Derived>
+    static Matrix9 extractVbPrior(const Eigen::MatrixBase<Derived>& P_full)
+    {
+        if(P_full.rows() < 21 || P_full.cols() < 21)
+        {
+            return Matrix9::Zero();
+        }
+        Matrix9 P_vb = P_full.template block<9, 9>(12, 12).template cast<double>();
+        P_vb = (0.5 * (P_vb + P_vb.transpose())).eval();
+        return P_vb.allFinite() ? P_vb : Matrix9::Zero();
+    }
+
+    /**
+     * @brief Resets relative pose covariance to zero at keyframe anchor t_a while seeding
+     *        velocity and IMU bias covariance (including cross-correlations) from P_vb_world.
+     */
+    void resetAtKeyframe(double stamp,
+                         const Eigen::Isometry3d& anchor_pose_lidar,
+                         const Matrix9& P_vb_world);
+
+    void resetAtKeyframe(double stamp,
+                         const Eigen::Isometry3d& anchor_pose_lidar,
+                         const Matrix9& P_vb_world,
+                         const PriorCapConfig& cap);
+
+    /**
+     * @brief Discrete IMU propagation step matching esekfom::predict noise convention:
+     *        Sigma^- = F * Sigma^+ * F^T + (dt * f_w) * diag(Q) * (dt * f_w)^T.
+     */
+    void propagateImuStep(double dt,
+                          const Eigen::Matrix3d& R_wi,
+                          const Eigen::Vector3d& acc_imu_minus_ba,
+                          const Eigen::Vector3d& cov_gyr,
+                          const Eigen::Vector3d& cov_acc,
+                          const Eigen::Vector3d& cov_bg,
+                          const Eigen::Vector3d& cov_ba);
+
+    /**
+     * @brief Counts occupied spherical-frustum macro-patches (azimuth sweep sector x elevation
+     *        band x octave range shell) among matched body-frame LiDAR points.
+     */
+    static int countSphericalPatches(const std::vector<Eigen::Vector3d>& points_body,
+                                     int azimuth_bins = 10,
+                                     int elevation_bins = 6,
+                                     double range_base_m = 0.0);
+
+    static std::uint32_t sphericalPatchKey(double x,
+                                           double y,
+                                           double z,
+                                           int azimuth_bins = 10,
+                                           int elevation_bins = 6,
+                                           double range_base_m = 0.0) noexcept;
+
+    /**
+     * @brief Converts hShareModel's G_pose (columns [world_pos(3), imu_local_rot(3)]) and
+     *        empirical point-to-plane residual statistics into a weight-invariant 6x6 Fisher
+     *        information matrix in world-anchored relative coordinates [dp_rel_W, dtheta_rel_W].
+     */
+    static Matrix6 computeEmpiricalBayesFisherWorld(
+        const Matrix6& G_pose_world_pos_imu_rot,
+        const Eigen::Matrix3d& R_wi,
+        int matched_points,
+        int occupied_patches,
+        double weighted_residual_sq_sum,
+        double weight_sq_sum,
+        double min_point_rms_m = 0.015);
+
+    /**
+     * @brief Rank-deficient-safe Joseph-form Kalman/information update on the top-left 6x6
+     *        pose block [dp_rel_W, dtheta_rel_W]. Nullspace directions (e.g. corridor axis)
+     *        are left untouched and continue evolving under pure IMU + bias dynamics.
+     */
+    void updateLidarFisher(const Matrix6& I_lidar_world);
+
+    /**
+     * @brief Prepends an unaccepted/merged keyframe interval covariance across a dropped
+     *        intermediate keyframe candidate using exact SE(3) right-Adjoint transport.
+     */
+    void prependDroppedInterval(const Matrix6& older_cov_lidar,
+                                const Eigen::Isometry3d& older_start_pose_lidar,
+                                const Eigen::Isometry3d& older_end_pose_lidar);
+
+    /**
+     * @brief Maps the propagated relative error covariance to GTSAM right-local LiDAR Pose3
+     *        tangent coordinates [rotation_LiDAR, translation_LiDAR] at current_pose_lidar.
+     */
+    bool terminalLidarRightCovariance(const Eigen::Matrix3d& R_wi_end,
+                                      const Eigen::Isometry3d& imu_T_lidar,
+                                      const Eigen::Isometry3d& current_pose_lidar,
+                                      Matrix6& out_cov_lidar) const;
+
+private:
+    bool initialized_ = false;
+    double anchor_stamp_ = 0.0;
+    double accumulated_dt_ = 0.0;
+    std::uint64_t imu_steps_ = 0;
+    std::uint64_t lidar_updates_ = 0;
+    Eigen::Isometry3d effective_start_pose_lidar_ = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d anchor_pose_lidar_ = Eigen::Isometry3d::Identity();
+    bool has_prefix_cov_ = false;
+    Matrix6 prefix_cov_lidar_ = Matrix6::Zero();
+    Matrix15 sigma_15_ = Matrix15::Zero();
+};
+
+} // namespace pgo
+
+#endif // FAST_LIO_RELATIVE_ODOM_PROPAGATOR_HPP

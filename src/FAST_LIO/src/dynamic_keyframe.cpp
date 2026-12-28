@@ -54,13 +54,7 @@ Eigen::Matrix<double, 6, 1> se3Log(const Eigen::Isometry3d& relative_pose)
 
 Matrix6 se3Adjoint(const Eigen::Isometry3d& pose)
 {
-    Matrix6 Ad = Matrix6::Zero();
-    const Eigen::Matrix3d& R = pose.linear();
-    const Eigen::Vector3d& t = pose.translation();
-    Ad.topLeftCorner<3, 3>() = R;
-    Ad.bottomLeftCorner<3, 3>() = skew(t) * R;
-    Ad.bottomRightCorner<3, 3>() = R;
-    return Ad;
+    return se3AdjointRight(pose);
 }
 
 Matrix6 computeEffectiveLidarMetric(const GeometrySnapshot& geometry,

@@ -13,6 +13,7 @@ struct IkdTreeBackendConfig {
     double cube_len = 200.0;
     float det_range = 300.0f;
     float mov_threshold = 1.5f;
+    bool sync_rebuild_en = false;
 };
 
 /**

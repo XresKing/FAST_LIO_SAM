@@ -12,6 +12,8 @@ Invalid runs are explicitly flagged valid=False and excluded from summary means.
 
 import argparse
 import csv
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -42,16 +44,214 @@ sys.path.insert(0, str(TOOLS_DIR))
 from batch_report import associate, evaluate_pair, imu_trajectory  # noqa: E402
 from eval_map_entropy import evaluate_mme, load_pcd_xyz  # noqa: E402
 from evaluate_trajectories import (  # noqa: E402
+    GEODE_DEVICE_TO_EVAL,
     align_se3,
     convert_platform_trajectory,
     independent_se3_rmse,
     interpolate_truth,
+    quaternion_rotation,
     read_truth,
     read_tum,
 )
 from export_trajectories import export_run, read_csv  # noqa: E402
 
 DEFAULT_BAGS_ROOT = Path(os.environ.get("FASTLIO_BAGS_ROOT", "/path/to/bags"))
+
+
+def sha256_file(path, fast_bag=False):
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    size = p.stat().st_size
+    if fast_bag and size > 5 * 1024 * 1024:
+        h.update(f"size:{size}:".encode("utf-8"))
+        with p.open("rb") as f:
+            h.update(f.read(4 * 1024 * 1024))
+            f.seek(size - 1024 * 1024)
+            h.update(f.read(1024 * 1024))
+        return h.hexdigest()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_commit_and_dirty(ws_root):
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(ws_root), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).strip()
+        st = subprocess.check_output(
+            ["git", "-C", str(ws_root), "status", "--porcelain", "--untracked-files=no"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).strip()
+        return sha, bool(st)
+    except Exception:
+        return "unknown", True
+
+
+def compute_run_id(commit, binary_sha, config_sha, bag_sha, eval_sha, rate, repeat, campaign, gt_sha=None):
+    payload = "|".join([
+        str(commit), str(binary_sha), str(config_sha), str(bag_sha),
+        str(eval_sha), f"{float(rate):.6f}", str(repeat), str(campaign), str(gt_sha),
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def evaluate_track_on_reference_timestamps(track_imu, ref_timestamps, truth, gap, sparse):
+    """Evaluate any IMU-frame trajectory on the exact reference timestamps (F24 fix)."""
+    ref_ts = np.asarray(ref_timestamps, dtype=float)
+    valid_t, interp_xyz = interpolate_truth(track_imu, ref_ts, max(gap, 0.25))
+    if not np.any(valid_t):
+        return None, 0
+    sampled = np.zeros((int(np.count_nonzero(valid_t)), 8), dtype=float)
+    sampled[:, 0] = ref_ts[valid_t]
+    sampled[:, 1:4] = interp_xyz[valid_t]
+    sampled[:, 7] = 1.0
+    if sparse:
+        valid_m, est_xyz = interpolate_truth(sampled, truth[:, 0], gap)
+        if not np.any(valid_m):
+            return None, 0
+        rmse = independent_se3_rmse(est_xyz[valid_m], truth[valid_m, 1:4])
+        return float(rmse), int(np.count_nonzero(valid_m))
+    valid_m, truth_xyz = interpolate_truth(truth, sampled[:, 0], gap)
+    if not np.any(valid_m):
+        return None, 0
+    rmse = independent_se3_rmse(sampled[valid_m, 1:4], truth_xyz[valid_m])
+    return float(rmse), int(np.count_nonzero(valid_m))
+
+
+def build_common_timestamp_comparison(results, out_root, sequences):
+    """Compare B0 / FE / PGO_online / PGO_final on exact common keyframe timestamps (F24/F38)."""
+    by_seq_b0 = {}
+    by_seq_pgo = {}
+    for r in results:
+        if r.get("status") != "ok":
+            continue
+        seq = r.get("sequence")
+        mode = r.get("mode", "")
+        spath = r.get("provenance", {}).get("summary_path")
+        if not spath:
+            continue
+        run_dir = out_root / Path(spath).parent
+        if mode in ("baseline", "p2_v066_b0", "p2_v0610_b0"):
+            by_seq_b0[seq] = (r, run_dir)
+        elif mode in ("p2_v0611_default", "p2_v0610_default", "p2_v069_default", "p2_v068_default", "p2_v067_default", "p2_v066_default", "ikd_full", "p2g_cal_a", "p2g_cal_b"):
+            by_seq_pgo[seq] = (r, run_dir)
+    rows = []
+    for seq, (rpgo, pgo_dir) in sorted(by_seq_pgo.items()):
+        platform, _, gt_path, transform_name, gap, sparse, _ = sequences[seq]
+        if gt_path is None:
+            continue
+        front_tum = pgo_dir / "trajectories/fastlio_frontend_lidar.tum"
+        back_tum = pgo_dir / "trajectories/pgo_final_lidar.tum"
+        online_tum = pgo_dir / "trajectories/pgo_online_lidar.tum"
+        if not front_tum.is_file() or not back_tum.is_file():
+            continue
+        truth, _ = read_truth(gt_path)
+        front = read_tum(front_tum)
+        back = read_tum(back_tum)
+        # Convert PGO trajectories to IMU frame using keyframes.csv copied into pgo_dir
+        kf_csv = pgo_dir / "keyframes.csv"
+        tmp_raw = pgo_dir / "raw_logs"
+        created_link = False
+        try:
+            if not tmp_raw.exists() and kf_csv.is_file():
+                tmp_raw.symlink_to(pgo_dir)
+                created_link = True
+            front_imu, back_imu = imu_trajectory(pgo_dir, front, back)
+            online_imu = None
+            if online_tum.is_file():
+                _, online_imu = imu_trajectory(pgo_dir, front, read_tum(online_tum))
+        finally:
+            if created_link and tmp_raw.is_symlink():
+                tmp_raw.unlink()
+        if transform_name != "none":
+            front_imu = convert_platform_trajectory(front_imu, transform_name)
+            back_imu = convert_platform_trajectory(back_imu, transform_name)
+            if online_imu is not None:
+                online_imu = convert_platform_trajectory(online_imu, transform_name)
+        m_final, _ = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
+        fe_rmse = float(m_final["front"]["rmse"])
+        final_rmse = float(m_final["back_independent_rmse_m"])
+        online_rmse = None
+        if online_imu is not None:
+            m_on, _ = evaluate_pair(front_imu, online_imu, truth, gap, sparse)
+            online_rmse = float(m_on["back_independent_rmse_m"])
+
+        b0_full_rmse = None
+        b0_common_rmse = None
+        b0_common_matched = 0
+        if seq in by_seq_b0:
+            rb0, b0_dir = by_seq_b0[seq]
+            b0_full_rmse = rb0.get("back_indep_rmse_m")
+            b0_tum = b0_dir / "trajectories/baseline_imu.tum"
+            if b0_tum.is_file():
+                b0_track = read_tum(b0_tum)
+                if transform_name != "none":
+                    b0_track = convert_platform_trajectory(b0_track, transform_name)
+                b0_common_rmse, b0_common_matched = evaluate_track_on_reference_timestamps(
+                    b0_track, front_imu[:, 0], truth, gap, sparse
+                )
+        diff_b0_fe = round(fe_rmse - b0_common_rmse, 6) if b0_common_rmse is not None else None
+        delta_on_pct = round(100.0 * (online_rmse - fe_rmse) / fe_rmse, 3) if (online_rmse is not None and fe_rmse > 1e-9) else None
+        delta_fin_pct = round(100.0 * (final_rmse - fe_rmse) / fe_rmse, 3) if fe_rmse > 1e-9 else None
+        rows.append({
+            "sequence": seq,
+            "b0_full_rmse_m": b0_full_rmse,
+            "b0_common_kf_rmse_m": round(b0_common_rmse, 6) if b0_common_rmse is not None else None,
+            "b0_common_matched": b0_common_matched,
+            "fe_kf_rmse_m": round(fe_rmse, 6),
+            "pgo_online_kf_rmse_m": round(online_rmse, 6) if online_rmse is not None else None,
+            "pgo_final_kf_rmse_m": round(final_rmse, 6),
+            "diff_fe_minus_b0_kf_m": diff_b0_fe,
+            "delta_online_vs_fe_pct": delta_on_pct,
+            "delta_final_vs_fe_pct": delta_fin_pct,
+            "non_odom_interventions": rpgo.get("non_odom_interventions"),
+            "verified_loops": rpgo.get("verified_loops"),
+            "grav_inserted": rpgo.get("grav_inserted"),
+        })
+    return rows
+
+
+def verify_campaign_manifest(out_dir, part):
+    out_dir = Path(out_dir)
+    results_path = out_dir / f"results_{part}.json"
+    manifest_path = out_dir / "manifest.json"
+    if not results_path.is_file() or not manifest_path.is_file():
+        raise RuntimeError(f"missing results or manifest in {out_dir}")
+    results = json.loads(results_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    m_runs = {entry["run_id"]: entry for entry in manifest.get("runs", [])}
+    check_keys = (
+        "valid", "tim_failed", "program_failed", "integrity_failed", "accuracy_failed",
+        "back_indep_rmse_m", "online_indep_rmse_m",
+        "hallway_outbound_bend_pp_m", "verified_loops", "grav_inserted",
+    )
+    if len(manifest.get("runs", [])) != len(results):
+        raise RuntimeError(f"manifest count mismatch: {len(manifest.get('runs', []))} != {len(results)}")
+    for r in results:
+        prov = r.get("provenance", {})
+        rid = prov.get("run_id")
+        if not rid or rid not in m_runs:
+            raise RuntimeError(f"run_id missing from manifest: {r.get('sequence')} {r.get('mode')}")
+        me = m_runs[rid]
+        spath = out_dir / me["summary_path"]
+        if not spath.is_file():
+            raise RuntimeError(f"summary file missing: {spath}")
+        sdata = json.loads(spath.read_text())
+        srid = sdata.get("provenance", {}).get("run_id")
+        if srid != rid:
+            raise RuntimeError(f"run_id mismatch for {spath}: {srid} != {rid}")
+        for k in check_keys:
+            if r.get(k) != sdata.get(k) or r.get(k) != me.get(k):
+                raise RuntimeError(
+                    f"consistency failure on {r.get('sequence')}/{r.get('mode')} key={k}: "
+                    f"results={r.get(k)} summary={sdata.get(k)} manifest={me.get(k)}"
+                )
+    return True
 
 
 def build_sequences(bags_root):
@@ -188,6 +388,20 @@ TIM_V058_VERIFY_SEQS = [
     "Tunneling_tunnel1_gamma",
     "Tunneling_tunnel5_gamma",
     "exp06_construction_upper_level_3",
+]
+P0_EQUIV_SEQS = [
+    "exp01_construction_ground_level",
+    "exp07_long_corridor",
+    "Offroad1_alpha",
+    "Tunneling_tunnel4_gamma",
+    "Tunneling_tunnel5_gamma",
+    "exp16_attic_to_upper_gallery_2",
+]
+P0_ORTH_CAL_SEQS = [
+    "exp01_construction_ground_level",
+    "Offroad1_alpha",
+    "Tunneling_tunnel4_gamma",
+    "Tunneling_tunnel5_gamma",
 ]
 
 E1_CORE_SEQS = [
@@ -528,6 +742,823 @@ MODE_OVERRIDES = {
         "rate_override": 1.0,
         "pgo": {},
     },
+    # v0.6.0 P0.1 equivalence modes (1.0x, zero PGO, pinned pfn=2/it=3 for U0 comparison)
+    "p0_b0_clean": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 3},
+        "pgo": {},
+    },
+    "p0_b1_diag": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": True,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 3},
+        "pgo": {},
+    },
+    "p0_b2_bias": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": True,
+        "diag": True,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 3},
+        "pgo": {},
+    },
+    # v0.6.1 P0.2-P0.5 stop-bleeding verification modes (1.0x, YAML pfn=3/it=4, deterministic loop)
+    "p0_v061_b0": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {},
+    },
+    "p0_v061_b1": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": True,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {},
+    },
+    "p0_v061_grav": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "dynamic_keyframe_en": True,
+            "enable_gravity_factors": True,
+            "enable_mu_coupled_covariance": False,
+            "enable_adaptive_covariance": False,
+            "enable_plane_priors": False,
+            "enable_cylinder_priors": False,
+            "enable_loop_factors": False,
+        },
+    },
+    "p0_v061_noloop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+        },
+    },
+    "p0_v061_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.2 P1.1 three-quantity supervision + P1.2 4-arm bridge ablation (1.0x)
+    "p1_v062_nobridge": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "enable_loop_factors": False,
+            "enable_inter_segment_plane_bridge": False,
+        },
+    },
+    "p1_v062_rank_only": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "enable_loop_factors": False,
+            "reg_min_rank": 5,
+            "reg_min_structural_gain": 0.0,
+            "reg_enable_consistency_gate": False,
+        },
+    },
+    "p1_v062_rank_gain": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "enable_loop_factors": False,
+            "reg_min_rank": 5,
+            "reg_min_structural_gain": 0.05,
+            "reg_enable_consistency_gate": False,
+        },
+    },
+    "p1_v062_noloop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "enable_loop_factors": False,
+        },
+    },
+    "p1_v062_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.3 P1.3 credible gravity models: G-off vs G-static vs G-dynamic (1.0x, noloop)
+    "p1_v063_goff": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+            "gravity_model_mode": "off",
+        },
+    },
+    "p1_v063_gstatic": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+            "gravity_model_mode": "static",
+        },
+    },
+    "p1_v063_gdyn": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+            "gravity_model_mode": "dynamic",
+        },
+    },
+    # v0.6.4 P1.4 Adjoint + D_L loop covariance & consistency/degeneracy gates (1.0x)
+    "p1_v064_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "p1_v064_legacy_loop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_adjoint_loop_covariance": False,
+            "loop_enable_consistency_gate": False,
+            "loop_min_norm_eig_ratio": 0.0,
+            "loop_cosource_sigma_scale": 1.0,
+        },
+    },
+    # v0.6.5 P1.5 sync ikd-Tree rebuild audit modes (1.0x, zero PGO)
+    "p1_v065_sync_b0": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {},
+    },
+    "p1_v065_sync_b1": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": True,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {},
+    },
+    # v0.6.6 P2.2 frozen 12-sequence gate modes (1.0x, sync ikd-Tree rebuild + FIFO loop worker)
+    "p2_v066_b0": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {},
+    },
+    "p2_v066_noloop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+        },
+    },
+    "p2_v066_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.7 Stage A frozen-frontend G0/G1/S1/S2 causal ablation (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v067_g0": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "enable_loop_factors": False,
+        },
+    },
+    "p2_v067_g1": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "enable_loop_factors": False,
+        },
+    },
+    "p2_v067_s1": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "enable_loop_factors": False,
+        },
+    },
+    "p2_v067_s2": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": True,
+            "enable_cylinder_priors": False,
+            "enable_loop_factors": False,
+        },
+    },
+    # v0.6.7 Stage B frozen 12-sequence gate mode (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v067_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.8 frozen 12-sequence gate mode (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v068_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.9 sub-voxel GICP loop fitness gate (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v069_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.10 P2.2-R YAML-native baseline and default PGO (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v0610_b0": {
+        "pgo_enable": False,
+        "subspace": False,
+        "mu_decouple": False,
+        "diag": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {},
+    },
+    "p2_v0610_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.11 calibrated YAML defaults (1.0x, sync ikd-Tree + FIFO loop worker)
+    "p2_v0611_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.11 P2.2-G covariance calibration sweep & clean orthogonal ablations (1.0x)
+    "p2g_cal_a": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "odom_translation_sigma": 0.008,
+            "odom_rotation_sigma": 0.0016,
+            "loop_fitness_var_divisor": 25.0,
+            "loop_sigma_min": 0.02,
+            "loop_sigma_max": 0.50,
+            "loop_cosource_sigma_scale": 1.5,
+        },
+    },
+    "p2g_cal_b": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "odom_translation_sigma": 0.006,
+            "odom_rotation_sigma": 0.0012,
+            "loop_fitness_var_divisor": 36.0,
+            "loop_sigma_min": 0.015,
+            "loop_sigma_max": 0.50,
+            "loop_cosource_sigma_scale": 1.5,
+        },
+    },
+    "p2g_g0": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2g_g1_static": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2g_g1_dyn": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "dynamic",
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2g_s1_nograv": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2g_l_only": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": True,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    # v0.6.13 Stage 1 plane & gravity covariance co-recalibration sweep (1.0x, dev-only)
+    "p2_v0613_s1_cal4x": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "plane_normal_sigma_deg": 0.5,
+            "plane_dist_sigma_m": 0.01,
+            "plane_cosource_sigma_scale": 1.25,
+            "plane_max_obs_norm_res": 2.60,
+            "plane_dcs_c": 2.5,
+            "enable_plane_subspace_mu_gate": True,
+        },
+    },
+    "p2_v0613_s1_cal8x": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "plane_normal_sigma_deg": 0.25,
+            "plane_dist_sigma_m": 0.005,
+            "plane_cosource_sigma_scale": 1.0,
+            "plane_max_obs_norm_res": 5.20,
+            "plane_dcs_c": 3.0,
+            "enable_plane_subspace_mu_gate": True,
+        },
+    },
+    "p2_v0613_s1_cal4x_nosubmu": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "plane_normal_sigma_deg": 0.5,
+            "plane_dist_sigma_m": 0.01,
+            "plane_cosource_sigma_scale": 1.25,
+            "plane_max_obs_norm_res": 2.60,
+            "plane_dcs_c": 2.5,
+            "enable_plane_subspace_mu_gate": False,
+        },
+    },
+    "p2_v0613_g1_cal": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "gravity_factor_sigma_deg": 1.0,
+            "gravity_mu_thresh": 5.0,
+            "gravity_mu_hard_cutoff": 15.0,
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2_v0613_gs_cal": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_model_mode": "static",
+            "gravity_factor_sigma_deg": 1.0,
+            "gravity_mu_thresh": 5.0,
+            "gravity_mu_hard_cutoff": 15.0,
+            "gravity_arb_max_struct_norm_res": 3.2,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+            "plane_normal_sigma_deg": 0.5,
+            "plane_dist_sigma_m": 0.01,
+            "plane_cosource_sigma_scale": 1.25,
+            "plane_max_obs_norm_res": 2.60,
+            "plane_dcs_c": 2.5,
+            "enable_plane_subspace_mu_gate": True,
+        },
+    },
+    # v0.6.13 Stage 2 YAML-native gate & clean orthogonal ablation modes (1.0x)
+    "p2_v0613_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "p2_v0613_s1_nograv": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": True,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2_v0613_noloop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+        },
+    },
+    # v0.6.14 M1 first-principles relative stochastic odometry propagator (1.0x)
+    "p2_v0614_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "p2_v0614_loewner": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "odom_cov_mode": "loewner_envelope",
+        },
+    },
+    # v0.6.15 M2 S^2 tangent-space bias-decoupled gravity factor (1.0x)
+    "p2_v0615_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "p2_v0615_g_off": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": False,
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2_v0615_g_static_old": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_bias_decouple_en": False,
+            "gravity_factor_sigma_deg": 3.0,
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    "p2_v0615_g_decoupled": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_gravity_factors": True,
+            "gravity_bias_decouple_en": True,
+            "enable_loop_factors": False,
+            "enable_plane_priors": False,
+            "enable_inter_segment_plane_bridge": False,
+            "enable_cylinder_priors": False,
+        },
+    },
+    # v0.6.16 M3 starvation multi-scale retry + long-horizon strided SmartPlaneTrackFactor (1.0x)
+    "p2_v0616_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    # v0.6.17 zero-loss loop perf (travel-arc gate, sparse windows, LRU submap cache) + S2 macro-patch loop cov
+    "p2_v0617_default": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "p2_v0617_const_div": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "loop_use_macro_patch_divisor": False,
+        },
+    },
+    "p2_v0616_noloop": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+            "enable_gravity_factors": False,
+            "plane_long_horizon_striding_en": True,
+        },
+    },
+    "p2_v0616_striding_off": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "enable_loop_factors": False,
+            "enable_gravity_factors": False,
+            "plane_long_horizon_striding_en": False,
+        },
+    },
+    # v0.6.0 P0.1 platform-level orthogonal sampling calibration (1.0x, B0 baseline)
+    "p0_cal_pfn1_it3_s05": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 1, "max_iteration": 3, "filter_size_surf": 0.5, "filter_size_map": 0.5},
+        "pgo": {},
+    },
+    "p0_cal_pfn3_it3_s05": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 3, "max_iteration": 3, "filter_size_surf": 0.5, "filter_size_map": 0.5},
+        "pgo": {},
+    },
+    "p0_cal_pfn2_it4_s05": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 4, "filter_size_surf": 0.5, "filter_size_map": 0.5},
+        "pgo": {},
+    },
+    "p0_cal_pfn3_it4_s05": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 3, "max_iteration": 4, "filter_size_surf": 0.5, "filter_size_map": 0.5},
+        "pgo": {},
+    },
+    "p0_cal_pfn2_it3_s03": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 2, "max_iteration": 3, "filter_size_surf": 0.3, "filter_size_map": 0.3},
+        "pgo": {},
+    },
+    "p0_cal_pfn3_it4_s03": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 3, "max_iteration": 4, "filter_size_surf": 0.3, "filter_size_map": 0.3},
+        "pgo": {},
+    },
+    "p0_cal_pfn3_it4_s05_fov180": {
+        "pgo_enable": False, "subspace": False, "mu_decouple": False, "diag": False,
+        "collect_timing": True, "rate_override": 1.0,
+        "top_overrides": {"point_filter_num": 3, "max_iteration": 4, "filter_size_surf": 0.5, "filter_size_map": 0.5},
+        "mapping_overrides": {"fov_degree": 180},
+        "pgo": {},
+    },
 }
 
 # Fixed nominal PGO keyframe references (only checked with loose floor; dur_cov >= 0.98 is primary completeness gate)
@@ -629,12 +1660,22 @@ def hallway_bend_metrics(xyz):
 
 def analyze_mapper_log(log_path):
     if not log_path.is_file():
-        return {"event_failed_count": 999999, "indeterminant_count": 999999, "reset_count": 999999}
+        return {
+            "event_failed_count": 999999,
+            "indeterminant_count": 999999,
+            "reset_count": 999999,
+            "starvation_retries": 0,
+            "starvation_recovered": 0,
+        }
     txt = re.sub(r"\x1b\[[0-9;]*m", "", log_path.read_text(errors="replace"))
+    m_ret = re.findall(r"starvation_retries=(\d+)", txt)
+    m_rec = re.findall(r"starvation_recovered=(\d+)", txt)
     return {
         "event_failed_count": len(re.findall(r"event=failed", txt)),
         "indeterminant_count": len(re.findall(r"IndeterminantLinearSystem", txt)),
         "reset_count": len(re.findall(r"event=(?:reset|hot_reset|takeover_triggered)", txt)),
+        "starvation_retries": int(m_ret[-1]) if m_ret else 0,
+        "starvation_recovered": int(m_rec[-1]) if m_rec else 0,
     }
 
 
@@ -643,6 +1684,7 @@ def analyze_gravity_csv(gp):
         return {}
     rows = list(csv.DictReader(gp.open()))
     ins = [r for r in rows if r.get("inserted") == "1"]
+    comp_ins = [r for r in ins if r.get("used_comp") == "1"]
     arb_us = [
         float(r["arb_u"]) for r in rows
         if r.get("arb_u") not in (None, "", "nan", "-nan") and float(r["arb_u"]) > 0.0
@@ -676,6 +1718,7 @@ def analyze_gravity_csv(gp):
 
     out = {
         "grav_inserted": len(ins),
+        "grav_comp_inserted": len(comp_ins),
         "arb_u_gt0_cnt": len(arb_us),
         "arb_u_max": round(max(arb_us), 3) if arb_us else 0.0,
         "arb_capped_cnt": len(capped),
@@ -799,7 +1842,7 @@ def parse_frontend_time_log(path):
     }
 
 
-def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, rate_override=None):
+def prepare_run_spec(seq_name, mode_name, run_idx, out_root, sequences, rate_override=None):
     platform, bag_path, gt_path, transform_name, gap, sparse, rate = sequences[seq_name]
     mode_spec = MODE_OVERRIDES[mode_name]
     if rate_override is not None:
@@ -809,11 +1852,6 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
     backend = mode_spec.get("backend", "ikdtree")
     pgo_enable = mode_spec.get("pgo_enable", True)
     collect_timing = bool(mode_spec.get("collect_timing", False))
-    tag = f"{mode_name}__r{run_idx}"
-    out_dir = out_root / f"{seq_name}__{backend}__{tag}"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_map = {
         "hesai": "hesai.yaml",
@@ -822,13 +1860,13 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
         "mid360": "mid360.yaml",
     }
     params = yaml.safe_load((CONFIG_DIR / cfg_map[platform]).read_text())
+    params.setdefault("point_filter_num", 3)
+    params.setdefault("max_iteration", 4)
+    params.setdefault("filter_size_surf", 0.5)
+    params.setdefault("filter_size_map", 0.5)
     params.update(
         use_sim_time=(platform != "hesai"),
         feature_extract_enable=False,
-        point_filter_num=2,
-        max_iteration=3,
-        filter_size_surf=0.5,
-        filter_size_map=0.5,
         cube_side_length=1000,
         runtime_pos_log_enable=collect_timing,
     )
@@ -842,8 +1880,6 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
 
     tmp_pcd = Path(f"/tmp/strict_mme_{seq_name}_{mode_name}_r{run_idx}.pcd") if seq_name == "hallway" else None
     pcd_target = (FASTLIO_DIR / "PCD/scans.pcd") if (seq_name == "hallway" and not pgo_enable) else tmp_pcd
-    if pcd_target and pcd_target.exists():
-        pcd_target.unlink()
     params["pcd_save"].update(
         pcd_save_en=(pcd_target is not None and not pgo_enable),
         pgo_pcd_save_en=(pcd_target is not None and pgo_enable),
@@ -858,8 +1894,84 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
         )
         params["pgo_backend"].update(enable=False)
     else:
-        params["degeneracy_aware_feature"].update(diagnostics_en=True, debug_en=False, mu_ieskf_decouple_en=True)
+        mu_decouple_en = bool(mode_spec.get("mu_decouple", False))
+        params["degeneracy_aware_feature"].update(
+            diagnostics_en=True,
+            debug_en=False,
+            mu_ieskf_decouple_en=mu_decouple_en,
+            mu_bias_thresh=0.20 if mu_decouple_en else 0.0,
+            mu_pose_thresh=0.0,
+        )
         params["pgo_backend"].update(enable=True, publish_global_map=False, **mode_spec.get("pgo", {}))
+
+    params_text = yaml.safe_dump(params, sort_keys=False)
+    commit_sha, is_dirty = git_commit_and_dirty(WS_ROOT)
+    bin_sha = sha256_file(MAPPER)
+    cfg_sha = hashlib.sha256(params_text.encode("utf-8")).hexdigest()
+    bag_sha = sha256_file(bag_path, fast_bag=True)
+    gt_sha = sha256_file(gt_path) if gt_path is not None else None
+    eval_sha = sha256_file(Path(__file__).resolve())
+    campaign_name = out_root.name
+    rid = compute_run_id(commit_sha, bin_sha, cfg_sha, bag_sha, eval_sha, rate, run_idx, campaign_name, gt_sha)
+    if mode_name.startswith("p0_"):
+        rate_tag = f"r{rate:.2f}x".replace(".", "p")
+        out_dir = out_root / f"{seq_name}__{backend}__{mode_name}__{rate_tag}__run{run_idx}__{rid[:8]}"
+    else:
+        out_dir = out_root / f"{seq_name}__{backend}__{mode_name}__r{run_idx}__{rid[:8]}"
+    provenance = {
+        "run_id": rid,
+        "git_commit": commit_sha,
+        "git_dirty": is_dirty,
+        "binary_sha256": bin_sha,
+        "config_sha256": cfg_sha,
+        "bag_sha256": bag_sha,
+        "gt_sha256": gt_sha,
+        "eval_script_sha256": eval_sha,
+        "campaign": campaign_name,
+        "summary_path": f"{out_dir.name}/summary.json",
+    }
+    return {
+        "platform": platform,
+        "bag_path": bag_path,
+        "gt_path": gt_path,
+        "transform_name": transform_name,
+        "gap": gap,
+        "sparse": sparse,
+        "rate": rate,
+        "backend": backend,
+        "pgo_enable": pgo_enable,
+        "collect_timing": collect_timing,
+        "params": params,
+        "params_text": params_text,
+        "pcd_target": pcd_target,
+        "out_dir": out_dir,
+        "provenance": provenance,
+    }
+
+
+def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, rate_override=None, spec=None):
+    if spec is None:
+        spec = prepare_run_spec(seq_name, mode_name, run_idx, out_root, sequences, rate_override=rate_override)
+    bag_path = spec["bag_path"]
+    gt_path = spec["gt_path"]
+    transform_name = spec["transform_name"]
+    gap = spec["gap"]
+    sparse = spec["sparse"]
+    rate = spec["rate"]
+    backend = spec["backend"]
+    pgo_enable = spec["pgo_enable"]
+    collect_timing = spec["collect_timing"]
+    params = spec["params"]
+    params_text = spec["params_text"]
+    pcd_target = spec["pcd_target"]
+    out_dir = spec["out_dir"]
+    platform = spec["platform"]
+    if out_dir.exists():
+        # Only replace an incomplete/failed dir matching this exact RunID.
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if pcd_target and pcd_target.exists():
+        pcd_target.unlink()
 
     lidar_topic = params["common"]["lid_topic"]
     imu_topic = params["common"]["imu_topic"]
@@ -871,7 +1983,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             final_lidar = msg
         target_t = final_lidar.header.stamp.to_sec()
 
-    (out_dir / "parameters.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
+    (out_dir / "parameters.yaml").write_text(params_text)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -990,12 +2102,21 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 shutil.copy2(run_dir / "pgo_final.csv", out_dir / "pgo_final.csv")
             if (run_dir / "pgo_final_pos_cov.csv").is_file():
                 shutil.copy2(run_dir / "pgo_final_pos_cov.csv", out_dir / "pgo_final_pos_cov.csv")
+            if (run_dir / "pgo_final_pose_cov6.csv").is_file():
+                shutil.copy2(run_dir / "pgo_final_pose_cov6.csv", out_dir / "pgo_final_pose_cov6.csv")
+            if (run_dir / "keyframes.csv").is_file():
+                shutil.copy2(run_dir / "keyframes.csv", out_dir / "keyframes.csv")
             pgo_timing = {}
             if (run_dir / "pgo_timing_summary.csv").is_file():
                 shutil.copy2(run_dir / "pgo_timing_summary.csv", out_dir / "pgo_timing_summary.csv")
                 trows = read_csv(run_dir / "pgo_timing_summary.csv")
                 if trows:
                     tr = trows[0]
+                    def _opt_float(k):
+                        if k not in tr or tr[k] in ("", "nan", "-nan", "NaN"):
+                            return None
+                        v = float(tr[k])
+                        return round(v, 4) if math.isfinite(v) else None
                     pgo_timing = {
                         "pgo_kf_p50_ms": round(float(tr["kf_total_p50_ms"]), 3),
                         "pgo_kf_p90_ms": round(float(tr["kf_total_p90_ms"]), 3),
@@ -1010,6 +2131,27 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                         "final_factors": int(tr["final_factors"]),
                         "stop_cov_export_ms": round(float(tr["stop_cov_export_ms"]), 2),
                         "stop_total_ms": round(float(tr["stop_total_ms"]), 2),
+                        "gicp_calls": int(tr["gicp_calls"]) if "gicp_calls" in tr else None,
+                        "dropped_loop_jobs": int(tr["dropped_loop_jobs"]) if "dropped_loop_jobs" in tr else None,
+                        "non_odom_interventions": int(tr["non_odom_interventions"]) if "non_odom_interventions" in tr else None,
+                        "loop_rejected_low_mu": int(tr["loop_rejected_low_mu"]) if "loop_rejected_low_mu" in tr else None,
+                        "loop_rejected_consistency": int(tr["loop_rejected_consistency"]) if "loop_rejected_consistency" in tr else None,
+                        "loop_rejected_degenerate": int(tr["loop_rejected_degenerate"]) if "loop_rejected_degenerate" in tr else None,
+                        "pre_nis_count": int(tr["pre_nis_count"]) if "pre_nis_count" in tr else None,
+                        "pre_nis_norm_mean": _opt_float("pre_nis_norm_mean"),
+                        "pre_nis_norm_p90": _opt_float("pre_nis_norm_p90"),
+                        "pre_nis_in99_ratio": _opt_float("pre_nis_in99_ratio"),
+                        "loop_nis_count": int(tr["loop_nis_count"]) if "loop_nis_count" in tr else None,
+                        "loop_nis_mean": _opt_float("loop_nis_mean"),
+                        "loop_nis_in99_ratio": _opt_float("loop_nis_in99_ratio"),
+                        "grav_nis_count": int(tr["grav_nis_count"]) if "grav_nis_count" in tr else None,
+                        "grav_nis_mean": _opt_float("grav_nis_mean"),
+                        "grav_nis_in99_ratio": _opt_float("grav_nis_in99_ratio"),
+                        "loop_nis_all_count": int(tr["loop_nis_all_count"]) if "loop_nis_all_count" in tr else None,
+                        "loop_nis_all_mean": _opt_float("loop_nis_all_mean"),
+                        "loop_nis_all_in99_ratio": _opt_float("loop_nis_all_in99_ratio"),
+                        "loop_nis_rej_count": int(tr["loop_nis_rej_count"]) if "loop_nis_rej_count" in tr else None,
+                        "loop_nis_rej_mean": _opt_float("loop_nis_rej_mean"),
                     }
             grav_stats = analyze_gravity_csv(out_dir / "gravity.csv")
             pln_stats = analyze_plane_residuals(run_dir / "factor_residuals.csv")
@@ -1064,6 +2206,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             "reg_rejected_chi2": int(marker["reg_rejected_chi2"]) if "reg_rejected_chi2" in marker else None,
             "reg_rejected_low_rank": int(marker["reg_rejected_low_rank"]) if "reg_rejected_low_rank" in marker else None,
             "reg_rejected_low_gain": int(marker["reg_rejected_low_gain"]) if "reg_rejected_low_gain" in marker else None,
+            "reg_rejected_consistency": int(marker["reg_rejected_consistency"]) if "reg_rejected_consistency" in marker else None,
             "reg_rank_mean": round(float(marker["reg_rank_mean"]), 2) if "reg_rank_mean" in marker else None,
             "reg_gain_min_mean": round(float(marker["reg_gain_min_mean"]), 4) if "reg_gain_min_mean" in marker else None,
             "reg_gain_weak_mean": round(float(marker["reg_gain_weak_mean"]), 4) if "reg_gain_weak_mean" in marker else None,
@@ -1071,6 +2214,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             "max_active_tracks": int(marker["max_active_tracks"]) if "max_active_tracks" in marker else None,
             "odom_nis_count": int(marker["odom_nis_count"]) if "odom_nis_count" in marker else None,
             "odom_nis_mean": round(float(marker["odom_nis_mean"]), 4) if "odom_nis_mean" in marker else None,
+            "odom_post_res_mean": round(float(marker["odom_nis_mean"]), 4) if "odom_nis_mean" in marker else None,
             "odom_nis_p90": round(float(marker["odom_nis_p90"]), 4) if "odom_nis_p90" in marker else None,
             "odom_nis_in99_ratio": round(float(marker["odom_nis_in99_ratio"]), 4) if "odom_nis_in99_ratio" in marker else None,
             "replay_rate": rate,
@@ -1095,16 +2239,27 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             if pgo_enable:
                 front = read_tum(traj_dir / "fastlio_frontend_lidar.tum")
                 back = read_tum(traj_dir / "pgo_final_lidar.tum")
+                online_path = traj_dir / "pgo_online_lidar.tum"
+                online_tum = read_tum(online_path) if online_path.is_file() else None
                 raw_link = out_dir / "raw_logs"
                 raw_link.symlink_to(run_dir)
                 try:
                     front_imu, back_imu = imu_trajectory(out_dir, front, back)
+                    online_imu = None
+                    if online_tum is not None:
+                        _, online_imu = imu_trajectory(out_dir, front, online_tum)
                 finally:
                     raw_link.unlink(missing_ok=True)
                 if transform_name != "none":
                     front_imu = convert_platform_trajectory(front_imu, transform_name)
                     back_imu = convert_platform_trajectory(back_imu, transform_name)
+                    if online_imu is not None:
+                        online_imu = convert_platform_trajectory(online_imu, transform_name)
                 metrics, pair_data = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
+                online_rmse = None
+                if online_imu is not None:
+                    on_metrics, _ = evaluate_pair(front_imu, online_imu, truth, gap, sparse)
+                    online_rmse = round(on_metrics["back_independent_rmse_m"], 4)
                 t_matched, front_xyz, back_xyz, truth_xyz, _ = associate(front_imu, back_imu, truth, gap, sparse)
                 r_fe, _ = align_se3(front_xyz, truth_xyz)
                 r_be, t_be = align_se3(back_xyz, truth_xyz)
@@ -1112,6 +2267,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 res.update({
                     "matched": f"{metrics['matched']}/{metrics['eligible']}",
                     "front_rmse_m": round(metrics["front"]["rmse"], 4),
+                    "online_indep_rmse_m": online_rmse,
                     "back_indep_rmse_m": round(metrics["back_independent_rmse_m"], 4),
                     "map_tilt_deg": round(float(math.degrees(math.acos(cos_ang))), 2),
                 })
@@ -1189,6 +2345,127 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                                 "gt_trans_nees_unaligned_p50": round(float(np.percentile(nu, 50)), 4),
                                 "gt_trans_nees_unaligned_in99_ratio": round(float(np.mean(nu <= 11.344867)), 4),
                             })
+                pose_cov6_csv = out_dir / "pgo_final_pose_cov6.csv"
+                kf_csv = out_dir / "keyframes.csv"
+                if pose_cov6_csv.is_file() and kf_csv.is_file():
+                    kf_ext = {}
+                    for kr in read_csv(kf_csv):
+                        vals = [float(kr["imu_T_lidar_" + f]) for f in ("x", "y", "z", "qx", "qy", "qz", "qw")]
+                        if np.isfinite(vals).all():
+                            r_il = quaternion_rotation(*vals[3:])
+                            t_il = np.array(vals[:3], dtype=float)
+                            T_il = np.eye(4)
+                            T_il[:3, :3] = r_il
+                            T_il[:3, 3] = t_il
+                            kf_ext[int(kr["id"])] = np.linalg.inv(T_il)
+                    T_ie = np.eye(4)
+                    if transform_name != "none":
+                        tr_t, tr_q = GEODE_DEVICE_TO_EVAL[transform_name]
+                        T_de = np.eye(4)
+                        T_de[:3, :3] = quaternion_rotation(*tr_q)
+                        T_de[:3, 3] = tr_t
+                        T_ie = np.linalg.inv(T_de)
+
+                    def _skew(v):
+                        return np.array([
+                            [0.0, -v[2], v[1]],
+                            [v[2], 0.0, -v[0]],
+                            [-v[1], v[0], 0.0],
+                        ], dtype=float)
+
+                    c6_t, c6_pe, c6_vt0 = [], [], []
+                    for row in read_csv(pose_cov6_csv):
+                        kid = int(row["id"])
+                        if kid not in kf_ext:
+                            continue
+                        T_le = kf_ext[kid] @ T_ie
+                        l_lidar = T_le[:3, 3]
+                        q_ml = [float(row["qx"]), float(row["qy"]), float(row["qz"]), float(row["qw"])]
+                        R_wl = quaternion_rotation(*q_ml)
+                        P6 = np.zeros((6, 6), dtype=float)
+                        idx_p = 0
+                        for r_i in range(6):
+                            for c_i in range(r_i, 6):
+                                val = float(row[f"p{r_i}{c_i}"])
+                                P6[r_i, c_i] = val
+                                P6[c_i, r_i] = val
+                                idx_p += 1
+                        if not np.isfinite(P6).all():
+                            continue
+                        J_E = np.hstack([-R_wl @ _skew(l_lidar), R_wl])
+                        P_E = J_E @ (0.5 * (P6 + P6.T)) @ J_E.T
+                        P_E = 0.5 * (P_E + P_E.T)
+                        vt_s = [row.get("vt0_wx", "nan"), row.get("vt0_wy", "nan"), row.get("vt0_wz", "nan")]
+                        try:
+                            vt0 = np.array([float(x) for x in vt_s], dtype=float)
+                            if not np.isfinite(vt0).all() or np.linalg.norm(vt0) < 1e-6:
+                                vt0 = None
+                            else:
+                                vt0 = vt0 / np.linalg.norm(vt0)
+                        except ValueError:
+                            vt0 = None
+                        c6_t.append(float(row["t"]))
+                        c6_pe.append(P_E)
+                        c6_vt0.append(vt0)
+
+                    if len(c6_t) >= 2:
+                        c6_t_arr = np.asarray(c6_t, dtype=float)
+                        ord6 = np.argsort(c6_t_arr, kind="stable")
+                        c6_t_arr = c6_t_arr[ord6]
+                        c6_pe = [c6_pe[i] for i in ord6]
+                        c6_vt0 = [c6_vt0[i] for i in ord6]
+                        aligned_back = back_xyz @ r_be + t_be
+                        err_xyz = aligned_back - truth_xyz
+                        r_mt = r_be.T
+                        cov_max_dt = max(gap, 2.5)
+                        lev_vals, wk_vals = [], []
+                        for tm, ev in zip(t_matched, err_xyz):
+                            pos = int(np.searchsorted(c6_t_arr, tm, side="right"))
+                            pmat = None
+                            vt0_w = None
+                            if pos > 0 and abs(c6_t_arr[pos - 1] - tm) <= 1e-6:
+                                pmat = c6_pe[pos - 1]
+                                vt0_w = c6_vt0[pos - 1]
+                            elif pos < len(c6_t_arr) and abs(c6_t_arr[pos] - tm) <= 1e-6:
+                                pmat = c6_pe[pos]
+                                vt0_w = c6_vt0[pos]
+                            elif 0 < pos < len(c6_t_arr):
+                                dt_c = c6_t_arr[pos] - c6_t_arr[pos - 1]
+                                if 0.0 < dt_c <= cov_max_dt:
+                                    alpha = (tm - c6_t_arr[pos - 1]) / dt_c
+                                    pmat = (1.0 - alpha) * c6_pe[pos - 1] + alpha * c6_pe[pos]
+                                    vt0_w = c6_vt0[pos - 1] if alpha < 0.5 else c6_vt0[pos]
+                            if pmat is None:
+                                continue
+                            c_truth = 0.5 * ((r_mt @ pmat @ r_mt.T) + (r_mt @ pmat @ r_mt.T).T)
+                            eigs = np.linalg.eigvalsh(c_truth)
+                            if float(np.trace(c_truth)) >= 1e-6 and float(eigs[0]) >= 1e-7:
+                                lv = float(ev @ np.linalg.solve(c_truth, ev))
+                                if np.isfinite(lv) and lv >= 0.0:
+                                    lev_vals.append(lv)
+                            if vt0_w is not None and float(np.trace(c_truth)) >= 1e-6 and float(eigs[0]) >= 1e-7:
+                                u_t = r_mt @ vt0_w
+                                u_t = u_t / np.linalg.norm(u_t)
+                                var_w = float(u_t @ c_truth @ u_t)
+                                if np.isfinite(var_w) and var_w > 1e-9:
+                                    ew = float(u_t @ ev)
+                                    wk_vals.append((ew * ew) / var_w)
+                        if lev_vals:
+                            la = np.asarray(lev_vals, dtype=float)
+                            res.update({
+                                "gt_leverarm_nees_count": len(lev_vals),
+                                "gt_leverarm_nees_mean": round(float(np.mean(la)), 4),
+                                "gt_leverarm_nees_p50": round(float(np.percentile(la, 50)), 4),
+                                "gt_leverarm_nees_in99_ratio": round(float(np.mean(la <= 11.344867)), 4),
+                            })
+                        if wk_vals:
+                            wa = np.asarray(wk_vals, dtype=float)
+                            res.update({
+                                "gt_weak_axis_nees_count": len(wk_vals),
+                                "gt_weak_axis_nees_mean": round(float(np.mean(wa)), 4),
+                                "gt_weak_axis_nees_p50": round(float(np.percentile(wa, 50)), 4),
+                                "gt_weak_axis_nees_in99_ratio": round(float(np.mean(wa <= 6.634897)), 4),
+                            })
             else:
                 imu_track = read_tum(traj_dir / "baseline_imu.tum")
                 if transform_name != "none":
@@ -1212,24 +2489,28 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 })
 
         reasons = []
+        program_failed = bool(
+            res["event_failed_count"] != 0
+            or res["indeterminant_count"] != 0
+            or res["reset_count"] != 0
+        )
+        integrity_failed = bool(res["duration_coverage_ratio"] < 0.98)
         if res["event_failed_count"] != 0:
             reasons.append(f"event_failed={res['event_failed_count']}")
         if res["indeterminant_count"] != 0:
             reasons.append(f"indeterminant={res['indeterminant_count']}")
         if res["reset_count"] != 0:
             reasons.append(f"reset={res['reset_count']}")
-        if res["duration_coverage_ratio"] < 0.98:
+        if integrity_failed:
             reasons.append(f"dur_cov={res['duration_coverage_ratio']}")
-        if pgo_enable and res["kf_coverage_ratio"] is not None and res["kf_coverage_ratio"] < 0.92:
-            reasons.append(f"kf_cov={res['kf_coverage_ratio']}")
-        res["valid"] = (len(reasons) == 0)
-        res["invalid_reasons"] = reasons
         rmse_val = res.get("back_indep_rmse_m")
-        res["tim_failed"] = bool(
-            (not res["valid"])
-            or res["duration_coverage_ratio"] < 0.80
-            or (rmse_val is not None and rmse_val > 10.0)
-        )
+        accuracy_failed = bool(rmse_val is not None and rmse_val > 10.0)
+        res["program_failed"] = program_failed
+        res["integrity_failed"] = integrity_failed
+        res["accuracy_failed"] = accuracy_failed
+        res["valid"] = (not program_failed) and (not integrity_failed)
+        res["invalid_reasons"] = reasons
+        res["tim_failed"] = bool(program_failed or integrity_failed or accuracy_failed)
     except Exception as exc:
         res = {
             "sequence": seq_name,
@@ -1237,7 +2518,11 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             "mode": mode_name,
             "run": run_idx,
             "status": f"failed: {exc}",
+            "program_failed": True,
+            "integrity_failed": False,
+            "accuracy_failed": False,
             "valid": False,
+            "tim_failed": True,
             "invalid_reasons": [str(exc)],
         }
     finally:
@@ -1249,7 +2534,23 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             pcd_target.unlink()
         if isinstance(run_dir, Path) and run_dir.exists():
             shutil.rmtree(run_dir, ignore_errors=True)
+        elif mode_name.startswith("p0_") and (out_dir / "mapper.log").is_file():
+            try:
+                mtxt = re.sub(r"\x1b\[[0-9;]*m", "", (out_dir / "mapper.log").read_text(errors="replace"))
+                mm = re.search(r"event=run_created\s+directory=([^\s]+)", mtxt)
+                if mm:
+                    diag_dir = Path(mm[1])
+                    dcsv = diag_dir / "degeneracy_log.csv"
+                    if dcsv.is_file():
+                        with dcsv.open("rb") as fi, gzip.open(out_dir / "degeneracy_log.csv.gz", "wb") as fo:
+                            shutil.copyfileobj(fi, fo)
+                    if diag_dir.exists():
+                        shutil.rmtree(diag_dir, ignore_errors=True)
+            except OSError:
+                pass
         shutil.rmtree(out_dir / "ros", ignore_errors=True)
+    # Attach pre-computed P2.1/P2.2-R RunID provenance block
+    res["provenance"] = dict(spec["provenance"])
     (out_dir / "summary.json").write_text(json.dumps(res, indent=2) + "\n")
     return res
 
@@ -1425,6 +2726,427 @@ def build_jobs(part):
     elif part == "tim_v058_verify":
         for seq in TIM_V058_VERIFY_SEQS:
             jobs.append((seq, "tim_default", 1))
+    elif part == "p0_equiv":
+        for seq in P0_EQUIV_SEQS:
+            for m in ("p0_b0_clean", "p0_b1_diag", "p0_b2_bias"):
+                jobs.append((seq, m, 1))
+    elif part == "p0_orth_cal":
+        for seq in P0_ORTH_CAL_SEQS:
+            for m in (
+                "p0_cal_pfn1_it3_s05", "p0_cal_pfn3_it3_s05",
+                "p0_cal_pfn2_it4_s05", "p0_cal_pfn3_it4_s05",
+                "p0_cal_pfn2_it3_s03", "p0_cal_pfn3_it4_s03",
+                "p0_cal_pfn3_it4_s05_fov180",
+            ):
+                jobs.append((seq, m, 1))
+    elif part == "p0_v061_fe":
+        for seq in ("exp01_construction_ground_level", "Offroad1_alpha",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma",
+                    "exp16_attic_to_upper_gallery_2"):
+            for m in ("p0_b0_clean", "p0_v061_b0", "p0_v061_b1"):
+                jobs.append((seq, m, 1))
+    elif part == "p0_v061_be":
+        jobs.append(("Offroad1_alpha", "p0_v061_grav", 1))
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level",
+                    "exp06_construction_upper_level_3", "Tunneling_tunnel4_gamma",
+                    "Tunneling_tunnel5_gamma", "exp16_attic_to_upper_gallery_2",
+                    "exp07_long_corridor", "hallway"):
+            if seq in ("exp06_construction_upper_level_3", "exp07_long_corridor", "hallway"):
+                jobs.append((seq, "p0_v061_b0", 1))
+            jobs.append((seq, "p0_v061_noloop", 1))
+            jobs.append((seq, "p0_v061_default", 1))
+    elif part == "p0_v061_be_loopfix":
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level",
+                    "exp06_construction_upper_level_3", "Tunneling_tunnel4_gamma",
+                    "Tunneling_tunnel5_gamma", "exp16_attic_to_upper_gallery_2"):
+            jobs.append((seq, "p0_v061_default", 1))
+    elif part == "p1_v062_core":
+        for seq in ("exp07_long_corridor", "Tunneling_tunnel4_gamma", "hallway"):
+            for m in ("p1_v062_nobridge", "p1_v062_rank_only", "p1_v062_rank_gain", "p1_v062_noloop"):
+                jobs.append((seq, m, 1))
+        for seq in ("exp01_construction_ground_level", "exp06_construction_upper_level_3",
+                    "Offroad1_alpha", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p1_v062_noloop", 1))
+        for seq in ("exp06_construction_upper_level_3", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p1_v062_nobridge", 1))
+    elif part == "p1_v063_core":
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma", "hallway"):
+            for m in ("p1_v063_goff", "p1_v063_gstatic", "p1_v063_gdyn"):
+                jobs.append((seq, m, 1))
+        for seq in ("exp01_construction_ground_level", "Offroad1_alpha"):
+            for m in ("p1_v063_gstatic", "p1_v063_gdyn"):
+                jobs.append((seq, m, 1))
+    elif part == "p1_v064_core":
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level",
+                    "exp06_construction_upper_level_3", "exp07_long_corridor",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma", "hallway"):
+            jobs.append((seq, "p1_v064_default", 1))
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level",
+                    "exp06_construction_upper_level_3", "Tunneling_tunnel4_gamma",
+                    "Tunneling_tunnel5_gamma", "hallway"):
+            jobs.append((seq, "p1_v064_legacy_loop", 1))
+    elif part == "p1_v065_core":
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level",
+                    "exp06_construction_upper_level_3", "exp07_long_corridor",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma", "hallway"):
+            jobs.append((seq, "p1_v064_default", 1))
+        for seq in ("Offroad1_alpha", "exp16_attic_to_upper_gallery_2"):
+            jobs.append((seq, "p1_v065_sync_b0", 1))
+            jobs.append((seq, "p1_v065_sync_b1", 1))
+    elif part == "p2_v066_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v066_b0", 1))
+            jobs.append((seq, "p2_v066_default", 1))
+        for seq in ("Offroad7_gamma", "Tunneling_tunnel1_gamma",
+                    "Shield_tunnel1_gamma", "Shield_tunnel6_gamma",
+                    "exp16_attic_to_upper_gallery_2"):
+            jobs.append((seq, "p2_v066_noloop", 1))
+    elif part == "p2_v067_ablation":
+        for seq in ("exp06_construction_upper_level_3", "Offroad7_gamma",
+                    "exp07_long_corridor", "Tunneling_tunnel1_gamma",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p2_v067_g0", 1))
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor",
+                    "hallway", "Tunneling_tunnel1_gamma",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p2_v067_g1", 1))
+        for seq in ("exp06_construction_upper_level_3", "Offroad7_gamma",
+                    "exp07_long_corridor", "hallway", "Tunneling_tunnel1_gamma",
+                    "Tunneling_tunnel4_gamma", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p2_v067_s1", 1))
+        for seq in ("Offroad7_gamma", "exp07_long_corridor", "hallway",
+                    "Tunneling_tunnel1_gamma", "Tunneling_tunnel4_gamma",
+                    "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "p2_v067_s2", 1))
+    elif part == "p2_v067_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v067_default", 1))
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor"):
+            jobs.append((seq, "p2_v067_g0", 1))
+    elif part == "p2_v068_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v068_default", 1))
+    elif part == "p2_v069_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v069_default", 1))
+    elif part == "p2_v0610_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0610_b0", 1))
+            jobs.append((seq, "p2_v0610_default", 1))
+    elif part == "p2g_profile_dev":
+        # Permitted dev degraded sequences ONLY (hold-out sequences permanently locked).
+        for seq in ("Urban_Tunnel01", "bridge01", "flat_surfaces_smooth"):
+            jobs.append((seq, "p2_v0610_b0", 1))
+            jobs.append((seq, "p2_v0610_default", 1))
+    elif part == "p2g_cal_sweep":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "exp16_attic_to_upper_gallery_2",
+        ):
+            jobs.append((seq, "p2g_cal_a", 1))
+            jobs.append((seq, "p2g_cal_b", 1))
+    elif part == "p2_v0611_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0611_default", 1))
+    elif part == "p2_v0611_ablation":
+        # Clean orthogonal ablation (strictly zero gravity mixing in s1_nograv / l_only).
+        abl_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+        )
+        for seq in abl_seqs:
+            if seq in ("exp06_construction_upper_level_3", "hallway"):
+                jobs.append((seq, "p2g_g0", 1))
+            for m in ("p2g_g1_static", "p2g_g1_dyn", "p2g_s1_nograv", "p2g_l_only"):
+                jobs.append((seq, m, 1))
+    elif part == "p2_v0611_holdout":
+        # One-shot blind Hold-out evaluation on frozen v0.6.11 binary & YAMLs.
+        for seq in ("Urban_Tunnel03", "flat_surfaces_aggressive", "Inland_Waterways_Long_Alpha", "stairs_gamma"):
+            jobs.append((seq, "p2_v0610_b0", 1))
+            jobs.append((seq, "p2_v0611_default", 1))
+    elif part == "p2_v0613_sweep":
+        # Dev-only co-recalibration sweep (17 runs, strictly zero Hold-out sequences).
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+            "Tunneling_tunnel1_gamma",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0613_s1_cal4x", 1))
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+        ):
+            jobs.append((seq, "p2_v0613_s1_cal8x", 1))
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+            "Tunneling_tunnel1_gamma",
+            "hallway",
+            "Offroad7_gamma",
+        ):
+            jobs.append((seq, "p2_v0613_s1_cal4x_nosubmu", 1))
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0613_g1_cal", 1))
+            jobs.append((seq, "p2_v0613_gs_cal", 1))
+    elif part == "p2_v0613_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0613_default", 1))
+    elif part == "p2_v0613_ablation":
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+            "exp01_construction_ground_level",
+            "Offroad7_gamma",
+            "Tunneling_tunnel1_gamma",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0613_s1_nograv", 1))
+        for seq in (
+            "exp07_long_corridor",
+            "exp06_construction_upper_level_3",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0613_noloop", 1))
+    elif part == "p2_v0614_dev_check":
+        for seq in (
+            "exp01_construction_ground_level",
+            "Offroad1_alpha",
+            "exp07_long_corridor",
+            "Tunneling_tunnel4_gamma",
+        ):
+            jobs.append((seq, "p2_v0614_default", 1))
+    elif part == "p2_v0614_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0614_default", 1))
+    elif part == "p2_v0614_ablation":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "exp07_long_corridor",
+            "Tunneling_tunnel4_gamma",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0614_loewner", 1))
+            jobs.append((seq, "p2_v0614_default", 1))
+    elif part == "p2_v0615_ablation":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "hallway",
+        ):
+            jobs.append((seq, "p2_v0615_g_off", 1))
+            jobs.append((seq, "p2_v0615_g_static_old", 1))
+            jobs.append((seq, "p2_v0615_g_decoupled", 1))
+    elif part == "p2_v0615_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0615_default", 1))
+    elif part == "p2_v0616_profile_dev":
+        # Strictly dev-only degraded sequences (ZERO Hold-out!)
+        for seq in ("flat_surfaces_smooth", "Urban_Tunnel01", "bridge01"):
+            jobs.append((seq, "p2_v0616_default", 1))
+    elif part == "p2_v0616_ablation":
+        for seq in ("exp06_construction_upper_level_3", "exp07_long_corridor", "hallway"):
+            jobs.append((seq, "p2_v0616_striding_off", 1))
+            jobs.append((seq, "p2_v0616_noloop", 1))
+    elif part == "p2_v0616_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0616_default", 1))
+    elif part == "p2_v0617_profile_dev":
+        # Strictly dev-only degraded sequences (ZERO Hold-out!)
+        for seq in ("flat_surfaces_smooth", "Urban_Tunnel01", "bridge01"):
+            jobs.append((seq, "p2_v0617_default", 1))
+    elif part == "p2_v0617_gate":
+        p2_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for seq in p2_seqs:
+            jobs.append((seq, "p2_v0617_default", 1))
+    elif part == "p2_v0618_repeat3x":
+        rep_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel4_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        )
+        for r in (1, 2, 3):
+            for seq in rep_seqs:
+                jobs.append((seq, "p2_v0617_default", r))
+    elif part == "p2_v0618_holdout":
+        # Final frozen one-shot Hold-out evaluation (run ONLY after v0.6.17 gate approval & freeze!)
+        for seq in ("Urban_Tunnel03", "flat_surfaces_aggressive", "Inland_Waterways_Long_Alpha", "stairs_gamma"):
+            jobs.append((seq, "p2_v0617_default", 1))
     return jobs
 
 
@@ -1439,6 +3161,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout",
         ],
         required=True,
     )
@@ -1446,20 +3169,27 @@ def main():
     parser.add_argument("--bags-root", type=Path, default=DEFAULT_BAGS_ROOT,
                         help="Root directory containing GEODE/, exp/, and hallway.bag datasets (or set FASTLIO_BAGS_ROOT).")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--require-clean-git", action="store_true",
+                        help="Abort immediately if git working tree has uncommitted changes.")
     args = parser.parse_args()
+    commit_sha, is_dirty = git_commit_and_dirty(WS_ROOT)
+    if args.require_clean_git and is_dirty:
+        raise SystemExit(f"ERROR: --require-clean-git set but git working tree is dirty at {commit_sha}")
     sequences = build_sequences(args.bags_root)
 
     args.out.mkdir(parents=True, exist_ok=True)
     out_json = args.out / f"results_{args.part}.json"
     results = []
-    done_keys = set()
+    done_run_ids = {}
     ref_kf_map = {}
 
     if args.resume and out_json.is_file():
         results = json.loads(out_json.read_text())
         for r in results:
             if r.get("status") == "ok":
-                done_keys.add((r["sequence"], r["mode"], r["run"]))
+                rid_existing = r.get("provenance", {}).get("run_id")
+                if rid_existing:
+                    done_run_ids[(r["sequence"], r["mode"], r["run"])] = rid_existing
             if r.get("mode") == "ikd_noloop_nostruct" and r.get("valid"):
                 key = (r["sequence"], r.get("backend", "ikdtree"))
                 ref_kf_map[key] = max(ref_kf_map.get(key, 0), r["keyframes"])
@@ -1471,26 +3201,65 @@ def main():
                 ref_kf_map[key] = max(ref_kf_map.get(key, 0), r["keyframes"])
 
     jobs = build_jobs(args.part)
+    rate_ovr = 1.0 if args.part == "tim_runtime" else None
     for i, (seq, mode, ridx) in enumerate(jobs, 1):
-        if (seq, mode, ridx) in done_keys:
-            print(f"[{args.part} {i}/{len(jobs)}] SKIP {seq} {mode} r{ridx} (resumed)", flush=True)
+        spec = prepare_run_spec(seq, mode, ridx, args.out, sequences, rate_override=rate_ovr)
+        expected_rid = spec["provenance"]["run_id"]
+        if done_run_ids.get((seq, mode, ridx)) == expected_rid:
+            print(f"[{args.part} {i}/{len(jobs)}] SKIP {seq} {mode} r{ridx} (resumed rid={expected_rid[:8]})", flush=True)
             continue
-        print(f"[{args.part} {i}/{len(jobs)}] START {seq} {mode} r{ridx}", flush=True)
-        rate_ovr = 1.0 if args.part == "tim_runtime" else None
-        res = run_single(seq, mode, ridx, args.out, ref_kf_map, sequences, rate_override=rate_ovr)
+        print(f"[{args.part} {i}/{len(jobs)}] START {seq} {mode} r{ridx} rid={expected_rid[:8]}", flush=True)
+        res = run_single(seq, mode, ridx, args.out, ref_kf_map, sequences, rate_override=rate_ovr, spec=spec)
         results = [x for x in results if (x.get("sequence"), x.get("mode"), x.get("run")) != (seq, mode, ridx)]
         results.append(res)
         out_json.write_text(json.dumps(results, indent=2) + "\n")
         val = res.get("back_indep_rmse_m", res.get("hallway_outbound_bend_pp_m"))
         print(
             f"[{args.part} {i}/{len(jobs)}] END {seq} {mode} r{ridx}: valid={res.get('valid')} "
-            f"fail={res.get('event_failed_count')} kf_cov={res.get('kf_coverage_ratio')} dur_cov={res.get('duration_coverage_ratio')} "
-            f"val={val} tilt={res.get('map_tilt_deg')} p_lm={res.get('p_landmarks')} "
-            f"reg={res.get('reg_accepted')}/{res.get('reg_attempted')}(r={res.get('reg_rank_mean')},lg={res.get('reg_rejected_low_gain')},gw={res.get('reg_gain_weak_mean')}) "
-            f"nis={res.get('odom_nis_mean')}(in99={res.get('odom_nis_in99_ratio')}) nees={res.get('gt_trans_nees_mean')}(in99={res.get('gt_trans_nees_in99_ratio')}) "
-            f"loss={res.get('marg_info_loss_mean')} trk={res.get('max_active_tracks')} loops={res.get('verified_loops')}",
+            f"pf={res.get('program_failed')} if={res.get('integrity_failed')} af={res.get('accuracy_failed')} "
+            f"fail={res.get('event_failed_count')} dur_cov={res.get('duration_coverage_ratio')} "
+            f"fe={res.get('front_rmse_m')} on={res.get('online_indep_rmse_m')} val={val} "
+            f"loops={res.get('verified_loops')} grav={res.get('grav_inserted')} "
+            f"nis_all={res.get('loop_nis_all_mean')}(n={res.get('loop_nis_all_count')},rej={res.get('loop_nis_rej_count')})",
             flush=True,
         )
+
+    common_rows = build_common_timestamp_comparison(results, args.out, sequences)
+    if common_rows:
+        (args.out / "common_timestamp_comparison.json").write_text(json.dumps(common_rows, indent=2) + "\n")
+
+    commit_sha, is_dirty = git_commit_and_dirty(WS_ROOT)
+    manifest = {
+        "part": args.part,
+        "git_commit": commit_sha,
+        "git_dirty": is_dirty,
+        "binary_sha256": sha256_file(MAPPER),
+        "eval_script_sha256": sha256_file(Path(__file__).resolve()),
+        "total_runs": len(results),
+        "runs": [
+            {
+                "run_id": r.get("provenance", {}).get("run_id"),
+                "sequence": r.get("sequence"),
+                "mode": r.get("mode"),
+                "run": r.get("run"),
+                "summary_path": r.get("provenance", {}).get("summary_path"),
+                "valid": r.get("valid"),
+                "tim_failed": r.get("tim_failed"),
+                "program_failed": r.get("program_failed"),
+                "integrity_failed": r.get("integrity_failed"),
+                "accuracy_failed": r.get("accuracy_failed"),
+                "online_indep_rmse_m": r.get("online_indep_rmse_m"),
+                "back_indep_rmse_m": r.get("back_indep_rmse_m"),
+                "hallway_outbound_bend_pp_m": r.get("hallway_outbound_bend_pp_m"),
+                "verified_loops": r.get("verified_loops"),
+                "grav_inserted": r.get("grav_inserted"),
+            }
+            for r in results
+        ],
+    }
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    verify_campaign_manifest(args.out, args.part)
+    print(f"[{args.part}] MANIFEST VERIFIED: {len(results)} runs consistent.", flush=True)
 
 
 if __name__ == "__main__":

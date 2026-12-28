@@ -329,6 +329,7 @@ TEST(PgoDiagnostics, RejectedCandidatesAndUnavailableDirectory)
     config.diagnostics_directory = directory;
     config.loop_min_index_gap = 1;
     config.loop_min_time_gap = 0.0;
+    config.log_loop_candidates_when_disabled = true;
     {
         PgoBackend backend(config);
         backend.start();
@@ -981,7 +982,7 @@ TEST(PgoDiagnostics, GravityDriftBeyondDeadzoneOverridesLocalMuCutoff)
         // 0..2: quiet level consensus
         // 3: isolated spike (2.5 deg) -> streak=1 < 3 -> MUST stay silenced (stable bag protection)
         // 4: returns to 0.2 deg -> streak resets to 0 -> silenced
-        // 5, 6, 7: sustained 3-frame drift (3.0 deg) with high mu_att=200 -> frame 7 confirms drift & inserts at 3.0 deg!
+        // 5, 6, 7: sustained 3-frame drift (3.0 deg) with high mu_att=200 > hard_cutoff=50 -> MUST stay silenced (F02)!
         const double pitches_deg[8] = {0.0, 0.0, 0.0, 2.5, 0.2, 3.0, 3.0, 3.0};
         for(int i = 0; i < 8; ++i)
         {
@@ -1001,12 +1002,43 @@ TEST(PgoDiagnostics, GravityDriftBeyondDeadzoneOverridesLocalMuCutoff)
     ASSERT_EQ(gravity.size(), 9u);
     EXPECT_EQ(gravity[4][4], "0"); // Frame 3: isolated spike -> silenced
     EXPECT_EQ(gravity[5][4], "0"); // Frame 4: quiet level -> silenced & resets streak
-    EXPECT_EQ(gravity[6][4], "0"); // Frame 5: streak=1 -> still silenced
-    EXPECT_EQ(gravity[7][4], "0"); // Frame 6: streak=2 -> still silenced
-    EXPECT_EQ(gravity[8][4], "1"); // Frame 7: streak=3 -> confirmed sustained drift, overrides mu cutoff!
-    const double used_sigma_deg = std::stod(gravity[8][24]) * 180.0 / M_PI;
-    EXPECT_NEAR(used_sigma_deg, 3.0, 0.05);
+    EXPECT_EQ(gravity[6][4], "0"); // Frame 5: streak=1 -> silenced
+    EXPECT_EQ(gravity[7][4], "0"); // Frame 6: streak=2 -> silenced
+    EXPECT_EQ(gravity[8][4], "0"); // Frame 7: F02 true hard cutoff rejects mu=200 > 50 even on sustained drift!
     std::filesystem::remove_all(directory);
+
+    // Sub-case: mu_att=20.0 < hard_cutoff=50.0 -> sustained 3-frame drift tightens sigma down to sigma_0=3.0 deg.
+    char pattern_sub[] = "/tmp/fastlio_grav_subcut_XXXXXX";
+    const char* temp_sub = mkdtemp(pattern_sub);
+    ASSERT_NE(temp_sub, nullptr);
+    const std::string dir_sub(temp_sub);
+    config.diagnostics_directory = dir_sub;
+    {
+        PgoBackend backend(config);
+        backend.start();
+        const double pitches_deg[8] = {0.0, 0.0, 0.0, 2.5, 0.2, 3.0, 3.0, 3.0};
+        for(int i = 0; i < 8; ++i)
+        {
+            auto kf = keyframe(1.0 + i, pitches_deg[i] * M_PI / 180.0);
+            kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
+            kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
+            kf.geometry.mu_valid = true;
+            kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 20.0 : 0.1);
+            kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
+            ASSERT_TRUE(backend.enqueueKeyframe(kf));
+        }
+        backend.stop();
+    }
+    const auto grav_sub = readCsv(dir_sub + "/gravity.csv");
+    ASSERT_EQ(grav_sub.size(), 9u);
+    EXPECT_EQ(grav_sub[6][4], "1"); // Frame 5: streak=1 -> wide mu_sigma (~13.4 deg)
+    EXPECT_GT(std::stod(grav_sub[6][24]) * 180.0 / M_PI, 12.0);
+    EXPECT_EQ(grav_sub[7][4], "1"); // Frame 6: streak=2 -> wide mu_sigma
+    EXPECT_GT(std::stod(grav_sub[7][24]) * 180.0 / M_PI, 12.0);
+    EXPECT_EQ(grav_sub[8][4], "1"); // Frame 7: streak=3 -> confirmed sustained drift tightens to 3.0 deg
+    EXPECT_NEAR(std::stod(grav_sub[8][24]) * 180.0 / M_PI, 3.0, 0.05);
+    std::filesystem::remove_all(dir_sub);
 }
 
 TEST(StructuralPriorManagerTest, LocalPlane3FactorUsesDcsWhileAnchorRemainsGaussian)
@@ -1326,6 +1358,7 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
     config.gravity_arb_deadzone_lo_deg = 1.8;
     config.gravity_arb_deadzone_hi_deg = 2.6;
     config.gravity_arb_ema_alpha = 1.0; // exact deterministic tracking of att_res_deg
+    config.gravity_arb_ema_tau_sec = 0.1;
     config.gravity_drift_confirm_frames = 3;
     config.gravity_consensus_frames = 3;
     config.gravity_consensus_max_spread_deg = 1.5;
@@ -1376,7 +1409,8 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
             kf.geometry.mu_valid = true;
             kf.geometry.mu.setConstant(0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
-            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
+            // Exercise arbitration in the valid sub-cutoff regime (mu_att = 45 < hard_cutoff = 50).
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 45.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
             ASSERT_TRUE(backend.enqueueKeyframe(kf));
         }
@@ -1385,15 +1419,17 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
 
     const auto gravity = readCsv(directory + "/gravity.csv");
     ASSERT_EQ(gravity.size(), 15u);
-    EXPECT_EQ(gravity[4][4], "0");   // Frame 3: single spike -> skipped
-    EXPECT_EQ(gravity[5][4], "0");   // Frame 4: reset
-    EXPECT_EQ(gravity[6][4], "0");   // Frame 5: streak=1 -> skipped
-    // Frame 6 & 7: marginal drift capped by 2 consistent wall tracks -> u <= 0.25, sig >= 6.0 deg, arb_capped == 1
+    EXPECT_NEAR(std::stod(gravity[4][28]), 0.0, 1e-6);   // Frame 3: single spike -> arb_u=0
+    EXPECT_GT(std::stod(gravity[4][24]) * 180.0 / M_PI, 18.0);
+    EXPECT_NEAR(std::stod(gravity[5][28]), 0.0, 1e-6);   // Frame 4: reset -> arb_u=0
+    EXPECT_NEAR(std::stod(gravity[6][28]), 0.0, 1e-6);   // Frame 5: streak=1 -> arb_u=0
+    EXPECT_GT(std::stod(gravity[6][24]) * 180.0 / M_PI, 18.0);
+    // Frame 6 & 7: marginal drift capped by 2 consistent wall tracks -> u <= 0.25, sig >= 5.75 deg, arb_capped == 1
     EXPECT_EQ(gravity[7][4], "1");
     EXPECT_GE(std::stoi(gravity[7][29]), 2);
     EXPECT_EQ(gravity[7][31], "1");
     EXPECT_LE(std::stod(gravity[7][28]), 0.250001);
-    EXPECT_GE(std::stod(gravity[7][24]) * 180.0 / M_PI, 5.95);
+    EXPECT_GE(std::stod(gravity[7][24]) * 180.0 / M_PI, 5.75);
     EXPECT_EQ(gravity[8][31], "1");
     EXPECT_LE(std::stod(gravity[8][28]), 0.250001);
     // Frame 8: strong drift 4.2 >= 3.6 -> releases cap, u=1.0, sig=3.0 deg
@@ -1401,10 +1437,11 @@ TEST(PgoDiagnostics, PriorArbitrationSoftensMarginalDriftWithStructuralPlanes)
     EXPECT_EQ(gravity[9][31], "0");
     EXPECT_NEAR(std::stod(gravity[9][28]), 1.0, 1e-6);
     EXPECT_NEAR(std::stod(gravity[9][24]) * 180.0 / M_PI, 3.0, 0.05);
-    // Frame 9: 0.5 deg <= 0.9 -> unlocks & skipped under mu=200
-    EXPECT_EQ(gravity[10][4], "0");
-    // Frame 10..12: 7.0 deg > 5.0 deg -> re-arms and inserted (no 5-deg cliff!)
-    EXPECT_EQ(gravity[11][4], "0");
+    // Frame 9: 0.5 deg <= 0.9 -> unlocks & arb_u=0 (wide mu_sigma under mu=45)
+    EXPECT_NEAR(std::stod(gravity[10][28]), 0.0, 1e-6);
+    EXPECT_GT(std::stod(gravity[10][24]) * 180.0 / M_PI, 18.0);
+    // Frame 10..12: 7.0 deg > 5.0 deg -> re-arms and tightens (no 5-deg cliff!)
+    EXPECT_NEAR(std::stod(gravity[11][28]), 0.0, 1e-6);
     EXPECT_EQ(gravity[12][4], "1");
     EXPECT_EQ(gravity[13][4], "1");
     // Frame 13: 25.0 deg > 15.0 deg -> rejected
@@ -1566,7 +1603,20 @@ TEST(ConfigHygiene, AllYamlPresetsContainWiredS8KeysAndNoDeadKeys)
         EXPECT_NE(content.find("structural_backend_mode: \"gauge_free\""), std::string::npos) << name;
         EXPECT_NE(content.find("reg_min_rank: 5"), std::string::npos) << name;
         EXPECT_NE(content.find("reg_min_norm_eigenvalue: 0.5"), std::string::npos) << name;
-        EXPECT_EQ(content.find("reg_min_structural_gain:"), std::string::npos) << name;
+        const std::string sname(name);
+        const bool is_v062_platform =
+            (sname == "hesai.yaml" || sname == "geode_gamma.yaml" ||
+             sname == "geode_alpha.yaml" || sname == "mid360.yaml");
+        if(is_v062_platform)
+        {
+            EXPECT_NE(content.find("enable_three_quantity_gate: true"), std::string::npos) << name;
+            EXPECT_NE(content.find("reg_min_structural_gain: 0.05"), std::string::npos) << name;
+            EXPECT_NE(content.find("reg_enable_consistency_gate: true"), std::string::npos) << name;
+        }
+        else
+        {
+            EXPECT_EQ(content.find("reg_min_structural_gain:"), std::string::npos) << name;
+        }
         EXPECT_EQ(content.find("reg_gain_window_pad_kfs:"), std::string::npos) << name;
         EXPECT_EQ(content.find("reg_prune_redundant_modes:"), std::string::npos) << name;
     }
@@ -1950,9 +2000,9 @@ TEST(PgoDiagnostics, ArbitrationDoesNotCapWithoutResidualStats)
             kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
             kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
             kf.geometry.mu_valid = true;
-            kf.geometry.mu.setConstant(i >= 7 ? 200.0 : 0.1);
+            kf.geometry.mu.setConstant(i >= 7 ? 45.0 : 0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
-            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 7 ? 200.0 : 0.1);
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 7 ? 45.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
             ASSERT_TRUE(backend.enqueueKeyframe(kf));
         }
@@ -2022,9 +2072,9 @@ TEST(PgoDiagnostics, ArbitrationRejectsShortSpanTracks)
             kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
             kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
             kf.geometry.mu_valid = true;
-            kf.geometry.mu.setConstant(i >= 5 ? 200.0 : 0.1);
+            kf.geometry.mu.setConstant(i >= 5 ? 45.0 : 0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
-            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 5 ? 200.0 : 0.1);
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 5 ? 45.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
             ASSERT_TRUE(backend.enqueueKeyframe(kf));
         }
@@ -2224,6 +2274,7 @@ TEST(PgoDiagnostics, ArbitrationLoopOverrideExpiresOutsideWindow)
     config.gravity_arb_deadzone_lo_deg = 1.8;
     config.gravity_arb_deadzone_hi_deg = 2.6;
     config.gravity_arb_ema_alpha = 1.0;
+    config.gravity_arb_ema_tau_sec = 0.1;
     config.gravity_drift_confirm_frames = 3;
     config.gravity_consensus_frames = 3;
     config.enable_loop_factors = true;
@@ -2268,9 +2319,9 @@ TEST(PgoDiagnostics, ArbitrationLoopOverrideExpiresOutsideWindow)
             kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
             kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
             kf.geometry.mu_valid = true;
-            kf.geometry.mu.setConstant(i >= 8 ? 200.0 : 0.1);
+            kf.geometry.mu.setConstant(i >= 8 ? 45.0 : 0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
-            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 8 ? 200.0 : 0.1);
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 8 ? 45.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
             ASSERT_TRUE(backend.enqueueKeyframe(kf));
             if(i == 3) std::this_thread::sleep_for(std::chrono::milliseconds(80));
@@ -2325,9 +2376,9 @@ TEST(PgoDiagnostics, GravityActiveAbove15DegWithAdaptiveHuber)
             kf.frontend_frame_id = static_cast<std::uint64_t>(i + 1);
             kf.geometry = geometry(kf.stamp, kf.frontend_frame_id);
             kf.geometry.mu_valid = true;
-            kf.geometry.mu.setConstant(i >= 3 ? 200.0 : 0.1);
+            kf.geometry.mu.setConstant(i >= 3 ? 45.0 : 0.1);
             kf.geometry.A_prior_imu = pgo::Matrix6::Identity();
-            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 200.0 : 0.1);
+            kf.geometry.information_imu = pgo::Matrix6::Identity() * (i >= 3 ? 45.0 : 0.1);
             kf.gravity.acceleration_lidar = Eigen::Vector3d(0.0, 0.0, G_m_s2);
             ASSERT_TRUE(backend.enqueueKeyframe(kf));
         }
@@ -2668,8 +2719,9 @@ TEST(TroM4Lite, M4LiteDefaultPathDisablesLegacyS8AndGainKnobs)
     }
     const auto final_rows = readCsv(directory + "/pgo_final.csv");
     ASSERT_EQ(final_rows.size(), 2u);
-    EXPECT_EQ(final_rows[0].back(), "odom_nis_in99_ratio");
-    EXPECT_EQ(final_rows[1][final_rows[1].size() - 4], "9"); // odom_nis_count
+    EXPECT_EQ(final_rows[0].back(), "reg_rejected_consistency");
+    EXPECT_EQ(final_rows[1].back(), "0");
+    EXPECT_EQ(final_rows[1][final_rows[1].size() - 5], "9"); // odom_nis_count
     EXPECT_EQ(final_rows[1][17], "0"); // reg_rejected_low_gain == 0 when reg_min_structural_gain == 0.0
 
     const auto pos_cov_rows = readCsv(directory + "/pgo_final_pos_cov.csv");

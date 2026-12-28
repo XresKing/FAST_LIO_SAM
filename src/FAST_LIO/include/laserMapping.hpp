@@ -50,6 +50,7 @@
 #include "pgo_measurements.hpp"
 #include "pose_graph.hpp"
 #include "preprocess.h"
+#include "relative_odom_propagator.hpp"
 #include "use-ikfom.hpp"
 #include "frontend_map_backend.hpp"
 #include "voxel_plane_map.hpp"
@@ -153,7 +154,7 @@ public:
    * PGO 后端
    * @param stamp 当前帧时间戳
    */
-    void submitKeyframeIfNeeded(double stamp);
+    void submitKeyframeIfNeeded(double stamp, bool ieskf_committed = true);
 
     /**
    * @brief 查询 PGO 后端的最新优化结果（若有更新），发布 map -> odom
@@ -321,6 +322,7 @@ private:
    * @param pub 对应的 ROS Publisher
    */
     void publishOdometry(const ros::Publisher& pub);
+    void publishHealthStatus(const ros::Time& stamp);
 
     /**
    * @brief 发布前端运行累积轨迹 Path
@@ -494,6 +496,16 @@ private:
 
     pcl::VoxelGrid<PointType> downSizeFilterSurf_;
     pcl::VoxelGrid<PointType> downSizeFilterMap_;
+    // M3: pure-IMU 0.5s starvation fallback (optional fine 0.15m re-matching disabled by default)
+    bool starvation_retry_en_ = false;
+    bool starvation_fine_retry_en_ = false;
+    int starvation_min_matches_ = 25;
+    double starvation_retry_leaf_m_ = 0.15;
+    int starvation_accept_min_matches_ = 15;
+    pcl::VoxelGrid<PointType> downSizeFilterStarvation_;
+    PointCloudXYZI::Ptr feats_down_retry_body_;
+    int starvation_retry_count_ = 0;
+    int starvation_retry_recovered_ = 0;
 
     // 几何标定与外参状态
     V3D euler_cur_{0.0, 0.0, 0.0};
@@ -540,6 +552,13 @@ private:
     degen::GeometryMetrics geometry_metrics_;
     pgo::GeometrySnapshot geometry_snapshot_;
     pgo::IntervalCovariance interval_covariance_;
+    pgo::IntervalCovariance in_flight_interval_covariance_;
+    pgo::RelativeOdomPropagator rel_odom_propagator_;
+    std::vector<std::uint32_t> patch_key_scratch_;
+    std::uint64_t input_lidar_scans_ = 0;
+    std::uint64_t processed_scans_ = 0;
+    std::uint64_t skipped_empty_imu_scans_ = 0;
+    std::uint64_t skipped_sparse_scans_ = 0;
     std::uint64_t frontend_frame_id_ = 0;
     Eigen::Matrix<double, 6, 6> P_pose_honest_ = Eigen::Matrix<double, 6, 6>::Identity();
     Eigen::Matrix<double, 6, 6> P_pose_post_ = Eigen::Matrix<double, 6, 6>::Identity();
@@ -548,7 +567,10 @@ private:
         bool valid = false;
         bool legacy_geometry = false;
         int effct_feat_num = 0;
+        int feats_down_size = 0;
+        int occupied_patches = 0;
         double geom_weight_sum = 0.0;
+        double weighted_res_sq_sum = 0.0;
         double L_char = 1.0;
         double mean_res = 0.0;
         Eigen::Matrix<double, 6, 6> G_pose = Eigen::Matrix<double, 6, 6>::Zero();
@@ -588,6 +610,12 @@ private:
     Eigen::Isometry3d anchor_nis_odom_pose_lidar_ = Eigen::Isometry3d::Identity();
     Eigen::Vector3d anchor_nis_vel_odom_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d anchor_vel_cov_ = Eigen::Matrix3d::Zero();
+    // P1.3 unconditional scan-to-scan IMU velocity tracker for G-static / G-dynamic gravity models
+    bool has_prev_imu_vel_ = false;
+    double prev_imu_vel_stamp_ = 0.0;
+    Eigen::Vector3d prev_imu_vel_world_ = Eigen::Vector3d::Zero();
+    Eigen::Quaterniond prev_imu_rot_world_ = Eigen::Quaterniond::Identity();
+    Eigen::Matrix3d prev_imu_vel_cov_ = Eigen::Matrix3d::Zero();
     int post_reset_warmup_remaining_ = 0;
     void evaluateNisAndUpdateQuarantine(double stamp);
     void applyPendingBackendReset();

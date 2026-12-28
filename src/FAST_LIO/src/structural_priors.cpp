@@ -887,6 +887,77 @@ bool CylinderSectionFactor::equals(const gtsam::NonlinearFactor& other, const do
            B_perp_.isApprox(rhs->B_perp_, tol);
 }
 
+BiasDecoupledGravityFactor::BiasDecoupledGravityFactor(
+    const gtsam::Key pose_key,
+    const gtsam::Key calib_key,
+    const Eigen::Vector3d& g_ref_world,
+    const Eigen::Matrix<double, 3, 2>& M_world,
+    const Eigen::Vector3d& meas_down_lidar,
+    const Eigen::Matrix<double, 3, 2>& B_body,
+    const gtsam::SharedNoiseModel& noise_model)
+    : Base(noise_model, pose_key, calib_key),
+      g_ref_world_(g_ref_world.norm() > 1e-9 ? g_ref_world.normalized() : Eigen::Vector3d(0.0, 0.0, -1.0)),
+      M_world_(M_world),
+      meas_down_lidar_(meas_down_lidar.norm() > 1e-9 ? meas_down_lidar.normalized() : Eigen::Vector3d(0.0, 0.0, -1.0)),
+      B_body_(B_body)
+{
+}
+
+gtsam::Vector BiasDecoupledGravityFactor::evaluateError(
+    const gtsam::Pose3& w_T_l,
+    const gtsam::Vector2& b_tilt,
+    boost::optional<gtsam::Matrix&> H1,
+    boost::optional<gtsam::Matrix&> H2) const
+{
+    const Eigen::Vector3d u = g_ref_world_ - M_world_ * b_tilt;
+    const double n = u.norm();
+    if(!std::isfinite(n) || n < 1e-6)
+    {
+        if(H1) *H1 = gtsam::Matrix::Zero(2, 6);
+        if(H2) *H2 = gtsam::Matrix::Zero(2, 2);
+        return gtsam::Vector2::Zero();
+    }
+
+    const Eigen::Vector3d g_w = u / n;
+    const Eigen::Matrix3d R_wl = w_T_l.rotation().matrix();
+    const Eigen::Matrix3d R_lw = R_wl.transpose();
+    const Eigen::Vector3d g_pred_l = R_lw * g_w;
+
+    const gtsam::Vector2 err = B_body_.transpose() * (g_pred_l - meas_down_lidar_) + b_tilt;
+
+    if(H1)
+    {
+        gtsam::Matrix J1 = gtsam::Matrix::Zero(2, 6);
+        // Right perturbation R_wl' = R_wl * Exp(dtheta) => delta(R_wl^T g_w) = [g_pred_l]_x dtheta
+        J1.leftCols<3>() = B_body_.transpose() * skewSymmetric(g_pred_l);
+        *H1 = J1;
+    }
+    if(H2)
+    {
+        const Eigen::Matrix<double, 3, 2> J_gw =
+            -((Eigen::Matrix3d::Identity() - g_w * g_w.transpose()) * M_world_) / n;
+        *H2 = B_body_.transpose() * R_lw * J_gw + Eigen::Matrix2d::Identity();
+    }
+    return err;
+}
+
+gtsam::NonlinearFactor::shared_ptr BiasDecoupledGravityFactor::clone() const
+{
+    return boost::static_pointer_cast<gtsam::NonlinearFactor>(
+        gtsam::NonlinearFactor::shared_ptr(new BiasDecoupledGravityFactor(*this)));
+}
+
+bool BiasDecoupledGravityFactor::equals(const gtsam::NonlinearFactor& other, const double tol) const
+{
+    const auto* rhs = dynamic_cast<const BiasDecoupledGravityFactor*>(&other);
+    if(!rhs || !Base::equals(other, tol))
+        return false;
+    return g_ref_world_.isApprox(rhs->g_ref_world_, tol) &&
+           M_world_.isApprox(rhs->M_world_, tol) &&
+           meas_down_lidar_.isApprox(rhs->meas_down_lidar_, tol) &&
+           B_body_.isApprox(rhs->B_body_, tol);
+}
+
 void StructuralPriorManager::resetSession()
 {
     active_planes_.clear();
@@ -1724,8 +1795,14 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
     // 2. 4-DoF Circular Pipe / Shield Tunnel Section Factor (CylinderSectionFactor)
     if(config_.enable_cylinder_priors && geometry.valid)
     {
-        const bool mu_admits_cyl = !geometry.mu_valid || config_.cylinder_mu_hard_cutoff <= 0.0 ||
+        const bool cyl_mu_within_cutoff =
+            !geometry.mu_valid || config_.cylinder_mu_hard_cutoff <= 0.0 ||
             min_mu <= config_.cylinder_mu_hard_cutoff;
+        const bool mu_admits_cyl = config_.supervision.enable_three_quantity_gate
+            ? (cyl_mu_within_cutoff &&
+               classifySupervisionRegime(geometry, config_.supervision) ==
+                   SupervisionRegime::DegradedHighTrust)
+            : cyl_mu_within_cutoff;
         Eigen::Vector3d axis_hint = (geometry.imu_T_lidar.linear().transpose() * geometry.V_t_imu.col(0));
         if(axis_hint.norm() < 0.5)
             axis_hint = Eigen::Vector3d::UnitX();
@@ -1916,7 +1993,10 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
     };
 
     std::vector<SegCluster> clusters;
-    const double min_dot = std::cos(10.0 * kDeg2Rad);
+    const double cluster_ang_deg = (config_.plane_max_obs_norm_res > 0.0)
+        ? std::min(10.0, std::max(2.0, config_.plane_max_angle_deg))
+        : 10.0;
+    const double min_dot = std::cos(cluster_ang_deg * kDeg2Rad);
     const gtsam::Pose3 pose_A(gtsam::Rot3(anchor.odom_pose.linear()), gtsam::Point3(anchor.odom_pose.translation()));
 
     for(const auto& f : buf.frames)
@@ -1960,7 +2040,9 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
             cov_A = 0.5 * (cov_A + cov_A.transpose());
 
             int matched_idx = -1;
-            double best_err = 0.25;
+            double best_err = (config_.plane_max_obs_norm_res > 0.0)
+                ? std::min(0.25, std::max(0.05, config_.plane_max_dist_m))
+                : 0.25;
             for(std::size_t ci = 0; ci < clusters.size(); ++ci)
             {
                 auto& cl = clusters[ci];
@@ -2046,6 +2128,20 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
             p_fused = p_fused.retract(dp);
         }
 
+        if(config_.plane_max_obs_norm_res > 0.0)
+        {
+            double chi2_sum = 0.0;
+            for(std::size_t i = 0; i < cl.planes_A.size(); ++i)
+            {
+                const gtsam::Vector3 e = p_fused.errorVector(cl.planes_A[i]);
+                chi2_sum += e.dot(infos[i] * e);
+            }
+            const double rms_norm_res = std::sqrt(
+                chi2_sum / std::max(1.0, 3.0 * static_cast<double>(cl.planes_A.size())));
+            if(!std::isfinite(rms_norm_res) || rms_norm_res > config_.plane_max_obs_norm_res)
+                continue;
+        }
+
         // Adjacent lidar frames overlap spatially -> temper naive info summation by sqrt(K) factor
         // (matching SmartPlaneTrackFactor floor scaling without over-softening corridor bridges).
         const double overlap_factor = std::sqrt(static_cast<double>(cl.planes_A.size()));
@@ -2074,6 +2170,41 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
     return out;
 }
 
+void stridePlaneTrackObservations(
+    std::vector<std::size_t>& pose_kf_ids,
+    std::vector<SmartPlaneObs>& smart_obs,
+    std::vector<double>& pose_arc_lens_m,
+    const std::size_t max_keep,
+    const std::size_t tail_keep)
+{
+    if(pose_kf_ids.size() != smart_obs.size() || pose_kf_ids.size() != pose_arc_lens_m.size())
+        return;
+    if(max_keep < 2u || pose_kf_ids.size() <= max_keep)
+        return;
+    const std::size_t safe_tail = std::min(tail_keep, max_keep - 1u);
+    while(pose_kf_ids.size() > max_keep)
+    {
+        const std::size_t n = pose_kf_ids.size();
+        if(n <= safe_tail + 2u)
+            break;
+        const std::size_t last_interior = n - safe_tail - 1u;
+        std::size_t best_idx = 1u;
+        double best_span = pose_arc_lens_m[2u] - pose_arc_lens_m[0u];
+        for(std::size_t i = 2u; i <= last_interior; ++i)
+        {
+            const double span = pose_arc_lens_m[i + 1u] - pose_arc_lens_m[i - 1u];
+            if(span < best_span)
+            {
+                best_span = span;
+                best_idx = i;
+            }
+        }
+        pose_kf_ids.erase(pose_kf_ids.begin() + static_cast<std::ptrdiff_t>(best_idx));
+        smart_obs.erase(smart_obs.begin() + static_cast<std::ptrdiff_t>(best_idx));
+        pose_arc_lens_m.erase(pose_arc_lens_m.begin() + static_cast<std::ptrdiff_t>(best_idx));
+    }
+}
+
 StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
     const std::size_t kf_id,
     const double arc_len_m,
@@ -2096,7 +2227,11 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
         ? std::max(0.0, geometry.mu(0))
         : 0.0;
 
-    // 1. Bounded active track expiry & Module F sealing (with 1-pose intra-segment seam continuation)
+    const double effective_max_arc = config_.plane_long_horizon_striding_en
+        ? std::max(config_.plane_max_segment_arc_m, config_.plane_long_horizon_max_arc_m)
+        : config_.plane_max_segment_arc_m;
+
+    // 1. Bounded active track expiry & Module F sealing (or M3 long-horizon anchor striding)
     const std::size_t max_obs = static_cast<std::size_t>(std::max(3, config_.max_obs_per_track));
     for(auto it = active_planes_.begin(); it != active_planes_.end();)
     {
@@ -2110,12 +2245,28 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
         }
         else if(obs_capped)
         {
+            const bool within_long_horizon =
+                config_.plane_long_horizon_striding_en &&
+                (arc_len_m - it->start_arc_len_m) <= effective_max_arc &&
+                it->pose_arc_lens_m.size() == it->smart_obs.size();
             const bool within_seg = (arc_len_m - it->start_arc_len_m) <= config_.plane_max_segment_arc_m;
-            if(within_seg && !it->pose_kf_ids.empty() && !it->smart_obs.empty())
+            if(within_long_horizon)
+            {
+                const std::size_t tail_keep =
+                    static_cast<std::size_t>(std::max(1, config_.plane_strided_tail_size));
+                stridePlaneTrackObservations(
+                    it->pose_kf_ids, it->smart_obs, it->pose_arc_lens_m,
+                    max_obs - 1u, tail_keep);
+                ++it;
+            }
+            else if(within_seg && !it->pose_kf_ids.empty() && !it->smart_obs.empty())
             {
                 it->smart_obs.back().cov_tangent *= 2.0;
                 const std::size_t carry_kf = it->pose_kf_ids.back();
                 const SmartPlaneObs carry_obs = it->smart_obs.back();
+                const double carry_arc = it->pose_arc_lens_m.empty()
+                    ? it->last_arc_len_m
+                    : it->pose_arc_lens_m.back();
                 sealOrTrimTrack(*it, graph, initial_estimates, optimized_estimates, report);
                 it->plane_id = next_plane_id_++;
                 it->anchor_kf_id = carry_kf;
@@ -2124,6 +2275,7 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                 it->initialized_in_graph = false;
                 it->pose_kf_ids.assign(1u, carry_kf);
                 it->smart_obs.assign(1u, carry_obs);
+                it->pose_arc_lens_m.assign(1u, carry_arc);
                 ++it;
             }
             else
@@ -2138,12 +2290,47 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
         }
     }
 
-    const bool mu_admits_plane = !geometry.mu_valid || config_.plane_mu_hard_cutoff <= 0.0 ||
+    const bool plane_mu_within_cutoff =
+        !geometry.mu_valid || config_.plane_mu_hard_cutoff <= 0.0 ||
         min_mu <= config_.plane_mu_hard_cutoff;
-    if(mu_admits_plane)
+    const bool admits_plane = config_.supervision.enable_three_quantity_gate
+        ? (plane_mu_within_cutoff &&
+           classifySupervisionRegime(geometry, config_.supervision) ==
+               SupervisionRegime::DegradedHighTrust)
+        : plane_mu_within_cutoff;
+    if(admits_plane)
     {
-        const auto planes = extractLocalPlanes(*cloud_lidar, config_, gravity_down_lidar);
-        report.planes_extracted = static_cast<int>(planes.size());
+        const auto extracted_planes = extractLocalPlanes(*cloud_lidar, config_, gravity_down_lidar);
+        report.planes_extracted = static_cast<int>(extracted_planes.size());
+        std::vector<LocalPlaneObservation> admitted_planes;
+        admitted_planes.reserve(extracted_planes.size());
+        const bool use_subspace_mu =
+            config_.enable_plane_subspace_mu_gate &&
+            geometry.mu_valid &&
+            config_.plane_mu_hard_cutoff > 0.0;
+        for(const auto& obs : extracted_planes)
+        {
+            if(use_subspace_mu)
+            {
+                const Eigen::Vector3d n_obs_dir = obs.normal_lidar.normalized();
+                const Eigen::Vector3d n_imu =
+                    (geometry.imu_T_lidar.linear() * n_obs_dir).normalized();
+                Eigen::Matrix<double, 6, 1> d_t = Eigen::Matrix<double, 6, 1>::Zero();
+                d_t.head<3>() = n_imu;
+                const double mu_n_trans = computeDirectionalMu(geometry, d_t);
+                const double mu_n_rot = computeAttitudeSubspaceMinMu(geometry, n_imu);
+                double mu_plane = -1.0;
+                if(mu_n_trans >= 0.0 && mu_n_rot >= 0.0)
+                    mu_plane = std::min(mu_n_trans, mu_n_rot);
+                else
+                    mu_plane = std::max(mu_n_trans, mu_n_rot);
+                if(mu_plane >= 0.0 && mu_plane > config_.plane_mu_hard_cutoff)
+                    continue;
+            }
+            admitted_planes.push_back(obs);
+        }
+        const auto& planes = admitted_planes;
+        const double cosource_scale = std::max(1.0, config_.plane_cosource_sigma_scale);
 
         const double mu_scale = geometry.mu_valid
             ? std::min(4.0, std::sqrt(1.0 + min_mu / std::max(1e-6, config_.plane_mu_thresh)))
@@ -2211,7 +2398,7 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                 if(track_used[ti] != 0u)
                     continue;
                 const PlaneLandmarkTrack& tr = active_planes_[ti];
-                if((arc_len_m - tr.start_arc_len_m) > config_.plane_max_segment_arc_m)
+                if((arc_len_m - tr.start_arc_len_m) > effective_max_arc)
                     continue;
                 if(tr.is_floor_candidate != obs.is_floor_candidate)
                     continue;
@@ -2248,10 +2435,55 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
 
             if(best_idx >= 0)
             {
-                track_used[static_cast<std::size_t>(best_idx)] = 1u;
                 PlaneLandmarkTrack& tr = active_planes_[static_cast<std::size_t>(best_idx)];
+
+                // Evaluate pre-factor residual against anchor plane BEFORE mutating track state
+                const double base_sn = (config_.plane_normal_sigma_deg * kDeg2Rad) * mu_scale * floor_scale;
+                const double base_sd = config_.plane_dist_sigma_m * mu_scale * floor_scale;
+                bool have_norm_res = false;
+                double norm_res_val = 0.0;
+                if(!tr.pose_kf_ids.empty() && !tr.smart_obs.empty())
+                {
+                    const gtsam::Symbol a_sym('x', tr.pose_kf_ids.front());
+                    Eigen::Isometry3d w_T_a = Eigen::Isometry3d::Identity();
+                    if(getCurrentPose(a_sym, initial_estimates, optimized_estimates, w_T_a))
+                    {
+                        const Eigen::Isometry3d a_T_k = w_T_a.inverse() * world_T_lidar;
+                        const gtsam::Pose3 pose_a_k(gtsam::Rot3(a_T_k.linear()), gtsam::Point3(a_T_k.translation()));
+                        const gtsam::OrientedPlane3 pred_curr = tr.smart_obs.front().measured_plane.transform(pose_a_k);
+                        if(pred_curr.normal().unitVector().dot(n_obs_dir) < 0.5)
+                            continue;
+                        const gtsam::Vector3 err = pred_curr.errorVector(gtsam::OrientedPlane3(obs.abcd()));
+                        norm_res_val = std::sqrt(
+                            std::pow(err(0) / std::max(1e-4, base_sn), 2.0) +
+                            std::pow(err(1) / std::max(1e-4, base_sn), 2.0) +
+                            std::pow(err(2) / std::max(1e-4, base_sd), 2.0));
+                        if(config_.plane_max_obs_norm_res > 0.0)
+                        {
+                            const double raw_sn = std::max(1e-4, config_.plane_normal_sigma_deg * kDeg2Rad);
+                            const double raw_sd = std::max(1e-4, config_.plane_dist_sigma_m);
+                            const double raw_norm_res = std::sqrt(
+                                std::pow(err(0) / raw_sn, 2.0) +
+                                std::pow(err(1) / raw_sn, 2.0) +
+                                std::pow(err(2) / raw_sd, 2.0));
+                            if(!std::isfinite(raw_norm_res) || raw_norm_res > config_.plane_max_obs_norm_res)
+                            {
+                                continue;
+                            }
+                        }
+                        have_norm_res = true;
+                    }
+                }
+
+                track_used[static_cast<std::size_t>(best_idx)] = 1u;
                 tr.last_kf_id = kf_id;
                 tr.last_arc_len_m = arc_len_m;
+                if(have_norm_res)
+                {
+                    step_norm_residuals.push_back(norm_res_val);
+                    tr.norm_res_sum += norm_res_val;
+                    ++tr.norm_res_count;
+                }
 
                 double grav_inv_scale = 1.0;
                 if(have_meas_grav)
@@ -2289,40 +2521,16 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                     }
                 }
 
-                // Evaluate pre-factor residual against anchor plane using uninflated covariance
-                const double base_sn = (config_.plane_normal_sigma_deg * kDeg2Rad) * mu_scale * floor_scale;
-                const double base_sd = config_.plane_dist_sigma_m * mu_scale * floor_scale;
-                if(!tr.pose_kf_ids.empty() && !tr.smart_obs.empty())
-                {
-                    const gtsam::Symbol a_sym('x', tr.pose_kf_ids.front());
-                    Eigen::Isometry3d w_T_a = Eigen::Isometry3d::Identity();
-                    if(getCurrentPose(a_sym, initial_estimates, optimized_estimates, w_T_a))
-                    {
-                        const Eigen::Isometry3d a_T_k = w_T_a.inverse() * world_T_lidar;
-                        const gtsam::Pose3 pose_a_k(gtsam::Rot3(a_T_k.linear()), gtsam::Point3(a_T_k.translation()));
-                        const gtsam::OrientedPlane3 pred_curr = tr.smart_obs.front().measured_plane.transform(pose_a_k);
-                        if(pred_curr.normal().unitVector().dot(n_obs_dir) < 0.5)
-                            continue;
-                        const gtsam::Vector3 err = pred_curr.errorVector(gtsam::OrientedPlane3(obs.abcd()));
-                        const double norm_res = std::sqrt(
-                            std::pow(err(0) / std::max(1e-4, base_sn), 2.0) +
-                            std::pow(err(1) / std::max(1e-4, base_sn), 2.0) +
-                            std::pow(err(2) / std::max(1e-4, base_sd), 2.0));
-                        step_norm_residuals.push_back(norm_res);
-                        tr.norm_res_sum += norm_res;
-                        ++tr.norm_res_count;
-                    }
-                }
-
                 const Eigen::Matrix3d scaled_cov = scalePlaneTangentCovariance(
                     obs.cov_tangent_lidar,
                     obs.normal_lidar,
                     obs.centroid_lidar,
-                    mu_scale * floor_scale * grav_inv_scale * arb_scale,
-                    mu_scale * floor_scale);
+                    mu_scale * floor_scale * grav_inv_scale * arb_scale * cosource_scale,
+                    mu_scale * floor_scale * cosource_scale);
                 tr.smart_obs.push_back(SmartPlaneObs{
                     gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
                 tr.pose_kf_ids.push_back(kf_id);
+                tr.pose_arc_lens_m.push_back(arc_len_m);
 
                 const std::size_t min_obs = static_cast<std::size_t>(std::max(2, config_.plane_min_track_obs));
                 if(tr.smart_obs.size() >= min_obs)
@@ -2411,11 +2619,12 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                     obs.cov_tangent_lidar,
                     obs.normal_lidar,
                     obs.centroid_lidar,
-                    mu_scale * floor_scale * arb_scale,
-                    mu_scale * floor_scale);
+                    mu_scale * floor_scale * arb_scale * cosource_scale,
+                    mu_scale * floor_scale * cosource_scale);
                 tr.smart_obs.push_back(SmartPlaneObs{
                     gtsam::OrientedPlane3(obs.abcd()), scaled_cov, config_.plane_dcs_c});
                 tr.pose_kf_ids.push_back(kf_id);
+                tr.pose_arc_lens_m.push_back(arc_len_m);
                 active_planes_.push_back(std::move(tr));
             }
         }
@@ -2460,6 +2669,10 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                         reg_cfg.min_rank = config_.reg_min_rank;
                         reg_cfg.min_structural_gain = config_.reg_min_structural_gain;
                         reg_cfg.prune_redundant_gain_modes = config_.reg_prune_redundant_modes;
+                        reg_cfg.enable_consistency_gate = config_.reg_enable_consistency_gate;
+                        reg_cfg.consistency_chi2_scale = config_.reg_consistency_chi2_scale;
+                        reg_cfg.max_prior_rot_diff_deg = config_.reg_max_prior_rot_diff_deg;
+                        reg_cfg.max_prior_trans_diff_m = config_.reg_max_prior_trans_diff_m;
                         reg_cfg.safety_cauchy_c =
                             (std::isfinite(config_.plane_bridge_dcs_c) && config_.plane_bridge_dcs_c > 0.0)
                                 ? config_.plane_bridge_dcs_c
@@ -2522,64 +2735,77 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
 
                             if(best_reg.success && best_reg.rank > 0)
                             {
-                                if(reg_cfg.min_structural_gain > 0.0)
+                                if(reg_cfg.min_structural_gain > 0.0 || reg_cfg.enable_consistency_gate)
                                 {
-                                    const auto t_gain0 = std::chrono::steady_clock::now();
                                     const Matrix6 prior_rel_cov = estimateLocalRelativePosePriorCov(
                                         isam, graph, report.remove_factor_indices,
                                         initial_estimates, optimized_estimates,
                                         seg_a.anchor_kf_id, seg_b.anchor_kf_id,
                                         seed_cov, config_.reg_gain_window_pad_kfs);
-                                    const bool gain_ok = applyStructuralGainGate(best_reg, prior_rel_cov, reg_cfg);
-                                    const double gain_dt_ms = std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - t_gain0).count();
-
-                                    if(best_reg.reject_reason != "gain_eval_failed")
+                                    if(!applyBridgeConsistencyGate(
+                                           best_reg, seed_graph, prior_rel_cov, seed_odom, reg_cfg))
                                     {
-                                        reg_gain_min_sum_ += best_reg.gain_min;
-                                        reg_gain_weak_sum_ += best_reg.gain_weak_prior;
-                                        ++reg_gain_eval_cnt_;
-                                        report.last_reg_gain_min = best_reg.gain_min;
-                                        report.last_reg_gain_weak = best_reg.gain_weak_prior;
-                                        report.last_reg_gain_max = best_reg.gain_max;
-                                    }
-                                    if(const char* log_env = std::getenv("FASTLIO_M35_GAIN_LOG"))
-                                    {
-                                        if(log_env[0] == '1')
-                                        {
-                                            std::cerr << "[M35_GAIN] kf_a=" << seg_a.anchor_kf_id
-                                                      << " kf_b=" << seg_b.anchor_kf_id
-                                                      << " rank=" << best_reg.rank
-                                                      << " eff_rank=" << best_reg.effective_rank
-                                                      << " inliers=" << best_reg.inlier_pairs
-                                                      << " gain_min=" << best_reg.gain_min
-                                                      << " gain_weak=" << best_reg.gain_weak_prior
-                                                      << " gain_max=" << best_reg.gain_max
-                                                      << " shannon=" << best_reg.shannon_gain
-                                                      << " ok=" << (gain_ok ? 1 : 0)
-                                                      << " reason=" << best_reg.reject_reason
-                                                      << " dt_ms=" << gain_dt_ms << '\n';
-                                        }
-                                    }
-                                    if(!gain_ok)
-                                    {
-                                        if(best_reg.reject_reason == "low_rank")
-                                        {
-                                            ++report.reg_rejected_low_rank;
-                                            ++total_reg_rejected_low_rank_;
-                                        }
-                                        else
-                                        {
-                                            ++report.reg_rejected_low_gain;
-                                            ++total_reg_rejected_low_gain_;
-                                        }
+                                        ++report.reg_rejected_consistency;
+                                        ++total_reg_rejected_consistency_;
                                         continue;
+                                    }
+                                    if(reg_cfg.min_structural_gain > 0.0)
+                                    {
+                                        const auto t_gain0 = std::chrono::steady_clock::now();
+                                        const bool gain_ok = applyStructuralGainGate(best_reg, prior_rel_cov, reg_cfg);
+                                        const double gain_dt_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - t_gain0).count();
+
+                                        if(best_reg.reject_reason != "gain_eval_failed")
+                                        {
+                                            reg_gain_min_sum_ += best_reg.gain_min;
+                                            reg_gain_weak_sum_ += best_reg.gain_weak_prior;
+                                            ++reg_gain_eval_cnt_;
+                                            report.last_reg_gain_min = best_reg.gain_min;
+                                            report.last_reg_gain_weak = best_reg.gain_weak_prior;
+                                            report.last_reg_gain_max = best_reg.gain_max;
+                                        }
+                                        if(const char* log_env = std::getenv("FASTLIO_M35_GAIN_LOG"))
+                                        {
+                                            if(log_env[0] == '1')
+                                            {
+                                                std::cerr << "[M35_GAIN] kf_a=" << seg_a.anchor_kf_id
+                                                          << " kf_b=" << seg_b.anchor_kf_id
+                                                          << " rank=" << best_reg.rank
+                                                          << " eff_rank=" << best_reg.effective_rank
+                                                          << " inliers=" << best_reg.inlier_pairs
+                                                          << " gain_min=" << best_reg.gain_min
+                                                          << " gain_weak=" << best_reg.gain_weak_prior
+                                                          << " gain_max=" << best_reg.gain_max
+                                                          << " shannon=" << best_reg.shannon_gain
+                                                          << " ok=" << (gain_ok ? 1 : 0)
+                                                          << " reason=" << best_reg.reject_reason
+                                                          << " dt_ms=" << gain_dt_ms << '\n';
+                                            }
+                                        }
+                                        if(!gain_ok)
+                                        {
+                                            if(best_reg.reject_reason == "low_rank")
+                                            {
+                                                ++report.reg_rejected_low_rank;
+                                                ++total_reg_rejected_low_rank_;
+                                            }
+                                            else
+                                            {
+                                                ++report.reg_rejected_low_gain;
+                                                ++total_reg_rejected_low_gain_;
+                                            }
+                                            continue;
+                                        }
                                     }
                                 }
 
+                                const double br_scale = std::max(1.0, config_.bridge_cosource_sigma_scale);
+                                const Eigen::VectorXd scaled_precisions =
+                                    best_reg.precisions_r / (br_scale * br_scale);
                                 graph.add(PlaneRegistrationFactor(
                                     xa_sym, xb_sym,
-                                    best_reg.T_AB, best_reg.W_r, best_reg.precisions_r,
+                                    best_reg.T_AB, best_reg.W_r, scaled_precisions,
                                     reg_cfg.safety_cauchy_c));
                                 ++report.reg_accepted;
                                 ++report.plane_bridges_added;

@@ -79,4 +79,9 @@ private:
     int weak_ = 0;
     int strong_ = 0;
 };
+
+inline bool canCommitMapAndKeyframe(bool ieskf_committed, bool map_write_blocked, bool nis_quarantine_active)
+{
+    return ieskf_committed && !map_write_blocked && !nis_quarantine_active;
+}
 } // namespace map_protection

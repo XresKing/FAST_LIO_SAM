@@ -2,8 +2,89 @@
 """Export frontend and final-batch PGO LiDAR poses from one FAST-LIO run."""
 
 import argparse
+import bisect
 import csv
+import math
 from pathlib import Path
+
+
+def _quat_to_rot(qx, qy, qz, qw):
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n < 1e-12:
+        return ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    x, y, z, w = qx / n, qy / n, qz / n, qw / n
+    return (
+        (1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)),
+        (2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)),
+        (2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)),
+    )
+
+
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _compose_pose(map_from_odom, odom_pose):
+    mx, my, mz, mqx, mqy, mqz, mqw = map_from_odom
+    ox, oy, oz, oqx, oqy, oqz, oqw = odom_pose
+    rm = _quat_to_rot(mqx, mqy, mqz, mqw)
+    tx = rm[0][0] * ox + rm[0][1] * oy + rm[0][2] * oz + mx
+    ty = rm[1][0] * ox + rm[1][1] * oy + rm[1][2] * oz + my
+    tz = rm[2][0] * ox + rm[2][1] * oy + rm[2][2] * oz + mz
+    qx, qy, qz, qw = _quat_mul((mqx, mqy, mqz, mqw), (oqx, oqy, oqz, oqw))
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n > 1e-12:
+        qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
+    return (tx, ty, tz, qx, qy, qz, qw)
+
+
+def _export_online_tum(run_dir, frontend, output_path):
+    batches_path = run_dir / "optimization_batches.csv"
+    if not batches_path.is_file():
+        return False
+    batches = []
+    for row in iter_csv(batches_path):
+        try:
+            t_b = float(row["latest_t"])
+            pose = tuple(
+                float(row[f"map_T_odom_{f}"])
+                for f in ("x", "y", "z", "qx", "qy", "qz", "qw")
+            )
+            batches.append((t_b, int(row["batch"]), pose))
+        except (KeyError, ValueError):
+            continue
+    if not batches:
+        return False
+    # Earliest batch recorded for each latest_t captures the causal online pose
+    # right when that keyframe was incorporated into the graph.
+    batches.sort(key=lambda item: (item[0], item[1]))
+    batch_ts = [item[0] for item in batches]
+    identity = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    with output_path.open("w") as stream:
+        for row in frontend:
+            t_kf = float(row["t"])
+            odom_pose = tuple(
+                float(row[f"odom_lidar_{f}"])
+                for f in ("x", "y", "z", "qx", "qy", "qz", "qw")
+            )
+            lo = bisect.bisect_left(batch_ts, t_kf - 1e-6)
+            if lo < len(batches) and abs(batch_ts[lo] - t_kf) <= 1e-6:
+                m_pose = batches[lo][2]
+            elif lo > 0:
+                m_pose = batches[lo - 1][2]
+            else:
+                m_pose = identity
+            tx, ty, tz, qx, qy, qz, qw = _compose_pose(m_pose, odom_pose)
+            vals = (t_kf, tx, ty, tz, qx, qy, qz, qw)
+            stream.write(" ".join(f"{v:.12f}" for v in vals) + "\n")
+    return True
 
 
 def iter_csv(path):
@@ -74,6 +155,7 @@ def export_run(run_dir, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     write_tum(output_dir / "fastlio_frontend_lidar.tum", frontend, "odom_lidar_")
     write_tum(output_dir / "pgo_final_lidar.tum", backend, "map_lidar_")
+    _export_online_tum(run_dir, frontend, output_dir / "pgo_online_lidar.tum")
     return final_batch, len(frontend)
 
 

@@ -1,4 +1,4 @@
-# fast_lio (FAST_LIO_SAM v0.5.8)
+# fast_lio (FAST_LIO_SAM v0.6.18)
 
 本目录为 **FAST_LIO_SAM** 的核心 ROS 1 功能包（包名 `fast_lio`）。
 
