@@ -51,6 +51,7 @@
 #include "pose_graph.hpp"
 #include "preprocess.h"
 #include "relative_odom_propagator.hpp"
+#include "spatial_corr_info.hpp"
 #include "use-ikfom.hpp"
 #include "frontend_map_backend.hpp"
 #include "voxel_plane_map.hpp"
@@ -554,6 +555,8 @@ private:
     pgo::IntervalCovariance interval_covariance_;
     pgo::IntervalCovariance in_flight_interval_covariance_;
     pgo::RelativeOdomPropagator rel_odom_propagator_;
+    pgo::SpatialCorrInfoEstimator spatial_corr_estimator_;
+    std::vector<pgo::SpatialPointMatch> spatial_matches_scratch_;
     std::vector<std::uint32_t> patch_key_scratch_;
     std::uint64_t input_lidar_scans_ = 0;
     std::uint64_t processed_scans_ = 0;

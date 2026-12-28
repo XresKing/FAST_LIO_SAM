@@ -96,6 +96,7 @@ add_library(fast_lio_pgo_core STATIC
   src/dynamic_keyframe.cpp
   src/inertial_takeover.cpp
   src/relative_odom_propagator.cpp
+  src/spatial_corr_info.cpp
   src/pose_graph.cpp
 )
 add_dependencies(fast_lio_pgo_core ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
@@ -314,6 +315,16 @@ if(CATKIN_ENABLE_TESTING)
       target_link_libraries(test_v070_correlated_odom_propagation gtest_main)
     elseif(TARGET GTest::Main)
       target_link_libraries(test_v070_correlated_odom_propagation GTest::Main)
+    endif()
+  endif()
+  catkin_add_gtest(test_v071_spatial_corr_info test/test_v071_spatial_corr_info.cpp)
+  if(TARGET test_v071_spatial_corr_info)
+    add_dependencies(test_v071_spatial_corr_info ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+    target_link_libraries(test_v071_spatial_corr_info fast_lio_pgo_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
+    if(TARGET gtest_main)
+      target_link_libraries(test_v071_spatial_corr_info gtest_main)
+    elseif(TARGET GTest::Main)
+      target_link_libraries(test_v071_spatial_corr_info GTest::Main)
     endif()
   endif()
 endif()

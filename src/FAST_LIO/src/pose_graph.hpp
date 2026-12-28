@@ -17,6 +17,7 @@
 #include "inertial_takeover.hpp"
 #include "pgo_measurements.hpp"
 #include "scan_context.hpp"
+#include "spatial_corr_info.hpp"
 #include "structural_priors.hpp"
 
 #include <condition_variable>
@@ -245,6 +246,8 @@ struct PgoConfig {
     double loop_cosource_sigma_scale = 1.0;
     double loop_fitness_var_divisor = 1.0;
     bool loop_use_macro_patch_divisor = false;
+    bool loop_use_equal_solid_angle_patch = true;
+    pgo::SpatialCorrInfoConfig spatial_info;
     bool loop_enable_consistency_gate = false;
     double loop_max_chi2 = 25.0;
     double loop_min_norm_eig_ratio = 0.0;

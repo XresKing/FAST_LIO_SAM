@@ -1728,6 +1728,37 @@ MODE_OVERRIDES = {
             "use_correlated_chain_cov": False,
         },
     },
+    # v0.7.1 M4: spatially correlated directional measurement info (C0-C4)
+    "v071_c0": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
+                "spatial_info_mode": "c0_independent", "loop_use_equal_solid_angle_patch": False},
+    },
+    "v071_c1": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
+                "spatial_info_mode": "c1_fixed_angle", "loop_use_equal_solid_angle_patch": False},
+    },
+    "v071_c2": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
+                "spatial_info_mode": "c2_equal_solid_angle", "loop_use_equal_solid_angle_patch": True},
+    },
+    "v071_c3": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
+                "spatial_info_mode": "c3_woodbury", "loop_use_equal_solid_angle_patch": True},
+    },
+    "v071_c4": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
+                "spatial_info_mode": "c4_woodbury_cross", "loop_use_equal_solid_angle_patch": True},
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -3466,6 +3497,38 @@ def build_jobs(part):
         ):
             jobs.append((seq, "v070_m15_det", 1))
             jobs.append((seq, "v070_m15_indep", 1))
+    elif part == "v071_m4_ablation":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "Tunneling_tunnel4_gamma",
+        ):
+            for m in ("v071_c0", "v071_c1", "v071_c2", "v071_c3", "v071_c4"):
+                jobs.append((seq, m, 1))
+        for m in ("v071_c1", "v071_c4"):
+            jobs.append(("Shield_tunnel6_gamma", m, 1))
+    elif part == "v071_m4_c3c4_recheck":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "Tunneling_tunnel4_gamma",
+        ):
+            jobs.append((seq, "v071_c3", 1))
+            jobs.append((seq, "v071_c4", 1))
+        jobs.append(("Shield_tunnel6_gamma", "v071_c4", 1))
+    elif part == "v071_m4_density":
+        # Reuse pfn=3 from v071_m4_ablation; sweep pfn in {1, 2, 6}
+        for seq in ("exp01_construction_ground_level", "exp07_long_corridor"):
+            for pfn in (1, 2, 6):
+                for mname in ("v071_c0", "v071_c1", "v071_c4"):
+                    mode_key = f"{mname}_pfn{pfn}"
+                    if mode_key not in MODE_OVERRIDES:
+                        base = dict(MODE_OVERRIDES[mname])
+                        base["top_overrides"] = {"point_filter_num": pfn}
+                        MODE_OVERRIDES[mode_key] = base
+                    jobs.append((seq, mode_key, 1))
     return jobs
 
 
@@ -3480,7 +3543,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density",
         ],
         required=True,
     )

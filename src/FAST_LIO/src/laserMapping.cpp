@@ -597,6 +597,19 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.loop_fitness_var_divisor, 1.0);
     nh_.param<bool>("pgo_backend/loop_use_macro_patch_divisor",
                     pgo_config_.loop_use_macro_patch_divisor, false);
+    nh_.param<bool>("pgo_backend/loop_use_equal_solid_angle_patch",
+                    pgo_config_.loop_use_equal_solid_angle_patch, true);
+    {
+        std::string spatial_mode_str = "c2_equal_solid_angle";
+        nh_.param<std::string>("pgo_backend/spatial_info_mode", spatial_mode_str, spatial_mode_str);
+        pgo_config_.spatial_info.mode = pgo::parseSpatialInfoModelMode(spatial_mode_str);
+    }
+    nh_.param<double>("pgo_backend/spatial_info_tau_d_m",
+                      pgo_config_.spatial_info.tau_d_m, 0.025);
+    nh_.param<double>("pgo_backend/spatial_info_sigma_n_rad",
+                      pgo_config_.spatial_info.sigma_n_rad, 0.025);
+    nh_.param<double>("pgo_backend/spatial_info_map_reuse_gain",
+                      pgo_config_.spatial_info.map_reuse_gain, 0.5);
     nh_.param<bool>("pgo_backend/loop_enable_consistency_gate",
                     pgo_config_.loop_enable_consistency_gate, false);
     nh_.param<double>("pgo_backend/loop_max_chi2",
@@ -1927,39 +1940,87 @@ void LaserMapper::finalizeGeometryAnalysis()
             if(pgo_config_.enabled && pgo_config_.odom_covariance.enabled &&
                rel_odom_propagator_.isInitialized())
             {
-                patch_key_scratch_.clear();
-                patch_key_scratch_.reserve(static_cast<std::size_t>(eff_num));
-                const int az_bins = pgo_config_.odom_covariance.patch_azimuth_bins;
-                const int el_bins = pgo_config_.odom_covariance.patch_elevation_bins;
-                const double r_base = pgo_config_.odom_covariance.patch_range_base_m;
-                for(int i = 0; i < eff_num; ++i)
+                pgo::SpatialCorrInfoConfig scfg = pgo_config_.spatial_info;
+                scfg.patch_azimuth_bins = pgo_config_.odom_covariance.patch_azimuth_bins;
+                scfg.patch_elevation_bins = pgo_config_.odom_covariance.patch_elevation_bins;
+                scfg.patch_range_base_m = pgo_config_.odom_covariance.patch_range_base_m;
+                scfg.min_point_rms_m = pgo_config_.odom_covariance.min_point_rms_m;
+
+                pgo::Matrix6 I_lidar_world = pgo::Matrix6::Zero();
+                if(scfg.mode == pgo::SpatialInfoModelMode::C1_FixedAnglePatch)
                 {
-                    const auto& pt = laserCloudOri_->points[i];
-                    if(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z))
+                    patch_key_scratch_.clear();
+                    patch_key_scratch_.reserve(static_cast<std::size_t>(eff_num));
+                    for(int i = 0; i < eff_num; ++i)
                     {
-                        patch_key_scratch_.push_back(
-                            pgo::RelativeOdomPropagator::sphericalPatchKey(
-                                pt.x, pt.y, pt.z, az_bins, el_bins, r_base));
+                        const auto& pt = laserCloudOri_->points[i];
+                        if(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z))
+                        {
+                            patch_key_scratch_.push_back(
+                                pgo::RelativeOdomPropagator::sphericalPatchKey(
+                                    pt.x, pt.y, pt.z,
+                                    scfg.patch_azimuth_bins, scfg.patch_elevation_bins,
+                                    scfg.patch_range_base_m));
+                        }
                     }
+                    int occupied_patches = 1;
+                    if(!patch_key_scratch_.empty())
+                    {
+                        std::sort(patch_key_scratch_.begin(), patch_key_scratch_.end());
+                        occupied_patches = static_cast<int>(
+                            std::unique(patch_key_scratch_.begin(), patch_key_scratch_.end()) -
+                            patch_key_scratch_.begin());
+                    }
+                    pending_geo_stats_.occupied_patches = occupied_patches;
+                    I_lidar_world =
+                        pgo::RelativeOdomPropagator::computeEmpiricalBayesFisherWorld(
+                            G_pose,
+                            R_wi,
+                            eff_num,
+                            occupied_patches,
+                            pending_geo_stats_.weighted_res_sq_sum,
+                            pending_geo_stats_.geom_weight_sum,
+                            scfg.min_point_rms_m);
                 }
-                int occupied_patches = 1;
-                if(!patch_key_scratch_.empty())
+                else
                 {
-                    std::sort(patch_key_scratch_.begin(), patch_key_scratch_.end());
-                    occupied_patches = static_cast<int>(
-                        std::unique(patch_key_scratch_.begin(), patch_key_scratch_.end()) -
-                        patch_key_scratch_.begin());
-                }
-                pending_geo_stats_.occupied_patches = occupied_patches;
-                const pgo::Matrix6 I_lidar_world =
-                    pgo::RelativeOdomPropagator::computeEmpiricalBayesFisherWorld(
-                        G_pose,
-                        R_wi,
+                    // M4 (v0.7.1): Read-only side branch pairing laserCloudOri_ (p_body) with
+                    // corr_normvect_ (world normal n_w & residual pd2). Zero edits to IESKF!
+                    const Eigen::Vector3d t_wi = pending_geo_stats_.pos;
+                    const Eigen::Matrix3d R_il = pending_geo_stats_.offset_R_L_I;
+                    const Eigen::Vector3d t_il = pending_geo_stats_.offset_T_L_I;
+                    const int max_m = std::min(
                         eff_num,
-                        occupied_patches,
+                        static_cast<int>(std::min(laserCloudOri_->size(), corr_normvect_->size())));
+                    spatial_matches_scratch_.clear();
+                    spatial_matches_scratch_.reserve(static_cast<std::size_t>(std::max(0, max_m)));
+                    for(int i = 0; i < max_m; ++i)
+                    {
+                        const auto& pt_b = laserCloudOri_->points[i];
+                        const auto& nm_w = corr_normvect_->points[i];
+                        if(!std::isfinite(pt_b.x) || !std::isfinite(pt_b.y) || !std::isfinite(pt_b.z) ||
+                           !std::isfinite(nm_w.x) || !std::isfinite(nm_w.y) || !std::isfinite(nm_w.z))
+                            continue;
+                        pgo::SpatialPointMatch sp;
+                        const Eigen::Vector3d p_body(pt_b.x, pt_b.y, pt_b.z);
+                        sp.r_world = R_wi * (R_il * p_body + t_il);
+                        sp.p_world = sp.r_world + t_wi;
+                        sp.n_world = Eigen::Vector3d(nm_w.x, nm_w.y, nm_w.z);
+                        sp.residual_m = std::isfinite(nm_w.intensity) ? std::abs(nm_w.intensity) : 0.0;
+                        sp.weight = match_is_weighted_ ? corr_match_weight_[i] : 1.0;
+                        spatial_matches_scratch_.push_back(sp);
+                    }
+                    const pgo::SpatialCorrInfoResult sc_res = spatial_corr_estimator_.evaluate(
+                        spatial_matches_scratch_,
+                        scfg,
+                        frontend_frame_id_,
+                        R_wi,
+                        &G_pose,
                         pending_geo_stats_.weighted_res_sq_sum,
-                        pending_geo_stats_.geom_weight_sum,
-                        pgo_config_.odom_covariance.min_point_rms_m);
+                        pending_geo_stats_.geom_weight_sum);
+                    pending_geo_stats_.occupied_patches = std::max(1, sc_res.occupied_patches);
+                    I_lidar_world = sc_res.I_world;
+                }
                 rel_odom_propagator_.updateLidarFisher(I_lidar_world);
             }
         }
@@ -2567,6 +2628,7 @@ void LaserMapper::applyPendingBackendReset()
     interval_covariance_ = pgo::IntervalCovariance();
     in_flight_interval_covariance_ = pgo::IntervalCovariance();
     dynamic_keyframe_gate_.reset();
+    spatial_corr_estimator_.reset();
     last_keyframe_stamp_ = cmd.stamp;
     last_keyframe_odom_pose_lidar_ = odom_T_map * cmd.map_T_lidar;
     const Eigen::Matrix3d R_wi_rst = state_point_.rot.toRotationMatrix();

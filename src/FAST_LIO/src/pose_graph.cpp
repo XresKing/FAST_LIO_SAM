@@ -11,6 +11,7 @@ This file implements loop detection and pose graph optimization.
 #include "common_lib.h"
 #include "degenerate_aware_module.hpp"
 #include "relative_odom_propagator.hpp"
+#include "spatial_corr_info.hpp"
 #include "ros/console.h"
 
 #include <Eigen/Dense>
@@ -3030,9 +3031,12 @@ bool PgoBackend::verifyLoopInFrames(
                     {
                         ++inlier_count;
                         squared_error_sum += nn_sq;
-                        // N01 fix: use authoritative single-source-of-truth bit index (was mis-decoding 8-bit fields as 16-bit).
-                        const int bit = pgo::RelativeOdomPropagator::sphericalPatchBitIndex(
-                            p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins);
+                        // N01/M4: single-source-of-truth spherical patch bit index (optional equal-solid-angle C2).
+                        const int bit = config_.loop_use_equal_solid_angle_patch
+                            ? pgo::equalSolidAnglePatchBitIndex(
+                                  p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins)
+                            : pgo::RelativeOdomPropagator::sphericalPatchBitIndex(
+                                  p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins);
                         if(bit >= 0 && bit < 64)
                             patch_mask |= (1ULL << static_cast<std::uint32_t>(bit));
                     }
@@ -3057,8 +3061,12 @@ bool PgoBackend::verifyLoopInFrames(
                         {
                             ++inlier_count;
                             squared_error_sum += nn_sq;
-                            local_keys.push_back(pgo::RelativeOdomPropagator::sphericalPatchKey(
-                                p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins, r_base));
+                            local_keys.push_back(
+                                config_.loop_use_equal_solid_angle_patch
+                                    ? pgo::equalSolidAnglePatchKey(
+                                          p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins, r_base)
+                                    : pgo::RelativeOdomPropagator::sphericalPatchKey(
+                                          p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins, r_base));
                         }
                     }
                     #pragma omp critical
