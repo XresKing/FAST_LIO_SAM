@@ -73,9 +73,15 @@ void RelativeOdomPropagator::clear()
     lidar_updates_ = 0;
     effective_start_pose_lidar_ = Eigen::Isometry3d::Identity();
     anchor_pose_lidar_ = Eigen::Isometry3d::Identity();
+    anchor_R_wi_ = Eigen::Matrix3d::Identity();
+    anchor_P_vb_.setZero();
     has_prefix_cov_ = false;
     prefix_cov_lidar_.setZero();
+    prefix_summary_ = CorrelatedOdomSummary();
     sigma_15_.setZero();
+    sigma_21_.setZero();
+    M_vb_15_.setZero();
+    Q_int_15_.setZero();
 }
 
 void RelativeOdomPropagator::resetAtKeyframe(double stamp,
@@ -101,13 +107,103 @@ void RelativeOdomPropagator::resetAtKeyframe(double stamp,
     anchor_stamp_ = stamp;
     effective_start_pose_lidar_ = anchor_pose_lidar;
     anchor_pose_lidar_ = anchor_pose_lidar;
+    anchor_R_wi_ = anchor_pose_lidar.linear();
     sigma_15_.setZero();
     bool fallback_hit = false;
     bool cap_hit = false;
-    sigma_15_.bottomRightCorner<9, 9>() =
-        sanitizeAndCapVbPrior(P_vb_world, cap, &fallback_hit, &cap_hit);
+    const Matrix9 safe_vb = sanitizeAndCapVbPrior(P_vb_world, cap, &fallback_hit, &cap_hit);
     if(fallback_hit) ++prior_fallback_hits_;
     if(cap_hit) ++prior_cap_hits_;
+    anchor_P_vb_ = safe_vb;
+    sigma_15_.bottomRightCorner<9, 9>() = safe_vb;
+    sigma_21_.setZero();
+    sigma_21_.block<9, 9>(6, 6) = safe_vb;
+    M_vb_15_.setZero();
+    M_vb_15_.bottomRows<9>().setIdentity();
+    Q_int_15_.setZero();
+}
+
+void RelativeOdomPropagator::resetAtKeyframeFull(double stamp,
+                                                 const Eigen::Isometry3d& anchor_pose_lidar,
+                                                 const Eigen::Matrix3d& R_wi_anchor,
+                                                 const Matrix15& P_15_world)
+{
+    resetAtKeyframeFull(stamp, anchor_pose_lidar, R_wi_anchor, P_15_world, PriorCapConfig{});
+}
+
+void RelativeOdomPropagator::resetAtKeyframeFull(double stamp,
+                                                 const Eigen::Isometry3d& anchor_pose_lidar,
+                                                 const Eigen::Matrix3d& R_wi_anchor,
+                                                 const Matrix15& P_15_world,
+                                                 const PriorCapConfig& cap)
+{
+    clear();
+    if(!std::isfinite(stamp) || !isRotation(anchor_pose_lidar.linear()) ||
+       !anchor_pose_lidar.translation().allFinite() || !isRotation(R_wi_anchor))
+    {
+        return;
+    }
+
+    initialized_ = true;
+    anchor_stamp_ = stamp;
+    effective_start_pose_lidar_ = anchor_pose_lidar;
+    anchor_pose_lidar_ = anchor_pose_lidar;
+    anchor_R_wi_ = R_wi_anchor;
+
+    bool fallback_hit = false;
+    bool cap_hit = false;
+    const Matrix9 safe_vb =
+        sanitizeAndCapVbPrior(P_15_world.bottomRightCorner<9, 9>(), cap, &fallback_hit, &cap_hit);
+    if(fallback_hit) ++prior_fallback_hits_;
+    if(cap_hit) ++prior_cap_hits_;
+    anchor_P_vb_ = safe_vb;
+
+    sigma_15_.setZero();
+    sigma_15_.bottomRightCorner<9, 9>() = safe_vb;
+    M_vb_15_.setZero();
+    M_vb_15_.bottomRows<9>().setIdentity();
+    Q_int_15_.setZero();
+
+    // 21-DoF stochastic clone: delta_xi_a == delta_xi_k (preserves P_{pose, vb} cross-correlations).
+    sigma_21_.setZero();
+    if(P_15_world.allFinite() && !fallback_hit)
+    {
+        Matrix15 sym = 0.5 * (P_15_world + P_15_world.transpose());
+        Eigen::SelfAdjointEigenSolver<Matrix15> es(sym);
+        if(es.info() == Eigen::Success && es.eigenvalues().allFinite())
+        {
+            Matrix15 psd = es.eigenvectors() * es.eigenvalues().cwiseMax(0.0).asDiagonal() *
+                           es.eigenvectors().transpose();
+            // Correlation-preserving congruence cap on [v(6..8), bg(9..11), ba(12..14)].
+            Eigen::Matrix<double, 15, 1> scale = Eigen::Matrix<double, 15, 1>::Ones();
+            const double caps[9] = {
+                std::max(1e-6, cap.max_vel_sigma_mps * cap.max_vel_sigma_mps),
+                std::max(1e-6, cap.max_vel_sigma_mps * cap.max_vel_sigma_mps),
+                std::max(1e-6, cap.max_vel_sigma_mps * cap.max_vel_sigma_mps),
+                std::max(1e-8, cap.max_bg_sigma_rps * cap.max_bg_sigma_rps),
+                std::max(1e-8, cap.max_bg_sigma_rps * cap.max_bg_sigma_rps),
+                std::max(1e-8, cap.max_bg_sigma_rps * cap.max_bg_sigma_rps),
+                std::max(1e-6, cap.max_ba_sigma_mps2 * cap.max_ba_sigma_mps2),
+                std::max(1e-6, cap.max_ba_sigma_mps2 * cap.max_ba_sigma_mps2),
+                std::max(1e-6, cap.max_ba_sigma_mps2 * cap.max_ba_sigma_mps2),
+            };
+            for(int i = 0; i < 9; ++i)
+            {
+                const double d = psd(6 + i, 6 + i);
+                if(d > caps[i] && d > 0.0)
+                    scale(6 + i) = std::sqrt(caps[i] / d);
+            }
+            psd = (scale.asDiagonal() * psd * scale.asDiagonal()).eval();
+            psd = (0.5 * (psd + psd.transpose())).eval();
+
+            sigma_21_.topLeftCorner<15, 15>() = psd;
+            sigma_21_.block<15, 6>(0, 15) = psd.leftCols<6>();
+            sigma_21_.block<6, 15>(15, 0) = psd.topRows<6>();
+            sigma_21_.block<6, 6>(15, 15) = psd.topLeftCorner<6, 6>();
+            return;
+        }
+    }
+    sigma_21_.block<9, 9>(6, 6) = safe_vb;
 }
 
 void RelativeOdomPropagator::propagateImuStep(double dt,
@@ -156,12 +252,26 @@ void RelativeOdomPropagator::propagateImuStep(double dt,
     q_diag.segment<3>(6) = cov_bg.cwiseMax(0.0);
     q_diag.segment<3>(9) = cov_ba.cwiseMax(0.0);
 
-    Matrix15 next =
-        F * sigma_15_ * F.transpose() + G * q_diag.asDiagonal() * G.transpose();
+    const Matrix15 Q_imu = G * q_diag.asDiagonal() * G.transpose();
+    Matrix15 next = F * sigma_15_ * F.transpose() + Q_imu;
     next = (0.5 * (next + next.transpose())).eval();
     if(next.allFinite())
     {
         sigma_15_ = next;
+        // M1.5 strictly PSD segment-internal recursion: M_vb = F*M_vb, Q_int = F*Q_int*F^T + Q_imu.
+        M_vb_15_ = (F * M_vb_15_).eval();
+        Matrix15 q_next = F * Q_int_15_ * F.transpose() + Q_imu;
+        Q_int_15_ = (0.5 * (q_next + q_next.transpose())).eval();
+        // M1.5 21-DoF stochastic cloning evolution: F_21 = blkdiag(F_15, I_6).
+        Matrix21 next21 = sigma_21_;
+        next21.topLeftCorner<15, 15>() = F * sigma_21_.topLeftCorner<15, 15>() * F.transpose() + Q_imu;
+        next21.block<15, 6>(0, 15) = F * sigma_21_.block<15, 6>(0, 15);
+        next21.block<6, 15>(15, 0) = next21.block<15, 6>(0, 15).transpose();
+        next21 = (0.5 * (next21 + next21.transpose())).eval();
+        if(next21.allFinite())
+        {
+            sigma_21_ = next21;
+        }
         accumulated_dt_ += dt;
         ++imu_steps_;
     }
@@ -369,12 +479,41 @@ void RelativeOdomPropagator::updateLidarFisher(const Matrix6& I_lidar_world)
     }
 
     const Matrix15 I_KH = Matrix15::Identity() - K * H;
-    Matrix15 post =
-        I_KH * sigma_15_ * I_KH.transpose() + K * R_meas * K.transpose();
+    const Matrix15 KRK = K * R_meas * K.transpose();
+    Matrix15 post = I_KH * sigma_15_ * I_KH.transpose() + KRK;
     post = (0.5 * (post + post.transpose())).eval();
     if(post.allFinite())
     {
         sigma_15_ = post;
+        // Exact closed-form segment-internal update using identical K and I-KH (strictly PSD!).
+        M_vb_15_ = (I_KH * M_vb_15_).eval();
+        Matrix15 q_post = I_KH * Q_int_15_ * I_KH.transpose() + KRK;
+        Q_int_15_ = (0.5 * (q_post + q_post.transpose())).eval();
+
+        // Update 21-DoF cloned covariance consistently with H_21 = [H, 0_{d x 6}].
+        Eigen::Matrix<double, Eigen::Dynamic, 21> H21 =
+            Eigen::Matrix<double, Eigen::Dynamic, 21>::Zero(d, 21);
+        H21.leftCols<15>() = H;
+        Eigen::MatrixXd S21 = H21 * sigma_21_ * H21.transpose() + R_meas;
+        S21 = (0.5 * (S21 + S21.transpose())).eval();
+        Eigen::LDLT<Eigen::MatrixXd> ldlt21(S21);
+        if(ldlt21.info() == Eigen::Success)
+        {
+            const Eigen::Matrix<double, 21, Eigen::Dynamic> P21Ht = sigma_21_ * H21.transpose();
+            const Eigen::Matrix<double, 21, Eigen::Dynamic> K21 =
+                ldlt21.solve(P21Ht.transpose()).transpose();
+            if(K21.allFinite())
+            {
+                const Matrix21 I_KH21 = Matrix21::Identity() - K21 * H21;
+                Matrix21 post21 = I_KH21 * sigma_21_ * I_KH21.transpose() +
+                                  K21 * R_meas * K21.transpose();
+                post21 = (0.5 * (post21 + post21.transpose())).eval();
+                if(post21.allFinite())
+                {
+                    sigma_21_ = post21;
+                }
+            }
+        }
         ++lidar_updates_;
     }
 }
@@ -414,6 +553,89 @@ void RelativeOdomPropagator::prependDroppedInterval(
     effective_start_pose_lidar_ = older_start_pose_lidar;
 }
 
+void RelativeOdomPropagator::prependDroppedIntervalCorrelated(
+    const CorrelatedOdomSummary& older_summary)
+{
+    if(!initialized_ || !older_summary.valid)
+    {
+        return;
+    }
+    if(prefix_summary_.valid)
+    {
+        const Eigen::Isometry3d delta_older_to_prefix_end =
+            older_summary.end_pose_lidar.inverse() * prefix_summary_.end_pose_lidar;
+        prefix_summary_ = composeCorrelatedSummaries(
+            delta_older_to_prefix_end, older_summary, prefix_summary_);
+    }
+    else
+    {
+        prefix_summary_ = older_summary;
+    }
+    prependDroppedInterval(
+        older_summary.cov_lidar,
+        older_summary.start_pose_lidar,
+        older_summary.end_pose_lidar);
+}
+
+bool RelativeOdomPropagator::terminalCorrelatedSummary(
+    const Eigen::Matrix3d& R_wi_end,
+    const Eigen::Isometry3d& imu_T_lidar,
+    const Eigen::Isometry3d& current_pose_lidar,
+    CorrelatedOdomSummary& out_summary) const
+{
+    out_summary = CorrelatedOdomSummary();
+    if(!initialized_ || !isRotation(R_wi_end) ||
+       !isRotation(imu_T_lidar.linear()) || !imu_T_lidar.translation().allFinite() ||
+       !isRotation(current_pose_lidar.linear()) ||
+       !current_pose_lidar.translation().allFinite())
+    {
+        return false;
+    }
+
+    Matrix6 world_to_imu = Matrix6::Zero();
+    world_to_imu.topLeftCorner<3, 3>() = R_wi_end.transpose();
+    world_to_imu.bottomRightCorner<3, 3>() = R_wi_end.transpose();
+    const Matrix6 J_end = imuToLidarJacobian(imu_T_lidar) * world_to_imu;
+
+    // Build segment-local summary from strictly PSD recursion (zero prior double-counting).
+    CorrelatedOdomSummary seg;
+    seg.valid = true;
+    seg.start_pose_lidar = anchor_pose_lidar_;
+    seg.end_pose_lidar = current_pose_lidar;
+    seg.J_xi_vb = J_end * M_vb_15_.topRows<6>();
+    seg.Phi_vb = M_vb_15_.bottomRows<9>();
+
+    Matrix15 T_end = Matrix15::Identity();
+    T_end.topLeftCorner<6, 6>() = J_end;
+    seg.Q_int_lidar_15 = T_end * Q_int_15_ * T_end.transpose();
+    seg.Q_int_lidar_15 = (0.5 * (seg.Q_int_lidar_15 + seg.Q_int_lidar_15.transpose())).eval();
+    seg.P_vb_anchor = anchor_P_vb_;
+    seg.cov_lidar = seg.J_xi_vb * seg.P_vb_anchor * seg.J_xi_vb.transpose() +
+                    seg.Q_int_lidar_15.topLeftCorner<6, 6>();
+    seg.cov_lidar = (0.5 * (seg.cov_lidar + seg.cov_lidar.transpose())).eval();
+
+    if(!seg.cov_lidar.allFinite() || !seg.Q_int_lidar_15.allFinite() ||
+       !seg.J_xi_vb.allFinite() || !seg.Phi_vb.allFinite())
+    {
+        return false;
+    }
+
+    if(prefix_summary_.valid)
+    {
+        const Eigen::Isometry3d delta_anchor_to_curr =
+            anchor_pose_lidar_.inverse() * current_pose_lidar;
+        const CorrelatedOdomSummary composed =
+            composeCorrelatedSummaries(delta_anchor_to_curr, prefix_summary_, seg);
+        if(composed.valid)
+        {
+            out_summary = composed;
+            return true;
+        }
+    }
+    out_summary = seg;
+    return true;
+}
+
 bool RelativeOdomPropagator::terminalLidarRightCovariance(
     const Eigen::Matrix3d& R_wi_end,
     const Eigen::Isometry3d& imu_T_lidar,
@@ -428,12 +650,49 @@ bool RelativeOdomPropagator::terminalLidarRightCovariance(
         return false;
     }
 
+    // M1.5: prefer strictly PSD correlated summary when prefix is correlated.
+    if(prefix_summary_.valid)
+    {
+        CorrelatedOdomSummary summary;
+        if(terminalCorrelatedSummary(R_wi_end, imu_T_lidar, current_pose_lidar, summary))
+        {
+            out_cov_lidar = summary.cov_lidar;
+            return true;
+        }
+    }
+
     Matrix6 world_to_imu = Matrix6::Zero();
     world_to_imu.topLeftCorner<3, 3>() = R_wi_end.transpose();
     world_to_imu.bottomRightCorner<3, 3>() = R_wi_end.transpose();
-    const Matrix6 J = imuToLidarJacobian(imu_T_lidar) * world_to_imu;
+    const Matrix6 J_end = imuToLidarJacobian(imu_T_lidar) * world_to_imu;
 
-    Matrix6 cov_lidar = J * sigma_15_.topLeftCorner<6, 6>() * J.transpose();
+    Matrix6 cov_lidar = J_end * sigma_15_.topLeftCorner<6, 6>() * J_end.transpose();
+    if(use_stochastic_cloning_ && !has_prefix_cov_)
+    {
+        // Use 21-DoF cloned anchor-current pose block when available (captures P_{pose, vb}!).
+        Matrix6 world_to_imu_a = Matrix6::Zero();
+        world_to_imu_a.topLeftCorner<3, 3>() = anchor_R_wi_.transpose();
+        world_to_imu_a.bottomRightCorner<3, 3>() = anchor_R_wi_.transpose();
+        const Matrix6 J_anchor = imuToLidarJacobian(imu_T_lidar) * world_to_imu_a;
+        const Eigen::Isometry3d T_ak = anchor_pose_lidar_.inverse() * current_pose_lidar;
+        const Matrix6 Ad_ak_inv = se3AdjointRight(T_ak.inverse());
+
+        Eigen::Matrix<double, 6, 12> J_pair;
+        J_pair.leftCols<6>() = J_end;
+        J_pair.rightCols<6>() = -Ad_ak_inv * J_anchor;
+
+        Eigen::Matrix<double, 12, 12> P_pair;
+        P_pair.topLeftCorner<6, 6>() = sigma_21_.topLeftCorner<6, 6>();
+        P_pair.topRightCorner<6, 6>() = sigma_21_.block<6, 6>(0, 15);
+        P_pair.bottomLeftCorner<6, 6>() = sigma_21_.block<6, 6>(15, 0);
+        P_pair.bottomRightCorner<6, 6>() = sigma_21_.block<6, 6>(15, 15);
+
+        const Matrix6 cov_cloned = J_pair * P_pair * J_pair.transpose();
+        if(cov_cloned.allFinite())
+        {
+            cov_lidar = cov_cloned;
+        }
+    }
     if(has_prefix_cov_)
     {
         const Eigen::Isometry3d delta_anchor_to_curr =

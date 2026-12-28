@@ -2258,6 +2258,7 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
         {
             std::vector<Eigen::Isometry3d> step_deltas;
             std::vector<pgo::Matrix6> step_covs;
+            std::vector<pgo::CorrelatedOdomSummary> step_summaries;
             bool found_target = false;
             Eigen::Isometry3d prev_odom = Eigen::Isometry3d::Identity();
             for(const auto& kf : keyframes_)
@@ -2280,8 +2281,11 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
                 step_covs.push_back(pgo::odomCovariance(
                     kf.interval, kf.stamp, kf.frontend_frame_id,
                     w_R_i, kf.imu_T_lidar, config_.odom_covariance));
+                step_summaries.push_back(kf.interval.corr_summary);
             }
-            pgo::Matrix6 path_cov = pgo::propagateChainCovariance(step_deltas, step_covs);
+            pgo::Matrix6 path_cov = config_.use_correlated_chain_cov
+                ? pgo::propagateCorrelatedChainCovariance(step_deltas, step_covs, step_summaries)
+                : pgo::propagateChainCovariance(step_deltas, step_covs);
             path_cov = (0.5 * (path_cov + path_cov.transpose())).eval();
             path_cov.diagonal().array() += 1e-9;
 
@@ -2526,8 +2530,17 @@ bool PgoBackend::drainCompletedLoopBatches(std::size_t* candidate_attempts_out)
         attempts += batch.attempted_loops.size();
         for(const auto& loop : batch.attempted_loops)
         {
-            writeLoopDiagnostic(batch.current, loop,
-                                batch.has_verified_loop && loop.target_id == batch.best_constraint.target_id);
+            LoopConstraint loop_diag = loop;
+            if(config_.enable_mu_loop_covariance && config_.enable_adjoint_loop_covariance &&
+               loop_diag.hessian_valid)
+            {
+                loop_diag.macro_patch_divisor_used =
+                    (config_.loop_use_macro_patch_divisor && loop_diag.macro_patch_count > 0)
+                        ? static_cast<double>(loop_diag.macro_patch_count)
+                        : config_.loop_fitness_var_divisor;
+            }
+            writeLoopDiagnostic(batch.current, loop_diag,
+                                batch.has_verified_loop && loop_diag.target_id == batch.best_constraint.target_id);
         }
         if(batch.has_verified_loop)
         {

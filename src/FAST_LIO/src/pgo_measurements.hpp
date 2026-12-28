@@ -13,6 +13,39 @@
 namespace pgo
 {
 using Matrix6 = Eigen::Matrix<double, 6, 6>;
+using Matrix9 = Eigen::Matrix<double, 9, 9>;
+using Matrix15 = Eigen::Matrix<double, 15, 15>;
+using Matrix6x9 = Eigen::Matrix<double, 6, 9>;
+using Matrix15x9 = Eigen::Matrix<double, 15, 9>;
+
+/**
+ * @brief M1.5 (v0.7.0) strictly PSD associative summary for correlation-preserving
+ *        relative odometry uncertainty propagation across keyframes.
+ *
+ * State ordering:
+ *   - Relative LiDAR pose tangent dxi_ak: [rot_L(3), trans_L(3)] (right-local at end pose k)
+ *   - Shared inertial nuisance state z: [dv_W(3), dbg(3), dba(3)] in R^9
+ *   - Joint chain vector: [dxi_0k(6); z_k(9)] in R^15
+ *
+ * Exact affine stochastic recursion for segment k (a -> k):
+ *   dxi_ak = J_xi_vb * z_a + eps_xi,    z_k = Phi_vb * z_a + eps_z,
+ *   Cov([eps_xi; eps_z]) = Q_int_lidar_15 >= 0  (internal IMU + LiDAR noise only, zero prior!).
+ */
+struct CorrelatedOdomSummary
+{
+    bool valid = false;
+    Eigen::Isometry3d start_pose_lidar = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d end_pose_lidar = Eigen::Isometry3d::Identity();
+    Matrix6 cov_lidar = Matrix6::Zero();
+    Matrix6x9 J_xi_vb = Matrix6x9::Zero();
+    Matrix9 Phi_vb = Matrix9::Identity();
+    Matrix15 Q_int_lidar_15 = Matrix15::Zero();
+    Matrix9 P_vb_anchor = Matrix9::Zero();
+};
+
+inline CorrelatedOdomSummary composeCorrelatedSummaries(const Eigen::Isometry3d& delta_2,
+                                                        const CorrelatedOdomSummary& s1,
+                                                        const CorrelatedOdomSummary& s2);
 
 enum class OdomCovarianceMode : int
 {
@@ -260,6 +293,9 @@ struct IntervalCovariance
     // [translation_world, rotation_world], both expressed at the IMU origin.
     Matrix6 extra_world = Matrix6::Zero();
 
+    // M1.5 (v0.7.0) strictly PSD associative correlation-preserving segment summary.
+    CorrelatedOdomSummary corr_summary;
+
     // M1 propagated relative covariance in LiDAR right-local tangent [rot_L, trans_L].
     bool has_propagated_lidar_cov = false;
     Eigen::Isometry3d start_pose_lidar = Eigen::Isometry3d::Identity();
@@ -270,7 +306,8 @@ struct IntervalCovariance
                                       const Eigen::Isometry3d& start_pose,
                                       const Eigen::Isometry3d& end_pose,
                                       double stamp,
-                                      std::uint64_t frame_id)
+                                      std::uint64_t frame_id,
+                                      const CorrelatedOdomSummary* summary = nullptr)
     {
         if(!std::isfinite(stamp) || !cov_lidar.allFinite() ||
            !isRotation(start_pose.linear()) || !start_pose.translation().allFinite() ||
@@ -289,6 +326,10 @@ struct IntervalCovariance
         start_pose_lidar = start_pose;
         end_pose_lidar = end_pose;
         propagated_cov_lidar = (0.5 * (cov_lidar + cov_lidar.transpose())).eval();
+        if(summary && summary->valid)
+        {
+            corr_summary = *summary;
+        }
     }
 
     void add(const GeometrySnapshot& geometry, double stamp,
@@ -459,10 +500,29 @@ struct IntervalCovariance
             {
                 const Eigen::Isometry3d delta_12 =
                     older.end_pose_lidar.inverse() * end_pose_lidar;
-                const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
-                propagated_cov_lidar =
-                    Ad_inv * older.propagated_cov_lidar * Ad_inv.transpose() +
-                    propagated_cov_lidar;
+                if(older.corr_summary.valid && corr_summary.valid)
+                {
+                    corr_summary = composeCorrelatedSummaries(delta_12, older.corr_summary, corr_summary);
+                    if(corr_summary.valid)
+                    {
+                        propagated_cov_lidar = corr_summary.cov_lidar;
+                    }
+                    else
+                    {
+                        const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
+                        propagated_cov_lidar =
+                            Ad_inv * older.propagated_cov_lidar * Ad_inv.transpose() +
+                            propagated_cov_lidar;
+                    }
+                }
+                else
+                {
+                    const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
+                    propagated_cov_lidar =
+                        Ad_inv * older.propagated_cov_lidar * Ad_inv.transpose() +
+                        propagated_cov_lidar;
+                    corr_summary = CorrelatedOdomSummary();
+                }
                 propagated_cov_lidar =
                     (0.5 * (propagated_cov_lidar + propagated_cov_lidar.transpose())).eval();
                 start_pose_lidar = older.start_pose_lidar;
@@ -471,10 +531,29 @@ struct IntervalCovariance
             {
                 const Eigen::Isometry3d delta_12 =
                     end_pose_lidar.inverse() * older.end_pose_lidar;
-                const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
-                propagated_cov_lidar =
-                    Ad_inv * propagated_cov_lidar * Ad_inv.transpose() +
-                    older.propagated_cov_lidar;
+                if(corr_summary.valid && older.corr_summary.valid)
+                {
+                    corr_summary = composeCorrelatedSummaries(delta_12, corr_summary, older.corr_summary);
+                    if(corr_summary.valid)
+                    {
+                        propagated_cov_lidar = corr_summary.cov_lidar;
+                    }
+                    else
+                    {
+                        const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
+                        propagated_cov_lidar =
+                            Ad_inv * propagated_cov_lidar * Ad_inv.transpose() +
+                            older.propagated_cov_lidar;
+                    }
+                }
+                else
+                {
+                    const Matrix6 Ad_inv = se3AdjointRight(delta_12.inverse());
+                    propagated_cov_lidar =
+                        Ad_inv * propagated_cov_lidar * Ad_inv.transpose() +
+                        older.propagated_cov_lidar;
+                    corr_summary = CorrelatedOdomSummary();
+                }
                 propagated_cov_lidar =
                     (0.5 * (propagated_cov_lidar + propagated_cov_lidar.transpose())).eval();
                 end_pose_lidar = older.end_pose_lidar;
@@ -486,6 +565,7 @@ struct IntervalCovariance
             start_pose_lidar = older.start_pose_lidar;
             end_pose_lidar = older.end_pose_lidar;
             propagated_cov_lidar = older.propagated_cov_lidar;
+            corr_summary = older.corr_summary;
         }
     }
 };
@@ -828,6 +908,96 @@ inline GravityEvaluation evaluateGravityObservation(
 // Propagates step covariances along a chain T_0 -> T_1 -> ... -> T_n in right-local
 // tangent coordinates [rot, trans] at the terminal node T_n:
 //   Sigma_{0:k} = Ad(delta_k^{-1}) Sigma_{0:k-1} Ad(delta_k^{-1})^T + Sigma_k.
+// Associatively compose two chronological correlated summaries: s1 (a->b) then s2 (b->c).
+// Strictly PSD by construction (no matrix subtractions, zero bias double-counting).
+inline CorrelatedOdomSummary composeCorrelatedSummaries(const Eigen::Isometry3d& delta_2,
+                                                        const CorrelatedOdomSummary& s1,
+                                                        const CorrelatedOdomSummary& s2)
+{
+    CorrelatedOdomSummary out;
+    if(!s1.valid || !s2.valid || !isRotation(delta_2.linear()) || !delta_2.translation().allFinite())
+    {
+        return out;
+    }
+    const Matrix6 A2 = se3AdjointRight(delta_2.inverse());
+    Matrix15 T2 = Matrix15::Zero();
+    T2.topLeftCorner<6, 6>() = A2;
+    T2.topRightCorner<6, 9>() = s2.J_xi_vb;
+    T2.bottomRightCorner<9, 9>() = s2.Phi_vb;
+
+    out.valid = true;
+    out.start_pose_lidar = s1.start_pose_lidar;
+    out.end_pose_lidar = s2.end_pose_lidar;
+    out.J_xi_vb = A2 * s1.J_xi_vb + s2.J_xi_vb * s1.Phi_vb;
+    out.Phi_vb = s2.Phi_vb * s1.Phi_vb;
+    out.Q_int_lidar_15 = T2 * s1.Q_int_lidar_15 * T2.transpose() + s2.Q_int_lidar_15;
+    out.Q_int_lidar_15 = (0.5 * (out.Q_int_lidar_15 + out.Q_int_lidar_15.transpose())).eval();
+    out.P_vb_anchor = s1.P_vb_anchor;
+    out.cov_lidar = out.J_xi_vb * out.P_vb_anchor * out.J_xi_vb.transpose() +
+                    out.Q_int_lidar_15.topLeftCorner<6, 6>();
+    out.cov_lidar = (0.5 * (out.cov_lidar + out.cov_lidar.transpose())).eval();
+    if(!out.cov_lidar.allFinite() || !out.Q_int_lidar_15.allFinite() ||
+       !out.J_xi_vb.allFinite() || !out.Phi_vb.allFinite())
+    {
+        return CorrelatedOdomSummary();
+    }
+    return out;
+}
+
+// M1.5 (v0.7.0): O(L) strictly PSD correlation-preserving chain covariance propagation.
+// Preserves shared velocity and IMU bias cross-correlations across all segments.
+// Falls back to independent Adjoint propagation on any step lacking a valid CorrelatedOdomSummary.
+inline Matrix6 propagateCorrelatedChainCovariance(
+    const std::vector<Eigen::Isometry3d>& step_deltas,
+    const std::vector<Matrix6>& step_covs,
+    const std::vector<CorrelatedOdomSummary>& step_summaries,
+    Matrix15* out_joint_15 = nullptr)
+{
+    Matrix15 S_chain = Matrix15::Zero();
+    bool seeded_prior = false;
+    const std::size_t n = std::min(step_deltas.size(), std::min(step_covs.size(), step_summaries.size()));
+    for(std::size_t k = 0; k < n; ++k)
+    {
+        if(!isRotation(step_deltas[k].linear()) || !step_deltas[k].translation().allFinite())
+        {
+            continue;
+        }
+        const Matrix6 A_k = se3AdjointRight(step_deltas[k].inverse());
+        const CorrelatedOdomSummary& sk = step_summaries[k];
+        if(sk.valid && sk.Q_int_lidar_15.allFinite() && sk.J_xi_vb.allFinite() &&
+           sk.Phi_vb.allFinite() && sk.P_vb_anchor.allFinite())
+        {
+            if(!seeded_prior)
+            {
+                S_chain.bottomRightCorner<9, 9>() =
+                    0.5 * (sk.P_vb_anchor + sk.P_vb_anchor.transpose());
+                seeded_prior = true;
+            }
+            Matrix15 T_k = Matrix15::Zero();
+            T_k.topLeftCorner<6, 6>() = A_k;
+            T_k.topRightCorner<6, 9>() = sk.J_xi_vb;
+            T_k.bottomRightCorner<9, 9>() = sk.Phi_vb;
+            S_chain = T_k * S_chain * T_k.transpose() + sk.Q_int_lidar_15;
+            S_chain = (0.5 * (S_chain + S_chain.transpose())).eval();
+        }
+        else if(step_covs[k].allFinite())
+        {
+            // Graceful independent fallback for steps without M1.5 summary.
+            Matrix15 T_k = Matrix15::Zero();
+            T_k.topLeftCorner<6, 6>() = A_k;
+            S_chain = T_k * S_chain * T_k.transpose();
+            S_chain.topLeftCorner<6, 6>() += step_covs[k];
+            S_chain = (0.5 * (S_chain + S_chain.transpose())).eval();
+            seeded_prior = false;
+        }
+    }
+    if(out_joint_15)
+    {
+        *out_joint_15 = S_chain;
+    }
+    return S_chain.topLeftCorner<6, 6>();
+}
+
 inline Matrix6 propagateChainCovariance(const std::vector<Eigen::Isometry3d>& step_deltas,
                                         const std::vector<Matrix6>& step_covs)
 {

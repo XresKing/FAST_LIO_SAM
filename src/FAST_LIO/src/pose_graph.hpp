@@ -241,6 +241,7 @@ struct PgoConfig {
     double loop_sigma_max = 1.0;
     double loop_rot_sigma_max = 0.20;
     bool enable_adjoint_loop_covariance = true;
+    bool use_correlated_chain_cov = true;
     double loop_cosource_sigma_scale = 1.0;
     double loop_fitness_var_divisor = 1.0;
     bool loop_use_macro_patch_divisor = false;

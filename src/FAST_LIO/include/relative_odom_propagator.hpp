@@ -25,7 +25,9 @@ class RelativeOdomPropagator
 {
 public:
     using Matrix15 = Eigen::Matrix<double, 15, 15>;
+    using Matrix21 = Eigen::Matrix<double, 21, 21>;
     using Matrix9 = Eigen::Matrix<double, 9, 9>;
+    using Matrix15x9 = Eigen::Matrix<double, 15, 9>;
 
     struct PriorCapConfig
     {
@@ -44,6 +46,9 @@ public:
     std::uint64_t imuSteps() const noexcept { return imu_steps_; }
     std::uint64_t lidarUpdates() const noexcept { return lidar_updates_; }
     const Matrix15& covariance15() const noexcept { return sigma_15_; }
+    const Matrix21& covariance21() const noexcept { return sigma_21_; }
+    bool stochasticCloningEnabled() const noexcept { return use_stochastic_cloning_; }
+    void setStochasticCloningEnabled(bool en) noexcept { use_stochastic_cloning_ = en; }
     const Eigen::Isometry3d& effectiveStartPoseLidar() const noexcept
     {
         return effective_start_pose_lidar_;
@@ -66,6 +71,31 @@ public:
     }
 
     /**
+     * @brief M1.5 (v0.7.0): Extracts the full 15x15 [pos(0..2), rot_W(3..5), vel(12..14),
+     *        bg(15..17), ba(18..20)] prior covariance from IKFoM state layout (skipping
+     *        extrinsic indices 6..11) and transforms rot_I -> rot_W via R_wi.
+     */
+    template <typename Derived>
+    static Matrix15 extractFull15Prior(const Eigen::MatrixBase<Derived>& P_full,
+                                       const Eigen::Matrix3d& R_wi)
+    {
+        if(P_full.rows() < 21 || P_full.cols() < 21 || !isRotation(R_wi))
+        {
+            return Matrix15::Zero();
+        }
+        Matrix15 P15 = Matrix15::Zero();
+        P15.topLeftCorner<6, 6>() = P_full.template block<6, 6>(0, 0).template cast<double>();
+        P15.topRightCorner<6, 9>() = P_full.template block<6, 9>(0, 12).template cast<double>();
+        P15.bottomLeftCorner<9, 6>() = P_full.template block<9, 6>(12, 0).template cast<double>();
+        P15.bottomRightCorner<9, 9>() = P_full.template block<9, 9>(12, 12).template cast<double>();
+        Matrix15 T = Matrix15::Identity();
+        T.block<3, 3>(3, 3) = R_wi;
+        P15 = T * P15 * T.transpose();
+        P15 = (0.5 * (P15 + P15.transpose())).eval();
+        return P15.allFinite() ? P15 : Matrix15::Zero();
+    }
+
+    /**
      * @brief Resets relative pose covariance to zero at keyframe anchor t_a while seeding
      *        velocity and IMU bias covariance (including cross-correlations) from P_vb_world.
      */
@@ -77,6 +107,21 @@ public:
                          const Eigen::Isometry3d& anchor_pose_lidar,
                          const Matrix9& P_vb_world,
                          const PriorCapConfig& cap);
+
+    /**
+     * @brief M1.5 (v0.7.0) 21-DoF stochastic-cloning reset: preserves full [pose, v, bg, ba]
+     *        anchor cross-correlations and initializes strictly PSD segment-internal recursion.
+     */
+    void resetAtKeyframeFull(double stamp,
+                             const Eigen::Isometry3d& anchor_pose_lidar,
+                             const Eigen::Matrix3d& R_wi_anchor,
+                             const Matrix15& P_15_world);
+
+    void resetAtKeyframeFull(double stamp,
+                             const Eigen::Isometry3d& anchor_pose_lidar,
+                             const Eigen::Matrix3d& R_wi_anchor,
+                             const Matrix15& P_15_world,
+                             const PriorCapConfig& cap);
 
     /**
      * @brief Discrete IMU propagation step matching esekfom::predict noise convention:
@@ -171,6 +216,12 @@ public:
                                 const Eigen::Isometry3d& older_end_pose_lidar);
 
     /**
+     * @brief M1.5 (v0.7.0): Associatively prepends a dropped interval preserving shared
+     *        velocity and IMU bias cross-correlations (zero bias double-counting).
+     */
+    void prependDroppedIntervalCorrelated(const CorrelatedOdomSummary& older_summary);
+
+    /**
      * @brief Maps the propagated relative error covariance to GTSAM right-local LiDAR Pose3
      *        tangent coordinates [rotation_LiDAR, translation_LiDAR] at current_pose_lidar.
      */
@@ -179,17 +230,34 @@ public:
                                       const Eigen::Isometry3d& current_pose_lidar,
                                       Matrix6& out_cov_lidar) const;
 
+    /**
+     * @brief M1.5 (v0.7.0): Exports the strictly PSD associative CorrelatedOdomSummary
+     *        in LiDAR right-local tangent coordinates [rot_L, trans_L] + [dv_W, dbg, dba].
+     */
+    bool terminalCorrelatedSummary(const Eigen::Matrix3d& R_wi_end,
+                                   const Eigen::Isometry3d& imu_T_lidar,
+                                   const Eigen::Isometry3d& current_pose_lidar,
+                                   CorrelatedOdomSummary& out_summary) const;
+
 private:
     bool initialized_ = false;
+    bool use_stochastic_cloning_ = false;
     double anchor_stamp_ = 0.0;
     double accumulated_dt_ = 0.0;
     std::uint64_t imu_steps_ = 0;
     std::uint64_t lidar_updates_ = 0;
     Eigen::Isometry3d effective_start_pose_lidar_ = Eigen::Isometry3d::Identity();
     Eigen::Isometry3d anchor_pose_lidar_ = Eigen::Isometry3d::Identity();
+    Eigen::Matrix3d anchor_R_wi_ = Eigen::Matrix3d::Identity();
+    Matrix9 anchor_P_vb_ = Matrix9::Zero();
     bool has_prefix_cov_ = false;
     Matrix6 prefix_cov_lidar_ = Matrix6::Zero();
+    CorrelatedOdomSummary prefix_summary_;
     Matrix15 sigma_15_ = Matrix15::Zero();
+    Matrix21 sigma_21_ = Matrix21::Zero();
+    // M1.5 strictly PSD segment-internal recursion: d(x_k - x_a) = M_vb_15_ * z_a + eps_int
+    Matrix15x9 M_vb_15_ = Matrix15x9::Zero();
+    Matrix15 Q_int_15_ = Matrix15::Zero();
     std::uint64_t prior_fallback_hits_ = 0;
     std::uint64_t prior_cap_hits_ = 0;
 };

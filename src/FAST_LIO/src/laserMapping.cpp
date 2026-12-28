@@ -589,6 +589,8 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.loop_rot_sigma_max, 0.20);
     nh_.param<bool>("pgo_backend/enable_adjoint_loop_covariance",
                     pgo_config_.enable_adjoint_loop_covariance, true);
+    nh_.param<bool>("pgo_backend/use_correlated_chain_cov",
+                    pgo_config_.use_correlated_chain_cov, true);
     nh_.param<double>("pgo_backend/loop_cosource_sigma_scale",
                       pgo_config_.loop_cosource_sigma_scale, 1.0);
     nh_.param<double>("pgo_backend/loop_fitness_var_divisor",
@@ -2567,10 +2569,12 @@ void LaserMapper::applyPendingBackendReset()
     dynamic_keyframe_gate_.reset();
     last_keyframe_stamp_ = cmd.stamp;
     last_keyframe_odom_pose_lidar_ = odom_T_map * cmd.map_T_lidar;
-    rel_odom_propagator_.resetAtKeyframe(
+    const Eigen::Matrix3d R_wi_rst = state_point_.rot.toRotationMatrix();
+    rel_odom_propagator_.resetAtKeyframeFull(
         cmd.stamp,
         last_keyframe_odom_pose_lidar_,
-        pgo::RelativeOdomPropagator::extractVbPrior(kf_.get_P()));
+        R_wi_rst,
+        pgo::RelativeOdomPropagator::extractFull15Prior(kf_.get_P(), R_wi_rst));
     has_last_keyframe_ = true;
     keyframe_in_flight_ = false;
     pgo_backend_->acknowledgeFrontendReset(cmd.session_id);
@@ -2602,7 +2606,12 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp, bool ieskf_committed)
         else
         {
             interval_covariance_.mergeFrom(in_flight_interval_covariance_, pgo_config_.odom_covariance);
-            if(in_flight_interval_covariance_.has_propagated_lidar_cov)
+            if(in_flight_interval_covariance_.corr_summary.valid)
+            {
+                rel_odom_propagator_.prependDroppedIntervalCorrelated(
+                    in_flight_interval_covariance_.corr_summary);
+            }
+            else if(in_flight_interval_covariance_.has_propagated_lidar_cov)
             {
                 rel_odom_propagator_.prependDroppedInterval(
                     in_flight_interval_covariance_.propagated_cov_lidar,
@@ -2839,8 +2848,12 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp, bool ieskf_committed)
     }
     in_flight_interval_covariance_ = interval_covariance_;
     interval_covariance_ = pgo::IntervalCovariance();
-    rel_odom_propagator_.resetAtKeyframe(
-        stamp, pose, pgo::RelativeOdomPropagator::extractVbPrior(kf_.get_P()));
+    {
+        const Eigen::Matrix3d R_wi_kf = state_point_.rot.toRotationMatrix();
+        rel_odom_propagator_.resetAtKeyframeFull(
+            stamp, pose, R_wi_kf,
+            pgo::RelativeOdomPropagator::extractFull15Prior(kf_.get_P(), R_wi_kf));
+    }
     keyframe_in_flight_ = true;
 }
 
@@ -3080,10 +3093,12 @@ void LaserMapper::run()
             state_point_ = kf_.get_x();
             if(active_odom_prop && p_imu_->initialized() && !rel_odom_propagator_.isInitialized())
             {
-                rel_odom_propagator_.resetAtKeyframe(
+                const Eigen::Matrix3d R_wi_init = state_point_.rot.toRotationMatrix();
+                rel_odom_propagator_.resetAtKeyframeFull(
                     lidar_end_time_,
                     getCurrentOdomLidarPose(),
-                    pgo::RelativeOdomPropagator::extractVbPrior(kf_.get_P()));
+                    R_wi_init,
+                    pgo::RelativeOdomPropagator::extractFull15Prior(kf_.get_P(), R_wi_init));
             }
             pos_lid_ =
                 state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
@@ -3620,6 +3635,9 @@ void LaserMapper::updateIntervalWorstMetrics(void)
         imu_T_lidar.linear() = state_point_.offset_R_L_I.toRotationMatrix();
         imu_T_lidar.translation() = state_point_.offset_T_L_I;
         const Eigen::Isometry3d curr_pose_lidar = getCurrentOdomLidarPose();
+        pgo::CorrelatedOdomSummary corr_summary;
+        const bool have_summary = rel_odom_propagator_.terminalCorrelatedSummary(
+            state_point_.rot.toRotationMatrix(), imu_T_lidar, curr_pose_lidar, corr_summary);
         pgo::Matrix6 cov_lidar = pgo::Matrix6::Zero();
         if(rel_odom_propagator_.terminalLidarRightCovariance(
                state_point_.rot.toRotationMatrix(), imu_T_lidar, curr_pose_lidar, cov_lidar))
@@ -3629,7 +3647,8 @@ void LaserMapper::updateIntervalWorstMetrics(void)
                 rel_odom_propagator_.effectiveStartPoseLidar(),
                 curr_pose_lidar,
                 lidar_end_time_,
-                frontend_frame_id_);
+                frontend_frame_id_,
+                have_summary ? &corr_summary : nullptr);
         }
     }
 }
