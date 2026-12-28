@@ -108,15 +108,18 @@ def _export_online_published_tum(run_dir, output_path):
     pub_path = run_dir / "online_published_poses.csv"
     if not pub_path.is_file():
         return False
-    rows = []
+    rows_by_t = {}
     for row in iter_csv(pub_path):
         try:
-            rows.append(tuple(float(row[k]) for k in ("t", "x", "y", "z", "qx", "qy", "qz", "qw")))
+            vals = tuple(float(row[k]) for k in ("t", "x", "y", "z", "qx", "qy", "qz", "qw"))
         except (KeyError, ValueError):
             continue
-    if not rows:
+        t_key = round(vals[0], 6)
+        if t_key not in rows_by_t:
+            rows_by_t[t_key] = vals
+    if not rows_by_t:
         return False
-    rows.sort(key=lambda r: r[0])
+    rows = sorted(rows_by_t.values(), key=lambda r: r[0])
     with output_path.open("w") as stream:
         for vals in rows:
             stream.write(" ".join(f"{v:.12f}" for v in vals) + "\n")
