@@ -52,6 +52,7 @@ from evaluate_trajectories import (  # noqa: E402
     quaternion_rotation,
     read_truth,
     read_tum,
+    right_transform_trajectory,
 )
 from export_trajectories import export_run, read_csv  # noqa: E402
 
@@ -123,8 +124,154 @@ def evaluate_track_on_reference_timestamps(track_imu, ref_timestamps, truth, gap
     return float(rmse), int(np.count_nonzero(valid_m))
 
 
+def compute_kinematic_and_empty_stats(tum_path, kf_csv_path=None):
+    """N02: GT-free physical kinematic sanity & empty-cloud starvation diagnostics."""
+    stats = {
+        "vel_max_mps": None,
+        "vel_p95_mps": None,
+        "vel_p99_mps": None,
+        "time_over_30mps_s": 0.0,
+        "time_over_100mps_s": 0.0,
+        "endpoint_disp_m": None,
+        "path_len_m": None,
+        "empty_cloud_kf_count": 0,
+        "empty_cloud_kf_ratio": 0.0,
+        "max_consec_empty_kf": 0,
+        "valid_lidar_update_dur_ratio": None,
+        "kinematic_diverged": False,
+        "kinematic_diverge_reasons": [],
+    }
+    try:
+        if tum_path is not None and Path(tum_path).is_file():
+            traj = read_tum(Path(tum_path))
+            if traj is not None and len(traj) >= 2:
+                ts = traj[:, 0]
+                xyz = traj[:, 1:4]
+                dt = np.diff(ts)
+                dp = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+                valid_dt = dt > 1e-4
+                if np.any(valid_dt):
+                    speeds = dp[valid_dt] / dt[valid_dt]
+                    dts = dt[valid_dt]
+                    stats["vel_max_mps"] = round(float(np.max(speeds)), 3)
+                    stats["vel_p95_mps"] = round(float(np.percentile(speeds, 95)), 3)
+                    stats["vel_p99_mps"] = round(float(np.percentile(speeds, 99)), 3)
+                    stats["time_over_30mps_s"] = round(float(np.sum(dts[speeds > 30.0])), 3)
+                    stats["time_over_100mps_s"] = round(float(np.sum(dts[speeds > 100.0])), 3)
+                    stats["endpoint_disp_m"] = round(float(np.linalg.norm(xyz[-1] - xyz[0])), 3)
+                    stats["path_len_m"] = round(float(np.sum(dp)), 3)
+    except Exception:
+        pass
+
+    try:
+        if kf_csv_path is not None and Path(kf_csv_path).is_file():
+            rows = read_csv(Path(kf_csv_path))
+            # Deduplicate by keyframe id keeping latest entry (stable across batches).
+            by_id = {}
+            for row in rows:
+                try:
+                    by_id[int(row["id"])] = row
+                except (KeyError, ValueError):
+                    continue
+            ordered = [by_id[k] for k in sorted(by_id.keys())]
+            total_kf = len(ordered)
+            empty_cnt = 0
+            consec = 0
+            max_consec = 0
+            total_dur = 0.0
+            valid_dur = 0.0
+            for idx_k, row in enumerate(ordered):
+                cp = int(float(row.get("cloud_points", 1) or 0))
+                sb = int(float(row.get("starvation_imu_fallback", 0) or 0))
+                is_empty = (cp <= 0) or (sb != 0)
+                if is_empty:
+                    empty_cnt += 1
+                    consec += 1
+                    if consec > max_consec:
+                        max_consec = consec
+                else:
+                    consec = 0
+                if idx_k > 0:
+                    try:
+                        dt_k = max(0.0, float(row["t"]) - float(ordered[idx_k - 1]["t"]))
+                        total_dur += dt_k
+                        if not is_empty:
+                            valid_dur += dt_k
+                    except (KeyError, ValueError):
+                        pass
+            if total_kf > 0:
+                stats["empty_cloud_kf_count"] = empty_cnt
+                stats["empty_cloud_kf_ratio"] = round(empty_cnt / float(total_kf), 4)
+                stats["max_consec_empty_kf"] = max_consec
+            if total_dur > 1e-6:
+                stats["valid_lidar_update_dur_ratio"] = round(valid_dur / total_dur, 4)
+    except Exception:
+        pass
+
+    div_reasons = []
+    if stats["vel_p95_mps"] is not None and stats["vel_p95_mps"] > 30.0:
+        div_reasons.append(f"vel_p95={stats['vel_p95_mps']}mps")
+    if stats["vel_max_mps"] is not None and stats["vel_max_mps"] > 80.0:
+        div_reasons.append(f"vel_max={stats['vel_max_mps']}mps")
+    if stats["time_over_30mps_s"] > 2.0:
+        div_reasons.append(f"t_over_30mps={stats['time_over_30mps_s']}s")
+    if stats["empty_cloud_kf_ratio"] > 0.30:
+        div_reasons.append(f"empty_kf_ratio={stats['empty_cloud_kf_ratio']}")
+    if stats["max_consec_empty_kf"] > 20:
+        div_reasons.append(f"max_consec_empty_kf={stats['max_consec_empty_kf']}")
+    stats["kinematic_diverged"] = bool(div_reasons)
+    stats["kinematic_diverge_reasons"] = div_reasons
+    return stats
+
+
+def lidar_tum_to_imu_with_kf_extrinsic(kf_csv_path, lidar_track):
+    """Convert any LiDAR-frame TUM subset/superset to IMU frame using keyframes.csv extrinsics."""
+    if lidar_track is None or len(lidar_track) == 0 or not Path(kf_csv_path).is_file():
+        return None
+    pose_fields = ("x", "y", "z", "qx", "qy", "qz", "qw")
+    rows = []
+    for row in read_csv(Path(kf_csv_path)):
+        try:
+            t_kf = float(row["t"])
+            pose = [float(row["imu_T_lidar_" + f]) for f in pose_fields]
+            if not np.isfinite(pose).all():
+                continue
+            rows.append((t_kf, pose))
+        except (KeyError, ValueError):
+            continue
+    if not rows:
+        return None
+    rows.sort(key=lambda item: item[0])
+    kf_ts = np.asarray([item[0] for item in rows], dtype=float)
+    transforms = []
+    for stamp in lidar_track[:, 0]:
+        idx = int(np.searchsorted(kf_ts, float(stamp), side="left"))
+        if idx >= len(kf_ts):
+            idx = len(kf_ts) - 1
+        elif idx > 0 and abs(kf_ts[idx - 1] - float(stamp)) <= abs(kf_ts[idx] - float(stamp)):
+            idx = idx - 1
+        pose = rows[idx][1]
+        r = quaternion_rotation(*pose[3:])
+        tf = np.eye(4)
+        tf[:3, :3] = r.T
+        tf[:3, 3] = -(r.T @ np.asarray(pose[:3], dtype=float))
+        transforms.append(tf)
+    return right_transform_trajectory(lidar_track, transforms)
+
+
+def _is_baseline_mode(mode_name):
+    if not mode_name:
+        return False
+    return (
+        mode_name in ("baseline", "u0_upstream")
+        or mode_name.endswith("_b0")
+        or mode_name.endswith("_u0")
+        or "u0_matched" in mode_name
+    )
+
+
 def build_common_timestamp_comparison(results, out_root, sequences):
-    """Compare B0 / FE / PGO_online / PGO_final on exact common keyframe timestamps (F24/F38)."""
+    """Compare B0/U0 / FE / PGO_online_published / PGO_online_batchsync / PGO_final on exact common keyframe timestamps (N08/N12)."""
     by_seq_b0 = {}
     by_seq_pgo = {}
     for r in results:
@@ -136,10 +283,15 @@ def build_common_timestamp_comparison(results, out_root, sequences):
         if not spath:
             continue
         run_dir = out_root / Path(spath).parent
-        if mode in ("baseline", "p2_v066_b0", "p2_v0610_b0"):
+        role = r.get("mode_role", "")
+        if role in ("b0_local", "u0_upstream") or _is_baseline_mode(mode):
             by_seq_b0[seq] = (r, run_dir)
-        elif mode in ("p2_v0611_default", "p2_v0610_default", "p2_v069_default", "p2_v068_default", "p2_v067_default", "p2_v066_default", "ikd_full", "p2g_cal_a", "p2g_cal_b"):
-            by_seq_pgo[seq] = (r, run_dir)
+        else:
+            # Prefer default/full modes if multiple PGO modes exist for the same sequence.
+            prev = by_seq_pgo.get(seq)
+            is_preferred = ("default" in mode or "full" in mode or role == "target_pgo")
+            if prev is None or is_preferred:
+                by_seq_pgo[seq] = (r, run_dir)
     rows = []
     for seq, (rpgo, pgo_dir) in sorted(by_seq_pgo.items()):
         platform, _, gt_path, transform_name, gap, sparse, _ = sequences[seq]
@@ -147,13 +299,15 @@ def build_common_timestamp_comparison(results, out_root, sequences):
             continue
         front_tum = pgo_dir / "trajectories/fastlio_frontend_lidar.tum"
         back_tum = pgo_dir / "trajectories/pgo_final_lidar.tum"
-        online_tum = pgo_dir / "trajectories/pgo_online_lidar.tum"
+        online_batch_tum = pgo_dir / "trajectories/pgo_online_batchsync_lidar.tum"
+        if not online_batch_tum.is_file():
+            online_batch_tum = pgo_dir / "trajectories/pgo_online_lidar.tum"
+        online_pub_tum = pgo_dir / "trajectories/pgo_online_published_lidar.tum"
         if not front_tum.is_file() or not back_tum.is_file():
             continue
         truth, _ = read_truth(gt_path)
         front = read_tum(front_tum)
         back = read_tum(back_tum)
-        # Convert PGO trajectories to IMU frame using keyframes.csv copied into pgo_dir
         kf_csv = pgo_dir / "keyframes.csv"
         tmp_raw = pgo_dir / "raw_logs"
         created_link = False
@@ -162,24 +316,36 @@ def build_common_timestamp_comparison(results, out_root, sequences):
                 tmp_raw.symlink_to(pgo_dir)
                 created_link = True
             front_imu, back_imu = imu_trajectory(pgo_dir, front, back)
-            online_imu = None
-            if online_tum.is_file():
-                _, online_imu = imu_trajectory(pgo_dir, front, read_tum(online_tum))
+            online_batch_imu = None
+            if online_batch_tum.is_file():
+                _, online_batch_imu = imu_trajectory(pgo_dir, front, read_tum(online_batch_tum))
         finally:
             if created_link and tmp_raw.is_symlink():
                 tmp_raw.unlink()
         if transform_name != "none":
             front_imu = convert_platform_trajectory(front_imu, transform_name)
             back_imu = convert_platform_trajectory(back_imu, transform_name)
-            if online_imu is not None:
-                online_imu = convert_platform_trajectory(online_imu, transform_name)
+            if online_batch_imu is not None:
+                online_batch_imu = convert_platform_trajectory(online_batch_imu, transform_name)
         m_final, _ = evaluate_pair(front_imu, back_imu, truth, gap, sparse)
         fe_rmse = float(m_final["front"]["rmse"])
         final_rmse = float(m_final["back_independent_rmse_m"])
-        online_rmse = None
-        if online_imu is not None:
-            m_on, _ = evaluate_pair(front_imu, online_imu, truth, gap, sparse)
-            online_rmse = float(m_on["back_independent_rmse_m"])
+        online_batch_rmse = None
+        if online_batch_imu is not None:
+            m_on, _ = evaluate_pair(front_imu, online_batch_imu, truth, gap, sparse)
+            online_batch_rmse = float(m_on["back_independent_rmse_m"])
+
+        online_pub_rmse = None
+        online_pub_matched = 0
+        if online_pub_tum.is_file() and kf_csv.is_file():
+            pub_track = read_tum(online_pub_tum)
+            pub_imu = lidar_tum_to_imu_with_kf_extrinsic(kf_csv, pub_track)
+            if pub_imu is not None and len(pub_imu) >= 2:
+                if transform_name != "none":
+                    pub_imu = convert_platform_trajectory(pub_imu, transform_name)
+                online_pub_rmse, online_pub_matched = evaluate_track_on_reference_timestamps(
+                    pub_imu, front_imu[:, 0], truth, gap, sparse
+                )
 
         b0_full_rmse = None
         b0_common_rmse = None
@@ -196,18 +362,24 @@ def build_common_timestamp_comparison(results, out_root, sequences):
                     b0_track, front_imu[:, 0], truth, gap, sparse
                 )
         diff_b0_fe = round(fe_rmse - b0_common_rmse, 6) if b0_common_rmse is not None else None
-        delta_on_pct = round(100.0 * (online_rmse - fe_rmse) / fe_rmse, 3) if (online_rmse is not None and fe_rmse > 1e-9) else None
+        delta_on_batch_pct = round(100.0 * (online_batch_rmse - fe_rmse) / fe_rmse, 3) if (online_batch_rmse is not None and fe_rmse > 1e-9) else None
+        delta_on_pub_pct = round(100.0 * (online_pub_rmse - fe_rmse) / fe_rmse, 3) if (online_pub_rmse is not None and fe_rmse > 1e-9) else None
         delta_fin_pct = round(100.0 * (final_rmse - fe_rmse) / fe_rmse, 3) if fe_rmse > 1e-9 else None
         rows.append({
             "sequence": seq,
+            "mode": rpgo.get("mode"),
             "b0_full_rmse_m": b0_full_rmse,
             "b0_common_kf_rmse_m": round(b0_common_rmse, 6) if b0_common_rmse is not None else None,
             "b0_common_matched": b0_common_matched,
             "fe_kf_rmse_m": round(fe_rmse, 6),
-            "pgo_online_kf_rmse_m": round(online_rmse, 6) if online_rmse is not None else None,
+            "pgo_online_kf_rmse_m": round(online_batch_rmse, 6) if online_batch_rmse is not None else None,
+            "pgo_online_batchsync_kf_rmse_m": round(online_batch_rmse, 6) if online_batch_rmse is not None else None,
+            "pgo_online_published_kf_rmse_m": round(online_pub_rmse, 6) if online_pub_rmse is not None else None,
+            "pgo_online_published_matched": online_pub_matched,
             "pgo_final_kf_rmse_m": round(final_rmse, 6),
             "diff_fe_minus_b0_kf_m": diff_b0_fe,
-            "delta_online_vs_fe_pct": delta_on_pct,
+            "delta_online_vs_fe_pct": delta_on_batch_pct,
+            "delta_online_published_vs_fe_pct": delta_on_pub_pct,
             "delta_final_vs_fe_pct": delta_fin_pct,
             "non_odom_interventions": rpgo.get("non_odom_interventions"),
             "verified_loops": rpgo.get("verified_loops"),
@@ -1489,6 +1661,27 @@ MODE_OVERRIDES = {
             "loop_use_macro_patch_divisor": False,
         },
     },
+    # v0.6.19a: N01 macro-patch fix + N06 safe fallback + N12 published online pose + N13 provenance
+    "v0619a_det": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+        },
+    },
+    "v0619a_async": {
+        "pgo_enable": True,
+        "mu_decouple": False,
+        "collect_timing": True,
+        "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": False},
+        "pgo": {
+            "deterministic_loop_mode": False,
+        },
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -2106,6 +2299,10 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 shutil.copy2(run_dir / "pgo_final_pose_cov6.csv", out_dir / "pgo_final_pose_cov6.csv")
             if (run_dir / "keyframes.csv").is_file():
                 shutil.copy2(run_dir / "keyframes.csv", out_dir / "keyframes.csv")
+            if (run_dir / "loop_candidates.csv").is_file():
+                shutil.copy2(run_dir / "loop_candidates.csv", out_dir / "loop_candidates.csv")
+            if (run_dir / "online_published_poses.csv").is_file():
+                shutil.copy2(run_dir / "online_published_poses.csv", out_dir / "online_published_poses.csv")
             pgo_timing = {}
             if (run_dir / "pgo_timing_summary.csv").is_file():
                 shutil.copy2(run_dir / "pgo_timing_summary.csv", out_dir / "pgo_timing_summary.csv")
@@ -2217,6 +2414,9 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             "odom_post_res_mean": round(float(marker["odom_nis_mean"]), 4) if "odom_nis_mean" in marker else None,
             "odom_nis_p90": round(float(marker["odom_nis_p90"]), 4) if "odom_nis_p90" in marker else None,
             "odom_nis_in99_ratio": round(float(marker["odom_nis_in99_ratio"]), 4) if "odom_nis_in99_ratio" in marker else None,
+            "deterministic_loop_mode": bool(int(marker["deterministic_loop_mode"])) if "deterministic_loop_mode" in marker else None,
+            "ikdtree_sync_rebuild_en": bool(int(marker["ikdtree_sync_rebuild_en"])) if "ikdtree_sync_rebuild_en" in marker else None,
+            "valid_lidar_update_cov_ratio": round(float(marker["valid_lidar_update_cov_ratio"]), 4) if "valid_lidar_update_cov_ratio" in marker else None,
             "replay_rate": rate,
             "peak_rss_mb": peak_rss_mb,
             "mapper_cpu_s": mapper_cpu_s,
@@ -2260,6 +2460,18 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 if online_imu is not None:
                     on_metrics, _ = evaluate_pair(front_imu, online_imu, truth, gap, sparse)
                     online_rmse = round(on_metrics["back_independent_rmse_m"], 4)
+                online_pub_rmse = None
+                online_pub_path = traj_dir / "pgo_online_published_lidar.tum"
+                if online_pub_path.is_file() and (out_dir / "keyframes.csv").is_file():
+                    pub_imu = lidar_tum_to_imu_with_kf_extrinsic(
+                        out_dir / "keyframes.csv", read_tum(online_pub_path))
+                    if pub_imu is not None and len(pub_imu) >= 2:
+                        if transform_name != "none":
+                            pub_imu = convert_platform_trajectory(pub_imu, transform_name)
+                        pub_v, _ = evaluate_track_on_reference_timestamps(
+                            pub_imu, front_imu[:, 0], truth, gap, sparse)
+                        if pub_v is not None:
+                            online_pub_rmse = round(float(pub_v), 4)
                 t_matched, front_xyz, back_xyz, truth_xyz, _ = associate(front_imu, back_imu, truth, gap, sparse)
                 r_fe, _ = align_se3(front_xyz, truth_xyz)
                 r_be, t_be = align_se3(back_xyz, truth_xyz)
@@ -2268,6 +2480,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                     "matched": f"{metrics['matched']}/{metrics['eligible']}",
                     "front_rmse_m": round(metrics["front"]["rmse"], 4),
                     "online_indep_rmse_m": online_rmse,
+                    "online_published_indep_rmse_m": online_pub_rmse,
                     "back_indep_rmse_m": round(metrics["back_independent_rmse_m"], 4),
                     "map_tilt_deg": round(float(math.degrees(math.acos(cos_ang))), 2),
                 })
@@ -2419,6 +2632,7 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                         r_mt = r_be.T
                         cov_max_dt = max(gap, 2.5)
                         lev_vals, wk_vals = [], []
+                        lev_nll_vals, wk_nll_vals = [], []
                         for tm, ev in zip(t_matched, err_xyz):
                             pos = int(np.searchsorted(c6_t_arr, tm, side="right"))
                             pmat = None
@@ -2441,15 +2655,20 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                             eigs = np.linalg.eigvalsh(c_truth)
                             if float(np.trace(c_truth)) >= 1e-6 and float(eigs[0]) >= 1e-7:
                                 lv = float(ev @ np.linalg.solve(c_truth, ev))
+                                sign_d, logdet = np.linalg.slogdet(2.0 * math.pi * c_truth)
                                 if np.isfinite(lv) and lv >= 0.0:
                                     lev_vals.append(lv)
+                                    if sign_d > 0 and np.isfinite(logdet):
+                                        lev_nll_vals.append(0.5 * (logdet + lv))
                             if vt0_w is not None and float(np.trace(c_truth)) >= 1e-6 and float(eigs[0]) >= 1e-7:
                                 u_t = r_mt @ vt0_w
                                 u_t = u_t / np.linalg.norm(u_t)
                                 var_w = float(u_t @ c_truth @ u_t)
                                 if np.isfinite(var_w) and var_w > 1e-9:
                                     ew = float(u_t @ ev)
-                                    wk_vals.append((ew * ew) / var_w)
+                                    wv = (ew * ew) / var_w
+                                    wk_vals.append(wv)
+                                    wk_nll_vals.append(0.5 * (math.log(2.0 * math.pi * var_w) + wv))
                         if lev_vals:
                             la = np.asarray(lev_vals, dtype=float)
                             res.update({
@@ -2457,6 +2676,9 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                                 "gt_leverarm_nees_mean": round(float(np.mean(la)), 4),
                                 "gt_leverarm_nees_p50": round(float(np.percentile(la, 50)), 4),
                                 "gt_leverarm_nees_in99_ratio": round(float(np.mean(la <= 11.344867)), 4),
+                                "gt_leverarm_nees_in95_two_sided": round(float(np.mean((la >= 0.2158) & (la <= 9.3484))), 4),
+                                "gt_leverarm_nees_in99_two_sided": round(float(np.mean((la >= 0.0717) & (la <= 12.8382))), 4),
+                                "gt_leverarm_nll_mean": round(float(np.mean(lev_nll_vals)), 4) if lev_nll_vals else None,
                             })
                         if wk_vals:
                             wa = np.asarray(wk_vals, dtype=float)
@@ -2465,6 +2687,8 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                                 "gt_weak_axis_nees_mean": round(float(np.mean(wa)), 4),
                                 "gt_weak_axis_nees_p50": round(float(np.percentile(wa, 50)), 4),
                                 "gt_weak_axis_nees_in99_ratio": round(float(np.mean(wa <= 6.634897)), 4),
+                                "gt_weak_axis_nees_in95_two_sided": round(float(np.mean((wa >= 0.000982) & (wa <= 5.0239))), 4),
+                                "gt_weak_axis_nll_mean": round(float(np.mean(wk_nll_vals)), 4) if wk_nll_vals else None,
                             })
             else:
                 imu_track = read_tum(traj_dir / "baseline_imu.tum")
@@ -2488,21 +2712,29 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                     "map_tilt_deg": 0.0,
                 })
 
+        # N02: GT-free kinematic & empty-cloud starvation hard gate (runs for ALL sequences, GT or no-GT).
+        eval_tum_for_kin = (traj_dir / "pgo_final_lidar.tum") if pgo_enable else (traj_dir / "baseline_imu.tum")
+        kf_csv_for_kin = (out_dir / "keyframes.csv") if pgo_enable else None
+        kin_stats = compute_kinematic_and_empty_stats(eval_tum_for_kin, kf_csv_for_kin)
+        res.update(kin_stats)
+
         reasons = []
         program_failed = bool(
             res["event_failed_count"] != 0
             or res["indeterminant_count"] != 0
             or res["reset_count"] != 0
         )
-        integrity_failed = bool(res["duration_coverage_ratio"] < 0.98)
+        integrity_failed = bool(res["duration_coverage_ratio"] < 0.98 or kin_stats["kinematic_diverged"])
         if res["event_failed_count"] != 0:
             reasons.append(f"event_failed={res['event_failed_count']}")
         if res["indeterminant_count"] != 0:
             reasons.append(f"indeterminant={res['indeterminant_count']}")
         if res["reset_count"] != 0:
             reasons.append(f"reset={res['reset_count']}")
-        if integrity_failed:
+        if res["duration_coverage_ratio"] < 0.98:
             reasons.append(f"dur_cov={res['duration_coverage_ratio']}")
+        for dr_item in kin_stats["kinematic_diverge_reasons"]:
+            reasons.append(f"kin:{dr_item}")
         rmse_val = res.get("back_indep_rmse_m")
         accuracy_failed = bool(rmse_val is not None and rmse_val > 10.0)
         res["program_failed"] = program_failed
@@ -3147,6 +3379,27 @@ def build_jobs(part):
         # Final frozen one-shot Hold-out evaluation (run ONLY after v0.6.17 gate approval & freeze!)
         for seq in ("Urban_Tunnel03", "flat_surfaces_aggressive", "Inland_Waterways_Long_Alpha", "stairs_gamma"):
             jobs.append((seq, "p2_v0617_default", 1))
+    elif part == "v0619a_regression":
+        # Exact 10-sequence regression required by gpt6_1.md §8
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "exp07_long_corridor",
+            "hallway",
+            "Tunneling_tunnel4_gamma",
+            "exp16_attic_to_upper_gallery_2",
+            "stairs_gamma",
+            "Urban_Tunnel03",
+        ):
+            jobs.append((seq, "v0619a_det", 1))
+    elif part == "v0619a_exp01_det_vs_async":
+        # N13: compare deterministic vs production async run-to-run variance on exp01 (3x each)
+        for r in (1, 2, 3):
+            jobs.append(("exp01_construction_ground_level", "v0619a_det", r))
+        for r in (1, 2, 3):
+            jobs.append(("exp01_construction_ground_level", "v0619a_async", r))
     return jobs
 
 
@@ -3161,7 +3414,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async",
         ],
         required=True,
     )

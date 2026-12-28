@@ -647,64 +647,78 @@ def main() -> None:
         kf = str(r.get("keyframes", "-"))
         lines.append(f"| `{s}` | {r.get('replay_rate', 1.0):.1f}× | {fe} | {pgo} | {st} | {lp} | {sp} | {rss} | {cpu} | {kf} |")
 
-    # Table V-B — Unified 1.0x Runtime Parity
+    # Table V-B — Unified 1.0x Runtime Parity split strictly into L1 / L2 / L3 (N11)
     lines.extend([
         "",
-        "### V-B 同协议 1.0× 运行时横向对比（6 代表序列）",
+        "### V-B 同协议 1.0× 分层运行时横向对比（6 代表序列，N11 严禁混层排名）",
         "",
-        "> 外部 SOTA 单元格：`mean/p95 ms | CPU s | RSS MB | ret%`；`FAST-LIO2`/`Ours`：`FE p50/p99 ms | CPU s | RSS MB | dur%`。注：`hallway` 上 `FAST-LIO2` 因需导出 `.pcd` 计算弯曲峰峰值而开启 `pcd_save_en=true`，故其峰值 RSS（3345M）含点云缓存。",
+        "> 外部 SOTA 单元格：`mean/p95 ms | CPU s | RSS MB | ret%`；`FAST-LIO2`/`Ours`：`FE p50/p99 ms | CPU s | RSS MB | dur%`。**分层说明**：Layer 1 为纯里程计，Layer 2 为因果在线 SLAM，Layer 3 为最终批优化；不同速率（`1×` vs `2.5×`）与不同分母不混排。",
         "",
-        "| 序列 | Ours (`default`, 1×) | FAST-LIO2 (1×) | Point-LIO (1×) | DLIO (1×) | LIO-SAM (1×) | Voxel-SLAM (1×) | GenZ-ICP (1×*) | COIN-LIO (1×*) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "#### Layer 1 — 纯里程计（1.0× 同速率）",
+        "",
+        "| 序列 | Ours FE (`1×`) | FAST-LIO2 (`1×`) | Point-LIO (`1×`) | DLIO (`1×`) | GenZ-ICP (`1×*`) | COIN-LIO (`1×*`) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     t5b_csv_rows = []
+    def _fmt_fl(r):
+        if not r:
+            return "-"
+        p50 = r.get("fe_total_p50_ms")
+        p99 = r.get("fe_total_p99_ms")
+        cpu = r.get("mapper_cpu_s")
+        rss = r.get("peak_rss_mb")
+        dc = r.get("duration_coverage_ratio")
+        ms_s = f"{p50:.1f}/{p99:.1f}" if (p50 is not None and p99 is not None) else "n/a"
+        return f"{ms_s} \\| {cpu or 0:.0f}s \\| {rss or 0:.0f}M \\| {100*(dc or 0):.1f}%"
+
+    def _fmt_sb(s, algo, rid):
+        rs = load_sota_runs(args.sota_dir, algo, s, [rid])
+        if not rs:
+            return "-"
+        d = rs[0]
+        if d.get("status") == "not_applicable":
+            return "N/A"
+        if d.get("status") != "ok":
+            return "CRASH"
+        mn, p95 = d.get("frame_mean_ms"), d.get("frame_p95_ms")
+        cpu, rss, ret = d.get("cpu_s"), d.get("peak_rss_mb"), d.get("retention_pct")
+        ms_s = f"{mn:.1f}/{p95:.1f}" if (mn is not None and p95 is not None) else "n/a"
+        return f"{ms_s} \\| {cpu or 0:.0f}s \\| {rss or 0:.0f}M \\| {ret or 0:.1f}%"
+
     for s in T6_PARITY_6:
         r_ours = rt_map.get(s)
-        def _fmt_fl(r):
-            if not r:
-                return "-"
-            p50 = r.get("fe_total_p50_ms")
-            p99 = r.get("fe_total_p99_ms")
-            cpu = r.get("mapper_cpu_s")
-            rss = r.get("peak_rss_mb")
-            dc = r.get("duration_coverage_ratio")
-            ms_s = f"{p50:.1f}/{p99:.1f}" if (p50 is not None and p99 is not None) else "n/a"
-            return f"{ms_s} \\| {cpu or 0:.0f}s \\| {rss or 0:.0f}M \\| {100*(dc or 0):.1f}%"
-
-        def _fmt_sb(algo, rid):
-            rs = load_sota_runs(args.sota_dir, algo, s, [rid])
-            if not rs:
-                return "-"
-            d = rs[0]
-            if d.get("status") == "not_applicable":
-                return "N/A"
-            if d.get("status") != "ok":
-                return "CRASH"
-            mn, p95 = d.get("frame_mean_ms"), d.get("frame_p95_ms")
-            cpu, rss, ret = d.get("cpu_s"), d.get("peak_rss_mb"), d.get("retention_pct")
-            ms_s = f"{mn:.1f}/{p95:.1f}" if (mn is not None and p95 is not None) else "n/a"
-            return f"{ms_s} \\| {cpu or 0:.0f}s \\| {rss or 0:.0f}M \\| {ret or 0:.1f}%"
-
         ours_s = _fmt_fl(r_ours)
         bl_s = _fmt_fl(bl_1x_map.get(s))
-        pl_s = _fmt_sb("point_lio", args.sota_1x_run_id)
-        dl_s = _fmt_sb("dlio", args.sota_1x_run_id)
-        ls_s = _fmt_sb("lio_sam", args.sota_1x_run_id)
-        vs_s = _fmt_sb("voxel_slam", args.sota_1x_run_id)
-        gz_s = _fmt_sb("genz_icp", "run1")
-        cl_s = _fmt_sb("coin_lio", "run1") if s in ("exp01_construction_ground_level", "exp07_long_corridor") else ("N/A" if "gamma" in s or s == "hallway" else "2.5× (ref)")
-        lines.append(f"| `{s}` | {ours_s} | {bl_s} | {pl_s} | {dl_s} | {ls_s} | {vs_s} | {gz_s} | {cl_s} |")
-        t5b_csv_rows.append([s, ours_s, bl_s, pl_s, dl_s, ls_s, vs_s, gz_s, cl_s])
+        pl_s = _fmt_sb(s, "point_lio", args.sota_1x_run_id)
+        dl_s = _fmt_sb(s, "dlio", args.sota_1x_run_id)
+        gz_s = _fmt_sb(s, "genz_icp", "run1")
+        cl_s = _fmt_sb(s, "coin_lio", "run1") if s in ("exp01_construction_ground_level", "exp07_long_corridor") else ("N/A" if "gamma" in s or s == "hallway" else "2.5× (ref)")
+        lines.append(f"| `{s}` | {ours_s} | {bl_s} | {pl_s} | {dl_s} | {gz_s} | {cl_s} |")
+        t5b_csv_rows.append([s, "L1", ours_s, bl_s, pl_s, dl_s, gz_s, cl_s])
 
-    # Table VI — Option A Diagnostic Reframing
     lines.extend([
         "",
-        "## Table VI — 后验残差与归一化误差诊断（非经典 Kalman 一致性通过检验）",
+        "#### Layer 2/3 — 后端 SLAM（因果在线 / 最终图优化，1.0× 同速率）",
         "",
-        "> **口径声明（Option A）**：(i) `Post-Fit Odom Res.` 为因子图优化后的相对里程计边残差统计，并非预拟 Kalman 新息 NIS，故其极小均值（`0.0005–0.92`）反映保守协方差与后验拟合吸收，**不得将 `≤χ²₆,0.99` 比例解释为“一致性通过”**；(ii) `SE(3)` Umeyama 对齐吸收 6 个规范自由度，因此同时报告对齐与仅首帧平移未对齐对照；(iii) 良定场景普遍偏保守（`0.04–1.0`），而不可观零空间/退化场景（`T5`、`Shield1/6`、`flat`）严重过自信（`15–3×10⁵`），印证“图内后验一致性 ≠ 绝对可观性”（命题 1/3）。",
+        "| 序列 | Ours (`default`, 1×) | LIO-SAM (`1×`) | Voxel-SLAM (`1×`) |",
+        "| :--- | :---: | :---: | :---: |",
+    ])
+    for s in T6_PARITY_6:
+        ours_s = _fmt_fl(rt_map.get(s))
+        ls_s = _fmt_sb(s, "lio_sam", args.sota_1x_run_id)
+        vs_s = _fmt_sb(s, "voxel_slam", args.sota_1x_run_id)
+        lines.append(f"| `{s}` | {ours_s} | {ls_s} | {vs_s} |")
+        t5b_csv_rows.append([s, "L2/3", ours_s, ls_s, vs_s])
+
+    # Table VI — Lever-arm Correct & Weak-Axis NEES + Two-Sided Coverage + NLL (N07)
+    lines.extend([
         "",
-        "| 场景类别 | 序列 | N | Post-Fit Odom Res. mean (≤χ²₆,0.99) | Aligned 3-DoF Norm. Pos. Err. mean (≤χ²₃,0.99) | Filtered | Unaligned 3-DoF Norm. Pos. Err. mean (≤χ²₃,0.99) |",
-        "| :--- | :--- | ---: | :---: | :---: | ---: | :---: |",
+        "## Table VI — 杆臂正确与弱轴不确定度诊断（NEES 双侧覆盖 + NLL，N07）",
+        "",
+        "> **口径声明**：(i) 主指标已从旧原点 `gt_trans_nees_*` 全面升级为杆臂正确 `gt_leverarm_nees_*` 及弱轴 1-DoF `gt_weak_axis_nees_*`；(ii) 报告双侧 95%（`[0.216, 9.348]`）/ 99%（`[0.072, 12.838]`）覆盖率与 3-DoF / 弱轴 1-DoF NLL，严禁只看单侧上界将严重过保守误判为“一致性良好”。",
+        "",
+        "| 场景类别 | 序列 | N | Post-Fit Odom Res. mean | Lever-Arm 3-DoF NEES mean (2-sided 95%/99%) | Lever-Arm NLL | Weak-Axis 1-DoF NEES mean (2-sided 95%) | Weak-Axis NLL |",
+        "| :--- | :--- | ---: | :---: | :---: | ---: | :---: | ---: |",
     ])
     t6_csv_rows = []
     for cat, slist in CONSISTENCY_GROUPS:
@@ -714,14 +728,19 @@ def main() -> None:
                 continue
             nm, ni = mean_or_none(rs, "odom_nis_mean"), mean_or_none(rs, "odom_nis_in99_ratio")
             nis_s = f"{nm:.4f} ({ni:.3f})" if (nm is not None and ni is not None) else "N/A"
-            gm, gi = mean_or_none(rs, "gt_trans_nees_mean"), mean_or_none(rs, "gt_trans_nees_in99_ratio")
-            g_s = f"{gm:.3f} ({gi:.3f})" if (gm is not None and gi is not None) else "N/A"
-            fr = mean_or_none(rs, "gt_trans_nees_filtered_ratio")
-            fr_s = f"{fr:.3f}" if fr is not None else "N/A"
-            um, ui = mean_or_none(rs, "gt_trans_nees_unaligned_mean"), mean_or_none(rs, "gt_trans_nees_unaligned_in99_ratio")
-            u_s = f"{um:.3f} ({ui:.3f})" if (um is not None and ui is not None) else "N/A"
-            lines.append(f"| {cat} | `{s}` | {len(rs)} | {nis_s} | {g_s} | {fr_s} | {u_s} |")
-            t6_csv_rows.append([cat, s, len(rs), nm or "", ni or "", gm or "", gi or "", fr if fr is not None else "", um or "", ui or ""])
+            lm = mean_or_none(rs, "gt_leverarm_nees_mean")
+            l95 = mean_or_none(rs, "gt_leverarm_nees_in95_two_sided")
+            l99 = mean_or_none(rs, "gt_leverarm_nees_in99_two_sided")
+            lnll = mean_or_none(rs, "gt_leverarm_nll_mean")
+            wm = mean_or_none(rs, "gt_weak_axis_nees_mean")
+            w95 = mean_or_none(rs, "gt_weak_axis_nees_in95_two_sided")
+            wnll = mean_or_none(rs, "gt_weak_axis_nll_mean")
+            l_s = f"{lm:.3f} ({l95:.3f}/{l99:.3f})" if (lm is not None and l95 is not None and l99 is not None) else (f"{lm:.3f}" if lm is not None else "N/A")
+            ln_s = f"{lnll:.3f}" if lnll is not None else "N/A"
+            w_s = f"{wm:.3f} ({w95:.3f})" if (wm is not None and w95 is not None) else (f"{wm:.3f}" if wm is not None else "N/A")
+            wn_s = f"{wnll:.3f}" if wnll is not None else "N/A"
+            lines.append(f"| {cat} | `{s}` | {len(rs)} | {nis_s} | {l_s} | {ln_s} | {w_s} | {wn_s} |")
+            t6_csv_rows.append([cat, s, len(rs), nm or "", ni or "", lm or "", l95 or "", l99 or "", lnll or "", wm or "", w95 or "", wnll or ""])
 
     # Appendix Table VII — T2 7-Step Feature Ladder
     t7_csv_rows = []
@@ -800,10 +819,11 @@ def main() -> None:
         "Inland_Waterways_Long_Alpha": "长距离开阔水域，基线同量级发散",
         "Shield_tunnel6_gamma": "纯圆盾构轴向不可观零空间（命题 1）",
         "Shield_tunnel1_gamma": "纯圆盾构轴向不可观零空间（命题 1）",
-        "stairs_gamma": "健康运行（no-GT OK，`dur=1.00`）",
+        "stairs_gamma": "no-GT（必须由运动学发散门控与空关键帧比例动态判定，禁止硬编码 OK）",
     }
     for s, note in fail_notes.items():
-        dr = [r for r in grouped.get((s, "tim_default"), []) if r.get("valid")]
+        # N02/N10: include ALL recorded runs (valid OR kinematic-diverged/invalid), never drop failures!
+        dr = grouped.get((s, "tim_default"), [])
         br = [r for r in grouped.get((s, "tim_baseline"), []) if r.get("valid")]
         if not dr:
             continue
@@ -814,10 +834,15 @@ def main() -> None:
         evf = sum(int(r.get("event_failed_count", 0)) for r in dr)
         r0 = dr[0]
         reg_s = f"{r0.get('reg_accepted')}/{r0.get('reg_attempted')}"
+        dyn_note = note
+        if r0.get("kinematic_diverged"):
+            dyn_note = f"KINEMATIC DIVERGED ({','.join(r0.get('kinematic_diverge_reasons', []))})"
+        elif s == "stairs_gamma" and r0.get("valid"):
+            dyn_note = f"no-GT runtime OK (vel_max={r0.get('vel_max_mps')}m/s, empty_kf={r0.get('empty_cloud_kf_count')})"
         lines.append(
             f"| `{s}` | {f'{bl_v:.2f}' if bl_v is not None else 'n/a'} | "
             f"{f'{fe_v:.2f}' if fe_v is not None else 'n/a'} | {f'{be_v:.2f}' if be_v is not None else 'n/a'} | "
-            f"{dc_v or 0:.4f} | {evf} | {reg_s} | {r0.get('verified_loops')} | {note} |"
+            f"{dc_v or 0:.4f} | {evf} | {reg_s} | {r0.get('verified_loops')} | {dyn_note} |"
         )
 
     lines.extend([

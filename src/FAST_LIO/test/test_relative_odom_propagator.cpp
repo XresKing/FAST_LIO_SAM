@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace
@@ -308,4 +309,27 @@ TEST(RelativeOdomPropagatorTest, EmpiricalBayesFisherIsWeightInvariantAndDensity
     const pgo::Matrix6 I_weighted = pgo::RelativeOdomPropagator::computeEmpiricalBayesFisherWorld(
         c2 * G_dense, Eigen::Matrix3d::Identity(), 96, patches_dense, c2 * 96.0 * r2, c2 * 96.0, 0.015);
     EXPECT_LT((I_weighted - I_dense).cwiseAbs().maxCoeff(), 1e-9);
+}
+
+TEST(RelativeOdomPropagatorTest, NonFinitePriorFallsBackToConservativeCapNotZero)
+{
+    pgo::RelativeOdomPropagator prop;
+    pgo::RelativeOdomPropagator::PriorCapConfig cap;
+    cap.max_vel_sigma_mps = 0.25;
+    cap.max_bg_sigma_rps = 0.04;
+    cap.max_ba_sigma_mps2 = 0.18;
+
+    pgo::RelativeOdomPropagator::Matrix9 nan_prior =
+        pgo::RelativeOdomPropagator::Matrix9::Identity() * 0.01;
+    nan_prior(2, 2) = std::numeric_limits<double>::quiet_NaN();
+
+    prop.resetAtKeyframe(0.0, Eigen::Isometry3d::Identity(), nan_prior, cap);
+    EXPECT_EQ(prop.priorFallbackHits(), 1u);
+    const auto P_vb = prop.covariance15().bottomRightCorner<9, 9>();
+    EXPECT_TRUE(P_vb.allFinite());
+    EXPECT_NEAR(P_vb(0, 0), 0.25 * 0.25, 1e-12);
+    EXPECT_NEAR(P_vb(3, 3), 0.04 * 0.04, 1e-12);
+    EXPECT_NEAR(P_vb(6, 6), 0.18 * 0.18, 1e-12);
+    // Must strictly be positive definite, never zero!
+    EXPECT_GT(P_vb.eigenvalues().real().minCoeff(), 0.0);
 }

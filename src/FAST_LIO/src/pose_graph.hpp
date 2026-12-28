@@ -70,6 +70,7 @@ struct KeyFrameData {
     bool acc_steady = false;
     bool merge_into_latest = false;
     bool request_multi_frame_links = false;
+    bool starvation_imu_fallback = false;
     pgo::KeyframeAction action = pgo::KeyframeAction::InsertNormal;
     bool in_degenerate_regime = false;
     bool quarantined = false;
@@ -107,6 +108,7 @@ struct KeyFrameData {
         acc_steady = false;
         merge_into_latest = false;
         request_multi_frame_links = false;
+        starvation_imu_fallback = false;
         action = pgo::KeyframeAction::InsertNormal;
         in_degenerate_regime = false;
         quarantined = false;
@@ -229,6 +231,7 @@ struct PgoConfig {
     bool enable_entry_exit_bridge = false;
     bool log_loop_candidates_when_disabled = false;
     bool deterministic_loop_mode = false;
+    bool ikdtree_sync_rebuild_en = false;
     bool native_fidelity_bypass_en = true;
 
     bool enable_mu_loop_covariance = false;
@@ -262,6 +265,7 @@ struct LoopConstraint {
     double fitness_score = std::numeric_limits<double>::infinity();
     int inlier_count = 0;
     int macro_patch_count = 0;
+    double macro_patch_divisor_used = 1.0;
     double inlier_ratio = 0.0;
     bool converged = false;
     bool verified = false;
@@ -298,6 +302,7 @@ struct ArchivedSessionSnapshot {
 
 struct PgoSnapshot {
     std::size_t version = 0;
+    double latest_kf_stamp = 0.0;
     Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
     Eigen::Isometry3d world_from_session = Eigen::Isometry3d::Identity();
     std::vector<KeyFrameData> keyframes;
@@ -318,6 +323,9 @@ public:
     bool getFrameResult(std::uint64_t frame_id, bool& accepted) const;
 
     bool getMapToOdom(Eigen::Isometry3d& map_to_odom) const;
+    bool getMapToOdomMeta(Eigen::Isometry3d& map_to_odom,
+                          std::size_t& version_out,
+                          double& latest_kf_stamp_out) const;
     bool getSnapShot(PgoSnapshot& snapshot) const;
     std::vector<Eigen::Isometry3d> getOptimizedPoses() const;
     std::vector<KeyFrameData> getKeyframesSnapshot() const;

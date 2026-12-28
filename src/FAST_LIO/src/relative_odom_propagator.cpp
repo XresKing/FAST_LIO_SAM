@@ -11,23 +11,12 @@ namespace
 
 RelativeOdomPropagator::Matrix9 sanitizeAndCapVbPrior(
     const RelativeOdomPropagator::Matrix9& raw_prior,
-    const RelativeOdomPropagator::PriorCapConfig& cap)
+    const RelativeOdomPropagator::PriorCapConfig& cap,
+    bool* fallback_triggered,
+    bool* cap_clipped)
 {
-    if(!raw_prior.allFinite())
-    {
-        return RelativeOdomPropagator::Matrix9::Zero();
-    }
-
-    RelativeOdomPropagator::Matrix9 sym = 0.5 * (raw_prior + raw_prior.transpose());
-    Eigen::SelfAdjointEigenSolver<RelativeOdomPropagator::Matrix9> es(sym);
-    if(es.info() != Eigen::Success || !es.eigenvalues().allFinite())
-    {
-        return RelativeOdomPropagator::Matrix9::Zero();
-    }
-
-    RelativeOdomPropagator::Matrix9 psd =
-        es.eigenvectors() * es.eigenvalues().cwiseMax(0.0).asDiagonal() *
-        es.eigenvectors().transpose();
+    if(fallback_triggered) *fallback_triggered = false;
+    if(cap_clipped) *cap_clipped = false;
 
     Eigen::Matrix<double, 9, 1> max_var;
     const double v_cap = std::max(1e-6, cap.max_vel_sigma_mps * cap.max_vel_sigma_mps);
@@ -37,15 +26,38 @@ RelativeOdomPropagator::Matrix9 sanitizeAndCapVbPrior(
     max_var.segment<3>(3).setConstant(bg_cap);
     max_var.segment<3>(6).setConstant(ba_cap);
 
+    // N06: Never return zero covariance on non-finite input or eigendecomposition failure,
+    // because zero covariance implies infinite certainty and causes catastrophic overconfidence.
+    if(!raw_prior.allFinite())
+    {
+        if(fallback_triggered) *fallback_triggered = true;
+        return max_var.asDiagonal();
+    }
+
+    RelativeOdomPropagator::Matrix9 sym = 0.5 * (raw_prior + raw_prior.transpose());
+    Eigen::SelfAdjointEigenSolver<RelativeOdomPropagator::Matrix9> es(sym);
+    if(es.info() != Eigen::Success || !es.eigenvalues().allFinite())
+    {
+        if(fallback_triggered) *fallback_triggered = true;
+        return max_var.asDiagonal();
+    }
+
+    RelativeOdomPropagator::Matrix9 psd =
+        es.eigenvectors() * es.eigenvalues().cwiseMax(0.0).asDiagonal() *
+        es.eigenvectors().transpose();
+
     // Correlation-preserving congruence cap D * psd * D.
     Eigen::Matrix<double, 9, 1> scale = Eigen::Matrix<double, 9, 1>::Ones();
+    bool clipped = false;
     for(int i = 0; i < 9; ++i)
     {
         if(psd(i, i) > max_var(i) && psd(i, i) > 0.0)
         {
             scale(i) = std::sqrt(max_var(i) / psd(i, i));
+            clipped = true;
         }
     }
+    if(cap_clipped) *cap_clipped = clipped;
     psd = (scale.asDiagonal() * psd * scale.asDiagonal()).eval();
     return (0.5 * (psd + psd.transpose())).eval();
 }
@@ -90,7 +102,12 @@ void RelativeOdomPropagator::resetAtKeyframe(double stamp,
     effective_start_pose_lidar_ = anchor_pose_lidar;
     anchor_pose_lidar_ = anchor_pose_lidar;
     sigma_15_.setZero();
-    sigma_15_.bottomRightCorner<9, 9>() = sanitizeAndCapVbPrior(P_vb_world, cap);
+    bool fallback_hit = false;
+    bool cap_hit = false;
+    sigma_15_.bottomRightCorner<9, 9>() =
+        sanitizeAndCapVbPrior(P_vb_world, cap, &fallback_hit, &cap_hit);
+    if(fallback_hit) ++prior_fallback_hits_;
+    if(cap_hit) ++prior_cap_hits_;
 }
 
 void RelativeOdomPropagator::propagateImuStep(double dt,
@@ -150,12 +167,13 @@ void RelativeOdomPropagator::propagateImuStep(double dt,
     }
 }
 
-std::uint32_t RelativeOdomPropagator::sphericalPatchKey(double x,
-                                                        double y,
-                                                        double z,
-                                                        int azimuth_bins,
-                                                        int elevation_bins,
-                                                        double range_base_m) noexcept
+RelativeOdomPropagator::SphericalPatchIndex RelativeOdomPropagator::sphericalPatchIndex(
+    double x,
+    double y,
+    double z,
+    int azimuth_bins,
+    int elevation_bins,
+    double range_base_m) noexcept
 {
     const int az_n = std::clamp(azimuth_bins, 4, 180);
     const int el_n = std::clamp(elevation_bins, 2, 90);
@@ -180,9 +198,48 @@ std::uint32_t RelativeOdomPropagator::sphericalPatchKey(double x,
         }
     }
 
-    return (static_cast<std::uint32_t>(r_idx) << 16) |
-           (static_cast<std::uint32_t>(el_idx) << 8) |
-           static_cast<std::uint32_t>(az_idx);
+    return SphericalPatchIndex{az_idx, el_idx, r_idx};
+}
+
+std::uint32_t RelativeOdomPropagator::encodeSphericalPatchKey(
+    const SphericalPatchIndex& idx) noexcept
+{
+    const std::uint32_t r = static_cast<std::uint32_t>(std::clamp(idx.r, 0, 255));
+    const std::uint32_t el = static_cast<std::uint32_t>(std::clamp(idx.el, 0, 255));
+    const std::uint32_t az = static_cast<std::uint32_t>(std::clamp(idx.az, 0, 255));
+    return (r << 16) | (el << 8) | az;
+}
+
+RelativeOdomPropagator::SphericalPatchIndex RelativeOdomPropagator::decodeSphericalPatchKey(
+    std::uint32_t key) noexcept
+{
+    return SphericalPatchIndex{
+        static_cast<int>(key & 0xFFu),
+        static_cast<int>((key >> 8) & 0xFFu),
+        static_cast<int>((key >> 16) & 0xFFu)};
+}
+
+int RelativeOdomPropagator::sphericalPatchBitIndex(double x,
+                                                   double y,
+                                                   double z,
+                                                   int azimuth_bins,
+                                                   int elevation_bins) noexcept
+{
+    const int az_n = std::clamp(azimuth_bins, 4, 180);
+    const int el_n = std::clamp(elevation_bins, 2, 90);
+    const SphericalPatchIndex idx = sphericalPatchIndex(x, y, z, az_n, el_n, 0.0);
+    return idx.el * az_n + idx.az;
+}
+
+std::uint32_t RelativeOdomPropagator::sphericalPatchKey(double x,
+                                                        double y,
+                                                        double z,
+                                                        int azimuth_bins,
+                                                        int elevation_bins,
+                                                        double range_base_m) noexcept
+{
+    return encodeSphericalPatchKey(
+        sphericalPatchIndex(x, y, z, azimuth_bins, elevation_bins, range_base_m));
 }
 
 int RelativeOdomPropagator::countSphericalPatches(const std::vector<Eigen::Vector3d>& points_body,

@@ -278,11 +278,38 @@ void PgoBackend::stop()
                 ++p_landmark_count;
         }
         const OdomNisSummary odom_nis = computeOdomNisSummaryLocked(0);
+        std::size_t empty_cloud_kfs = 0;
+        std::size_t consec_empty = 0;
+        std::size_t max_consec_empty = 0;
+        double total_kf_dur = 0.0;
+        double valid_lidar_dur = 0.0;
+        for(std::size_t ki = 0; ki < keyframes_.size(); ++ki)
+        {
+            const bool is_empty = (!keyframes_[ki].cloud_lidar || keyframes_[ki].cloud_lidar->empty());
+            if(is_empty)
+            {
+                ++empty_cloud_kfs;
+                ++consec_empty;
+                if(consec_empty > max_consec_empty) max_consec_empty = consec_empty;
+            }
+            else
+            {
+                consec_empty = 0;
+            }
+            if(ki > 0)
+            {
+                const double dt_kf = std::max(0.0, keyframes_[ki].stamp - keyframes_[ki - 1].stamp);
+                total_kf_dur += dt_kf;
+                if(!is_empty && !keyframes_[ki].starvation_imu_fallback && !keyframes_[ki].quarantined)
+                    valid_lidar_dur += dt_kf;
+            }
+        }
+        const double valid_lidar_cov_ratio = (total_kf_dur > 1e-6) ? (valid_lidar_dur / total_kf_dur) : 0.0;
         // stop() is idempotent. Replace only this run's completion marker.
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks,reg_rejected_low_gain,reg_gain_min_mean,reg_gain_weak_mean,odom_nis_count,odom_nis_mean,odom_nis_p90,odom_nis_in99_ratio,reg_rejected_consistency\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks,reg_rejected_low_gain,reg_gain_min_mean,reg_gain_weak_mean,odom_nis_count,odom_nis_mean,odom_nis_p90,odom_nis_in99_ratio,reg_rejected_consistency,deterministic_loop_mode,ikdtree_sync_rebuild_en,empty_cloud_keyframes,max_consec_empty_kfs,valid_lidar_update_cov_ratio\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
                   << total_estimates << ',' << loop_constraints_.size() << ','
                   << structural_priors_.totalPlaneGravInvChecks() << ','
@@ -305,7 +332,12 @@ void PgoBackend::stop()
                   << odom_nis.mean << ','
                   << odom_nis.p90 << ','
                   << odom_nis.in99_ratio << ','
-                  << structural_priors_.totalRegRejectedConsistency() << '\n';
+                  << structural_priors_.totalRegRejectedConsistency() << ','
+                  << (config_.deterministic_loop_mode ? 1 : 0) << ','
+                  << (config_.ikdtree_sync_rebuild_en ? 1 : 0) << ','
+                  << empty_cloud_kfs << ','
+                  << max_consec_empty << ','
+                  << valid_lidar_cov_ratio << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
         }
         std::ofstream pos_cov_out;
@@ -1709,7 +1741,9 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         diagnostic::pose(keyframe_log_, stored_kf.imu_T_lidar);
         keyframe_log_ << ',' << stored_kf.interval.samples << ',' << stored_kf.interval.invalid_samples
                       << ',' << stored_kf.interval.start_stamp << ',' << stored_kf.interval.end_stamp
-                      << ',' << stored_kf.interval.last_frame_id << ',' << stored_kf.session_id << '\n';
+                      << ',' << stored_kf.interval.last_frame_id << ',' << stored_kf.session_id
+                      << ',' << (stored_kf.starvation_imu_fallback ? 1 : 0)
+                      << ',' << stored_kf.geometry.effective_points << '\n';
         diagnostic::check(keyframe_log_, "keyframes.csv");
     }
     if(stored_kf.quarantined && optimized_estimates_.exists(current_symbol))
@@ -2260,6 +2294,7 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
                 (config_.loop_use_macro_patch_divisor && best_constraint.macro_patch_count > 0)
                     ? static_cast<double>(best_constraint.macro_patch_count)
                     : config_.loop_fitness_var_divisor;
+            best_constraint.macro_patch_divisor_used = lcfg.fitness_var_divisor;
             const pgo::LoopCovarianceResult loop_res = pgo::computeNormalizedLoopCovariance(
                 best_constraint.hessian, best_constraint.char_length_m,
                 best_constraint.fitness_score, lcfg);
@@ -2964,8 +2999,8 @@ bool PgoBackend::verifyLoopInFrames(
         if(result.converged && target_from_source.allFinite())
         {
             const std::size_t n_src = source_native->size();
-            const int az_bins = std::max(1, config_.odom_covariance.patch_azimuth_bins);
-            const int el_bins = std::max(1, config_.odom_covariance.patch_elevation_bins);
+            const int az_bins = std::clamp(config_.odom_covariance.patch_azimuth_bins, 4, 180);
+            const int el_bins = std::clamp(config_.odom_covariance.patch_elevation_bins, 2, 90);
             const double r_base = config_.odom_covariance.patch_range_base_m;
             if(r_base <= 0.0 && static_cast<std::size_t>(az_bins) * static_cast<std::size_t>(el_bins) <= 64u)
             {
@@ -2982,13 +3017,11 @@ bool PgoBackend::verifyLoopInFrames(
                     {
                         ++inlier_count;
                         squared_error_sum += nn_sq;
-                        const std::uint64_t key = pgo::RelativeOdomPropagator::sphericalPatchKey(
-                            p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins, 0.0);
-                        const std::uint32_t az = static_cast<std::uint32_t>(key & 0xFFFFu);
-                        const std::uint32_t el = static_cast<std::uint32_t>((key >> 16) & 0xFFFFu);
-                        const std::uint32_t bit = el * static_cast<std::uint32_t>(az_bins) + az;
-                        if(bit < 64u)
-                            patch_mask |= (1ULL << bit);
+                        // N01 fix: use authoritative single-source-of-truth bit index (was mis-decoding 8-bit fields as 16-bit).
+                        const int bit = pgo::RelativeOdomPropagator::sphericalPatchBitIndex(
+                            p_s.x(), p_s.y(), p_s.z(), az_bins, el_bins);
+                        if(bit >= 0 && bit < 64)
+                            patch_mask |= (1ULL << static_cast<std::uint32_t>(bit));
                     }
                 }
                 macro_patch_count = __builtin_popcountll(patch_mask);
@@ -3170,7 +3203,7 @@ void PgoBackend::initializeDiagnostics()
         keyframe_log_ << "batch,id,frame_id,t,cloud_points";
         diagnostic::poseHeader(keyframe_log_, "odom_lidar_");
         diagnostic::poseHeader(keyframe_log_, "imu_T_lidar_");
-        keyframe_log_ << ",interval_samples,interval_invalid_samples,interval_start,interval_end,interval_last_frame_id,session_id\n";
+        keyframe_log_ << ",interval_samples,interval_invalid_samples,interval_start,interval_end,interval_last_frame_id,session_id,starvation_imu_fallback,eff_lidar_matches\n";
     }
     if(diagnostic::open(pose_history_log_, prefix + "optimized_poses.csv"))
     {
@@ -3194,7 +3227,7 @@ void PgoBackend::initializeDiagnostics()
     }
     if(diagnostic::open(loop_log_, prefix + "loop_candidates.csv"))
     {
-        loop_log_ << "batch,source_id,target_id,source_t,converged,verified,selected,inserted,reason,fitness,inliers,inlier_ratio,source_points,target_points,registration_ms,sigma";
+        loop_log_ << "batch,source_id,target_id,source_t,converged,verified,selected,inserted,reason,fitness,inliers,inlier_ratio,source_points,target_points,registration_ms,sigma,macro_patch_count,macro_patch_divisor";
         diagnostic::poseHeader(loop_log_, "initial_target_T_source_");
         diagnostic::poseHeader(loop_log_, "target_T_source_");
         loop_log_ << '\n';
@@ -3230,7 +3263,9 @@ void PgoBackend::writeLoopDiagnostic(const KeyFrameData& current, const LoopCons
               << ',' << loop.fitness_score << ',' << loop.inlier_count << ',' << loop.inlier_ratio
               << ',' << loop.source_points << ',' << loop.target_points << ',' << loop.registration_ms
               << ',' << (selected && config_.enable_loop_factors
-                  ? std::max(0.1, std::sqrt(loop.fitness_score)) : std::numeric_limits<double>::quiet_NaN());
+                  ? std::max(0.1, std::sqrt(loop.fitness_score)) : std::numeric_limits<double>::quiet_NaN())
+              << ',' << loop.macro_patch_count
+              << ',' << loop.macro_patch_divisor_used;
     diagnostic::pose(loop_log_, loop.initial_relative_pose);
     diagnostic::pose(loop_log_, loop.relative_pose);
     loop_log_ << '\n';
@@ -3372,6 +3407,18 @@ bool PgoBackend::getMapToOdom(Eigen::Isometry3d &map_to_odom) const
   return true;
 }
 
+bool PgoBackend::getMapToOdomMeta(Eigen::Isometry3d& map_to_odom,
+                                  std::size_t& version_out,
+                                  double& latest_kf_stamp_out) const
+{
+  std::lock_guard<std::mutex> lock(result_mutex_);
+  if(!published_snapshot_) return false;
+  map_to_odom = published_snapshot_ -> map_to_odom;
+  version_out = published_snapshot_ -> version;
+  latest_kf_stamp_out = published_snapshot_ -> latest_kf_stamp;
+  return true;
+}
+
 bool PgoBackend::getLatestMarginalCovariance(pgo::Matrix6& covariance_out) const
 {
   std::lock_guard<std::mutex> lock(result_mutex_);
@@ -3396,6 +3443,7 @@ void PgoBackend::publishReadState()
 {
     auto snapshot = std::make_shared<PgoSnapshot>();
     snapshot -> version = graph_version_.load();
+    snapshot -> latest_kf_stamp = keyframes_.empty() ? 0.0 : keyframes_.back().stamp;
     snapshot -> map_to_odom = map_to_odom_;
     snapshot -> world_from_session = current_world_from_session_;
     snapshot -> loop_constraints = loop_constraints_;
@@ -3851,7 +3899,8 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
         diagnostic::pose(keyframe_log_, b0.imu_T_lidar);
         keyframe_log_ << ',' << b0.interval.samples << ',' << b0.interval.invalid_samples
                       << ',' << b0.interval.start_stamp << ',' << b0.interval.end_stamp
-                      << ',' << b0.interval.last_frame_id << ',' << b0.session_id << '\n';
+                      << ',' << b0.interval.last_frame_id << ',' << b0.session_id
+                      << ",0," << b0.geometry.effective_points << '\n';
         diagnostic::check(keyframe_log_, "keyframes.csv");
     }
     const gtsam::Symbol b0_sym('x', 0);

@@ -2719,10 +2719,17 @@ TEST(TroM4Lite, M4LiteDefaultPathDisablesLegacyS8AndGainKnobs)
     }
     const auto final_rows = readCsv(directory + "/pgo_final.csv");
     ASSERT_EQ(final_rows.size(), 2u);
-    EXPECT_EQ(final_rows[0].back(), "reg_rejected_consistency");
-    EXPECT_EQ(final_rows[1].back(), "0");
-    EXPECT_EQ(final_rows[1][final_rows[1].size() - 5], "9"); // odom_nis_count
-    EXPECT_EQ(final_rows[1][17], "0"); // reg_rejected_low_gain == 0 when reg_min_structural_gain == 0.0
+    auto colVal = [&](const std::string& name) -> std::string {
+        for(std::size_t c = 0; c < final_rows[0].size(); ++c)
+            if(final_rows[0][c] == name && c < final_rows[1].size())
+                return final_rows[1][c];
+        return "<missing>";
+    };
+    EXPECT_EQ(colVal("reg_rejected_consistency"), "0");
+    EXPECT_EQ(colVal("odom_nis_count"), "9");
+    EXPECT_EQ(colVal("reg_rejected_low_gain"), "0"); // reg_min_structural_gain == 0.0
+    EXPECT_EQ(colVal("valid_lidar_update_cov_ratio"), "1");
+    EXPECT_EQ(colVal("empty_cloud_keyframes"), "0");
 
     const auto pos_cov_rows = readCsv(directory + "/pgo_final_pos_cov.csv");
     ASSERT_EQ(pos_cov_rows.size(), 11u);

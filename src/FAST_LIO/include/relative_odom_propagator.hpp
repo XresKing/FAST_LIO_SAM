@@ -90,6 +90,36 @@ public:
                           const Eigen::Vector3d& cov_bg,
                           const Eigen::Vector3d& cov_ba);
 
+    struct SphericalPatchIndex
+    {
+        int az = 0; // bits 0..7
+        int el = 0; // bits 8..15
+        int r = 0;  // bits 16..23
+    };
+
+    /**
+     * @brief Authoritative spherical-frustum macro-patch index computation (N01 single source of truth).
+     */
+    static SphericalPatchIndex sphericalPatchIndex(double x,
+                                                   double y,
+                                                   double z,
+                                                   int azimuth_bins = 10,
+                                                   int elevation_bins = 6,
+                                                   double range_base_m = 0.0) noexcept;
+
+    static std::uint32_t encodeSphericalPatchKey(const SphericalPatchIndex& idx) noexcept;
+
+    static SphericalPatchIndex decodeSphericalPatchKey(std::uint32_t key) noexcept;
+
+    /**
+     * @brief Returns linear bit index [0, az_n * el_n - 1] for range-invariant spherical patches.
+     */
+    static int sphericalPatchBitIndex(double x,
+                                      double y,
+                                      double z,
+                                      int azimuth_bins = 10,
+                                      int elevation_bins = 6) noexcept;
+
     /**
      * @brief Counts occupied spherical-frustum macro-patches (azimuth sweep sector x elevation
      *        band x octave range shell) among matched body-frame LiDAR points.
@@ -105,6 +135,9 @@ public:
                                            int azimuth_bins = 10,
                                            int elevation_bins = 6,
                                            double range_base_m = 0.0) noexcept;
+
+    std::uint64_t priorFallbackHits() const noexcept { return prior_fallback_hits_; }
+    std::uint64_t priorCapHits() const noexcept { return prior_cap_hits_; }
 
     /**
      * @brief Converts hShareModel's G_pose (columns [world_pos(3), imu_local_rot(3)]) and
@@ -122,8 +155,10 @@ public:
 
     /**
      * @brief Rank-deficient-safe Joseph-form Kalman/information update on the top-left 6x6
-     *        pose block [dp_rel_W, dtheta_rel_W]. Nullspace directions (e.g. corridor axis)
-     *        are left untouched and continue evolving under pure IMU + bias dynamics.
+     *        pose block [dp_rel_W, dtheta_rel_W]. For any direction u with H u = 0, direct
+     *        measurement Fisher information vanishes (u^T H^T R^{-1} H u = 0); however, if
+     *        prior cross-correlations P^-_{u, perp} are non-zero, the Kalman update can still
+     *        indirectly modify the posterior variance along u.
      */
     void updateLidarFisher(const Matrix6& I_lidar_world);
 
@@ -155,6 +190,8 @@ private:
     bool has_prefix_cov_ = false;
     Matrix6 prefix_cov_lidar_ = Matrix6::Zero();
     Matrix15 sigma_15_ = Matrix15::Zero();
+    std::uint64_t prior_fallback_hits_ = 0;
+    std::uint64_t prior_cap_hits_ = 0;
 };
 
 } // namespace pgo

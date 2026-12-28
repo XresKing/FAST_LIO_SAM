@@ -871,6 +871,7 @@ void LaserMapper::initializeComponents()
         ikd_cfg.det_range = det_range_;
         ikd_cfg.mov_threshold = mov_threshold_;
         nh_.param<bool>("mapping/ikdtree_sync_rebuild_en", ikd_cfg.sync_rebuild_en, false);
+        pgo_config_.ikdtree_sync_rebuild_en = ikd_cfg.sync_rebuild_en;
         map_backend_ = std::make_unique<fast_lio::IkdTreeMapBackend>(ikd_cfg);
     }
     FL_INFO("CONFIG", "map_backend", "backend=" << map_backend_->name());
@@ -914,6 +915,8 @@ void LaserMapper::initializeFiles()
             pgo_config_.diagnostics_directory = diagnostics_directory_;
             if(diagnostic::open(pgo_publication_log_, diagnostics_directory_ + "/pgo_publications.csv"))
                 pgo_publication_log_ << "batch,stamp,keyframes,map_published,map_points\n";
+            if(diagnostic::open(online_published_log_, diagnostics_directory_ + "/online_published_poses.csv"))
+                online_published_log_ << "t,x,y,z,qx,qy,qz,qw,graph_version,pub_latency_s\n";
             const std::string csv = degeneracy_params_.path_to_logs.empty()
                 ? diagnostics_directory_ + "/degeneracy_log.csv" : degeneracy_params_.path_to_logs;
             degeneracy_logger_.open(csv);
@@ -2693,6 +2696,7 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp, bool ieskf_committed)
     tmp_keyframe_.odom_pose_lidar = pose;
     tmp_keyframe_.merge_into_latest = merge_into_latest;
     tmp_keyframe_.request_multi_frame_links = request_multi_frame_links;
+    tmp_keyframe_.starvation_imu_fallback = starvation_imu_fallback;
     tmp_keyframe_.action = dynamic_keyframe_gate_.config.enabled
         ? dyn_decision.action
         : pgo::KeyframeAction::InsertNormal;
@@ -2846,7 +2850,9 @@ void LaserMapper::publishPgoResults(const ros::Time& stamp)
         return;
 
     Eigen::Isometry3d map_to_odom;
-    if(!pgo_backend_ -> getMapToOdom(map_to_odom))
+    std::size_t pub_graph_version = 0;
+    double pub_latest_kf_stamp = 0.0;
+    if(!pgo_backend_ -> getMapToOdomMeta(map_to_odom, pub_graph_version, pub_latest_kf_stamp))
         return;
     const Eigen::Quaterniond rotation(map_to_odom.linear());
     tf::Transform transform;
@@ -2866,6 +2872,17 @@ void LaserMapper::publishPgoResults(const ros::Time& stamp)
         // Keep PGO odometry smoothly on backend IMU blind-flight pose during frontend divergence
     }
     const Eigen::Quaterniond orientation(pose.linear());
+    if(online_published_log_.is_open())
+    {
+        const double pub_latency_s =
+            (pub_latest_kf_stamp > 0.0) ? (stamp.toSec() - pub_latest_kf_stamp) : 0.0;
+        online_published_log_ << std::setprecision(15) << stamp.toSec() << ','
+                              << pose.translation().x() << ',' << pose.translation().y() << ','
+                              << pose.translation().z() << ','
+                              << orientation.x() << ',' << orientation.y() << ','
+                              << orientation.z() << ',' << orientation.w() << ','
+                              << pub_graph_version << ',' << pub_latency_s << '\n';
+    }
     nav_msgs::Odometry odometry;
     odometry.header.stamp = stamp;
     odometry.header.frame_id = "map";
@@ -3669,6 +3686,11 @@ void LaserMapper::saveOutputs()
     diagnostic::check(map_write_log_, "map_write.csv", true);
     map_write_log_.close();
     pgo_publication_log_.close();
+    if(online_published_log_.is_open())
+    {
+        diagnostic::check(online_published_log_, "online_published_poses.csv", true);
+        online_published_log_.close();
+    }
 
     if(runtime_pos_log_)
     {

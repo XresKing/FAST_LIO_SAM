@@ -104,6 +104,25 @@ def write_tum(path, poses, prefix):
             stream.write(" ".join(f"{float(value):.12f}" for value in values) + "\n")
 
 
+def _export_online_published_tum(run_dir, output_path):
+    pub_path = run_dir / "online_published_poses.csv"
+    if not pub_path.is_file():
+        return False
+    rows = []
+    for row in iter_csv(pub_path):
+        try:
+            rows.append(tuple(float(row[k]) for k in ("t", "x", "y", "z", "qx", "qy", "qz", "qw")))
+        except (KeyError, ValueError):
+            continue
+    if not rows:
+        return False
+    rows.sort(key=lambda r: r[0])
+    with output_path.open("w") as stream:
+        for vals in rows:
+            stream.write(" ".join(f"{v:.12f}" for v in vals) + "\n")
+    return True
+
+
 def export_run(run_dir, output_dir):
     run_dir = Path(run_dir)
     output_dir = Path(output_dir)
@@ -155,7 +174,10 @@ def export_run(run_dir, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     write_tum(output_dir / "fastlio_frontend_lidar.tum", frontend, "odom_lidar_")
     write_tum(output_dir / "pgo_final_lidar.tum", backend, "map_lidar_")
+    _export_online_tum(run_dir, frontend, output_dir / "pgo_online_batchsync_lidar.tum")
+    # Preserve legacy filename alias for batch-synced causal reconstruction.
     _export_online_tum(run_dir, frontend, output_dir / "pgo_online_lidar.tum")
+    _export_online_published_tum(run_dir, output_dir / "pgo_online_published_lidar.tum")
     return final_batch, len(frontend)
 
 

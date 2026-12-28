@@ -638,6 +638,7 @@ private:
     std::ofstream fout_out_;
     std::ofstream fout_dbg_;
     std::ofstream pgo_publication_log_;
+    std::ofstream online_published_log_;
     bool frontend_update_trace_en_ = false;
     std::ofstream frontend_update_log_;
     map_protection::Mode map_write_mode_ = map_protection::Mode::Off;
