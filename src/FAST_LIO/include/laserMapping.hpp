@@ -28,6 +28,7 @@
 #include <sensor_msgs/Imu.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <std_msgs/Float32MultiArray.h>
+#include <std_msgs/Float64MultiArray.h>
 #include <tf/transform_broadcaster.h>
 #include <tf/transform_datatypes.h>
 #include <visualization_msgs/Marker.h>
@@ -47,6 +48,7 @@
 #include "degenerate_aware_module.hpp"
 #include "dynamic_keyframe.hpp"
 #include "inertial_takeover.hpp"
+#include "integrity_monitor.hpp"
 #include "pgo_measurements.hpp"
 #include "pose_graph.hpp"
 #include "preprocess.h"
@@ -163,6 +165,8 @@ public:
    * @param stamp 当前时间戳
    */
     void publishPgoResults(const ros::Time& stamp);
+    void updateIntegrityAndLog(double stamp, bool ieskf_committed, bool cloud_empty);
+    void writeIntegritySummary();
 
 private:
     // =========================================================================
@@ -386,6 +390,7 @@ private:
     ros::Publisher pubPgoPath_;
     ros::Publisher pubPgoMap_;
     ros::Publisher pubLoopMarkers_;
+    ros::Publisher pubIntegrityStatus_;
     tf::TransformBroadcaster tf_broadcaster_;
     nav_msgs::Path pgo_path_;
     std::size_t last_pgo_published_version_ = 0;
@@ -642,6 +647,10 @@ private:
     std::ofstream fout_dbg_;
     std::ofstream pgo_publication_log_;
     std::ofstream online_published_log_;
+    std::ofstream integrity_log_;
+    pgo::IntegrityConfig integrity_config_;
+    pgo::IntegrityMonitor integrity_monitor_;
+    bool integrity_summary_written_ = false;
     bool frontend_update_trace_en_ = false;
     std::ofstream frontend_update_log_;
     map_protection::Mode map_write_mode_ = map_protection::Mode::Off;

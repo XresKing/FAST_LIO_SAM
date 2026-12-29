@@ -224,6 +224,280 @@ def compute_kinematic_and_empty_stats(tum_path, kf_csv_path=None):
     return stats
 
 
+def compute_integrity_metrics(integrity_csv_path, truth=None, gap=0.1, sparse=False,
+                              alert_limits=(0.2, 0.5, 1.0, 2.0, 5.0, 10.0), kin_vel_thresh_mps=30.0):
+    """N03/N18: Compute GT-free availability/outage/recovery & GT-based HMI/MAR/FAR/lead-time."""
+    out = {
+        "integrity_scans": 0,
+        "nominal_ratio": None,
+        "degraded_ratio": None,
+        "coasting_ratio": None,
+        "unavailable_ratio": None,
+        "recovering_ratio": None,
+        "trusted_availability_ratio": None,
+        "outage_total_s": 0.0,
+        "max_cont_outage_s": 0.0,
+        "unavail_episodes": 0,
+        "recovered_episodes": 0,
+        "recovery_rate": None,
+        "first_alert_t": None,
+        "first_unavail_t": None,
+        "kinematic_warning_lead_time_s": None,
+        "integrity_declared_unavailable": False,
+        "pl_3d_mean_m": None,
+        "pl_3d_p95_m": None,
+        "pl_weak_mean_m": None,
+        "risk_availability_curve": [],
+    }
+    if integrity_csv_path is None or not Path(integrity_csv_path).is_file():
+        return out
+    try:
+        rows = read_csv(Path(integrity_csv_path))
+    except Exception:
+        return out
+    if not rows:
+        return out
+
+    n = len(rows)
+    ts = np.array([float(r["t"]) for r in rows], dtype=float)
+    states = np.array([int(float(r["state"])) for r in rows], dtype=int)
+    trusted = np.array([int(float(r["trusted"])) != 0 for r in rows], dtype=bool)
+    speeds = np.array([float(r["speed_mps"]) for r in rows], dtype=float)
+    pl_3d = np.array([float(r["pl_3d"]) for r in rows], dtype=float)
+    pl_weak = np.array([float(r["pl_weak"]) for r in rows], dtype=float)
+
+    out["integrity_scans"] = n
+    out["nominal_ratio"] = round(float(np.mean(states == 0)), 4)
+    out["degraded_ratio"] = round(float(np.mean(states == 1)), 4)
+    out["coasting_ratio"] = round(float(np.mean(states == 2)), 4)
+    out["unavailable_ratio"] = round(float(np.mean(states == 3)), 4)
+    out["recovering_ratio"] = round(float(np.mean(states == 4)), 4)
+    out["trusted_availability_ratio"] = round(float(np.mean(trusted)), 4)
+    out["pl_3d_mean_m"] = round(float(np.nanmean(pl_3d)), 4) if np.any(np.isfinite(pl_3d)) else None
+    out["pl_3d_p95_m"] = round(float(np.nanpercentile(pl_3d[np.isfinite(pl_3d)], 95)), 4) if np.any(np.isfinite(pl_3d)) else None
+    out["pl_weak_mean_m"] = round(float(np.nanmean(pl_weak)), 4) if np.any(np.isfinite(pl_weak)) else None
+
+    outage_total = 0.0
+    cur_outage = 0.0
+    max_outage = 0.0
+    episodes = 0
+    recovered = 0
+    in_ep = False
+    for i in range(n):
+        dt = max(0.0, ts[i] - ts[i - 1]) if i > 0 else 0.0
+        if not trusted[i]:
+            outage_total += dt
+            cur_outage += dt
+            if cur_outage > max_outage:
+                max_outage = cur_outage
+            if not in_ep and states[i] == 3:
+                episodes += 1
+                in_ep = True
+        else:
+            if in_ep:
+                recovered += 1
+                in_ep = False
+            cur_outage = 0.0
+    out["outage_total_s"] = round(float(outage_total), 3)
+    out["max_cont_outage_s"] = round(float(max_outage), 3)
+    out["unavail_episodes"] = episodes
+    out["recovered_episodes"] = recovered
+    out["recovery_rate"] = round(float(recovered / episodes), 4) if episodes > 0 else None
+
+    alert_idxs = np.where(states != 0)[0]
+    unavail_idxs = np.where(states == 3)[0]
+    first_alert = float(ts[alert_idxs[0]]) if len(alert_idxs) > 0 else None
+    first_unavail = float(ts[unavail_idxs[0]]) if len(unavail_idxs) > 0 else None
+    out["first_alert_t"] = round(first_alert, 3) if first_alert is not None else None
+    out["first_unavail_t"] = round(first_unavail, 3) if first_unavail is not None else None
+
+    fast_idxs = np.where(speeds > kin_vel_thresh_mps)[0]
+    if len(fast_idxs) > 0 and first_alert is not None:
+        out["kinematic_warning_lead_time_s"] = round(float(ts[fast_idxs[0]] - first_alert), 3)
+
+    out["integrity_declared_unavailable"] = bool(
+        out["unavailable_ratio"] > 0.05 or out["trusted_availability_ratio"] < 0.80
+    )
+
+    if truth is not None and len(truth) >= 2:
+        try:
+            pos_w = np.array([[float(r["x"]), float(r["y"]), float(r["z"])] for r in rows], dtype=float)
+            if sparse:
+                est_arr = np.column_stack([ts, pos_w])
+                valid_gt, est_interp = interpolate_truth(est_arr, truth[:, 0], gap)
+                gt_ts = truth[valid_gt, 0]
+                est_idx = np.array([int(np.argmin(np.abs(ts - tg))) for tg in gt_ts], dtype=int)
+                est_xyz = est_interp[valid_gt]
+                gt_xyz = truth[valid_gt, 1:4]
+            else:
+                valid_m, truth_xyz = interpolate_truth(truth, ts, gap)
+                est_idx = np.where(valid_m)[0]
+                est_xyz = pos_w[valid_m]
+                gt_xyz = truth_xyz[valid_m]
+            if len(est_idx) >= 5 and np.all(np.isfinite(est_xyz)):
+                R_aln, t_aln = align_se3(est_xyz, gt_xyz)
+                est_aln_g = est_xyz @ R_aln + t_aln
+                global_rmse = float(np.sqrt(np.mean(np.sum((est_aln_g - gt_xyz) ** 2, axis=1))))
+                if global_rmse <= 5.0:
+                    est_aln = est_aln_g
+                    out["integrity_align_mode"] = "global_se3"
+                else:
+                    # Avoid global Umeyama distortion on grossly divergent trajectories:
+                    # align strictly to the healthy initial committed prefix.
+                    n_init = max(20, min(150, int(0.20 * len(est_idx))))
+                    committed_m = np.array(
+                        [int(float(rows[int(ri)].get("ieskf_committed", 1))) != 0 for ri in est_idx],
+                        dtype=bool,
+                    )
+                    plausible_m = committed_m & (speeds[est_idx] <= 15.0)
+                    init_cand = np.where(plausible_m)[0][:n_init]
+                    if len(init_cand) < 10:
+                        init_cand = np.arange(min(30, len(est_idx)))
+                    R_aln, t_aln = align_se3(est_xyz[init_cand], gt_xyz[init_cand])
+                    est_aln = est_xyz @ R_aln + t_aln
+                    out["integrity_align_mode"] = "initial_prefix_se3"
+                err_gt = est_aln - gt_xyz
+                err_w = err_gt @ R_aln.T
+                e_3d = np.linalg.norm(err_gt, axis=1)
+                e_weak = np.empty(len(est_idx), dtype=float)
+                for li, ri in enumerate(est_idx):
+                    r = rows[int(ri)]
+                    uw = np.array([float(r["uw_x"]), float(r["uw_y"]), float(r["uw_z"])])
+                    uw = uw / max(float(np.linalg.norm(uw)), 1e-6)
+                    e_weak[li] = abs(float(np.dot(uw, err_w[li])))
+                t_m = ts[est_idx]
+                tr_m = trusted[est_idx]
+                st_m = states[est_idx]
+                pl3_m = pl_3d[est_idx]
+                plw_m = pl_weak[est_idx]
+
+                curve = []
+                for al in alert_limits:
+                    al_f = float(al)
+                    # Operational event: system claims trusted AND PL <= AL
+                    claimed_safe_3d = tr_m & (pl3_m <= al_f)
+                    exceed_3d = e_3d > al_f
+                    hmi_3d = float(np.mean(exceed_3d & claimed_safe_3d))
+                    mar_3d = float(np.mean(claimed_safe_3d[exceed_3d])) if np.any(exceed_3d) else 0.0
+                    far_3d = float(np.mean((~claimed_safe_3d)[~exceed_3d])) if np.any(~exceed_3d) else 0.0
+                    avail_3d = float(np.mean(claimed_safe_3d))
+                    pl_exc_3d = float(np.mean(e_3d > pl3_m))
+
+                    claimed_safe_w = tr_m & (plw_m <= al_f)
+                    exceed_w = e_weak > al_f
+                    hmi_w = float(np.mean(exceed_w & claimed_safe_w))
+                    pl_exc_w = float(np.mean(e_weak > plw_m))
+
+                    lead_s = None
+                    if np.any(exceed_3d):
+                        t_fail = float(t_m[np.where(exceed_3d)[0][0]])
+                        warn_mask = (st_m != 0) | (pl3_m > al_f)
+                        if np.any(warn_mask):
+                            t_warn = float(t_m[np.where(warn_mask)[0][0]])
+                            lead_s = round(t_fail - t_warn, 3)
+
+                    entry = {
+                        "alert_limit_m": al_f,
+                        "hmi_3d": round(hmi_3d, 5),
+                        "mar_3d": round(mar_3d, 5),
+                        "far_3d": round(far_3d, 5),
+                        "trusted_avail_3d": round(avail_3d, 5),
+                        "pl_exceed_3d": round(pl_exc_3d, 5),
+                        "hmi_weak": round(hmi_w, 5),
+                        "pl_exceed_weak": round(pl_exc_w, 5),
+                        "warning_lead_time_s": lead_s,
+                    }
+                    curve.append(entry)
+                    if abs(al_f - 2.0) < 1e-6:
+                        out["hmi_rate_2m"] = entry["hmi_3d"]
+                        out["missed_alarm_rate_2m"] = entry["mar_3d"]
+                        out["false_alarm_rate_2m"] = entry["far_3d"]
+                        out["trusted_avail_2m"] = entry["trusted_avail_3d"]
+                        out["pl_exceed_3d_rate"] = entry["pl_exceed_3d"]
+                        out["pl_exceed_weak_rate"] = entry["pl_exceed_weak"]
+                        out["warning_lead_time_2m_s"] = entry["warning_lead_time_s"]
+                    elif abs(al_f - 5.0) < 1e-6:
+                        out["hmi_rate_5m"] = entry["hmi_3d"]
+                        out["false_alarm_rate_5m"] = entry["far_3d"]
+                        out["trusted_avail_5m"] = entry["trusted_avail_3d"]
+                out["risk_availability_curve"] = curve
+        except Exception:
+            pass
+    return out
+
+
+def compute_rpe_and_weak_axis(est_imu, truth, gap=0.1, sparse=False, pose_cov6_csv=None):
+    """Compute 1 s / 10 m translational RPE and weak-axis RMSE."""
+    res = {"rpe_1s_m": None, "rpe_10m_m": None, "weak_axis_rmse_m": None}
+    if est_imu is None or len(est_imu) < 4 or truth is None or len(truth) < 4:
+        return res
+    try:
+        ts = est_imu[:, 0]
+        if sparse:
+            valid_gt, est_interp = interpolate_truth(est_imu, truth[:, 0], gap)
+            if int(np.count_nonzero(valid_gt)) < 4:
+                return res
+            e_xyz = est_interp[valid_gt]
+            g_xyz = truth[valid_gt, 1:4]
+            t_m = truth[valid_gt, 0]
+        else:
+            vm, txyz = interpolate_truth(truth, ts, gap)
+            if int(np.count_nonzero(vm)) < 4:
+                return res
+            e_xyz = est_imu[vm, 1:4]
+            g_xyz = txyz[vm]
+            t_m = ts[vm]
+        R_aln, t_aln = align_se3(e_xyz, g_xyz)
+        ea = e_xyz @ R_aln + t_aln
+
+        # 1-second relative translational error (| ||d_est|| - ||d_gt|| |? Better: || (R d_est) - d_gt || = || d_ea - d_gt ||!)
+        errs_1s = []
+        j = 0
+        for i in range(len(t_m)):
+            while j < len(t_m) and t_m[j] - t_m[i] < 1.0:
+                j += 1
+            if j < len(t_m) and abs((t_m[j] - t_m[i]) - 1.0) <= 0.5:
+                de = ea[j] - ea[i]
+                dg = g_xyz[j] - g_xyz[i]
+                errs_1s.append(float(np.linalg.norm(de - dg)))
+        if errs_1s:
+            res["rpe_1s_m"] = round(float(np.sqrt(np.mean(np.square(errs_1s)))), 4)
+
+        # 10-meter path-length relative translational error.
+        arc = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(g_xyz, axis=0), axis=1))))
+        errs_10m = []
+        j = 0
+        for i in range(len(arc)):
+            while j < len(arc) and arc[j] - arc[i] < 10.0:
+                j += 1
+            if j < len(arc) and abs((arc[j] - arc[i]) - 10.0) <= 2.5:
+                de = ea[j] - ea[i]
+                dg = g_xyz[j] - g_xyz[i]
+                errs_10m.append(float(np.linalg.norm(de - dg)))
+        if errs_10m:
+            res["rpe_10m_m"] = round(float(np.sqrt(np.mean(np.square(errs_10m)))), 4)
+
+        if pose_cov6_csv is not None and Path(pose_cov6_csv).is_file():
+            crows = read_csv(Path(pose_cov6_csv))
+            if crows:
+                ct = np.array([float(r["t"]) for r in crows], dtype=float)
+                vw = np.array([[float(r["vt0_wx"]), float(r["vt0_wy"]), float(r["vt0_wz"])] for r in crows], dtype=float)
+                err_w = (ea - g_xyz) @ R_aln.T
+                w_errs = []
+                for k, tk in enumerate(t_m):
+                    idx = int(np.argmin(np.abs(ct - tk)))
+                    if abs(ct[idx] - tk) <= 0.5:
+                        u = vw[idx]
+                        nrm = float(np.linalg.norm(u))
+                        if nrm > 1e-6:
+                            w_errs.append(float(np.dot(u / nrm, err_w[k])))
+                if w_errs:
+                    res["weak_axis_rmse_m"] = round(float(np.sqrt(np.mean(np.square(w_errs)))), 4)
+    except Exception:
+        pass
+    return res
+
+
 def lidar_tum_to_imu_with_kf_extrinsic(kf_csv_path, lidar_track):
     """Convert any LiDAR-frame TUM subset/superset to IMU frame using keyframes.csv extrinsics."""
     if lidar_track is None or len(lidar_track) == 0 or not Path(kf_csv_path).is_file():
@@ -1835,6 +2109,26 @@ MODE_OVERRIDES = {
         "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
         "pgo": {"deterministic_loop_mode": True, "risk_limited_enabled": False},
     },
+    "v074_calib_raw": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "integrity_enabled": True,
+            "integrity_k_alpha": 3.0,
+            "integrity_bias_weak_m": 0.05,
+            "integrity_bias_vert_m": 0.05,
+            "integrity_bias_along_m": 0.05,
+            "integrity_bias_lat_m": 0.05,
+            "integrity_bias_3d_m": 0.05,
+            "integrity_alert_limit_m": 1000.0,
+        },
+    },
+    "v074_default": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "integrity_enabled": True},
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -2456,6 +2750,10 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                 shutil.copy2(run_dir / "loop_candidates.csv", out_dir / "loop_candidates.csv")
             if (run_dir / "online_published_poses.csv").is_file():
                 shutil.copy2(run_dir / "online_published_poses.csv", out_dir / "online_published_poses.csv")
+            if (run_dir / "integrity_log.csv").is_file():
+                shutil.copy2(run_dir / "integrity_log.csv", out_dir / "integrity_log.csv")
+            if (run_dir / "integrity_summary.csv").is_file():
+                shutil.copy2(run_dir / "integrity_summary.csv", out_dir / "integrity_summary.csv")
             pgo_timing = {}
             if (run_dir / "pgo_timing_summary.csv").is_file():
                 shutil.copy2(run_dir / "pgo_timing_summary.csv", out_dir / "pgo_timing_summary.csv")
@@ -2877,13 +3175,51 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
         kin_stats = compute_kinematic_and_empty_stats(eval_tum_for_kin, kf_csv_for_kin)
         res.update(kin_stats)
 
+        # N03/N18: Localization integrity & directional protection level metrics.
+        truth_for_integ = None
+        if gt_path is not None:
+            try:
+                truth_for_integ, _ = read_truth(gt_path)
+            except Exception:
+                truth_for_integ = None
+        integ_csv = out_dir / "integrity_log.csv"
+        if integ_csv.is_file():
+            integ_stats = compute_integrity_metrics(integ_csv, truth_for_integ, gap=gap, sparse=sparse)
+            res.update(integ_stats)
+        else:
+            integ_stats = {"integrity_declared_unavailable": False}
+
+        # v0.7.5: RPE (1s / 10m) & weak-axis RMSE.
+        if truth_for_integ is not None and pgo_enable:
+            try:
+                front_t = read_tum(traj_dir / "fastlio_frontend_lidar.tum")
+                back_t = read_tum(traj_dir / "pgo_final_lidar.tum")
+                raw_link2 = out_dir / "raw_logs_rpe"
+                if raw_link2.exists() or raw_link2.is_symlink():
+                    raw_link2.unlink()
+                raw_link2.symlink_to(run_dir)
+                try:
+                    _, back_imu_rpe = imu_trajectory(out_dir, front_t, back_t)
+                finally:
+                    if raw_link2.is_symlink():
+                        raw_link2.unlink()
+                res.update(compute_rpe_and_weak_axis(
+                    back_imu_rpe, truth_for_integ, gap=gap, sparse=sparse,
+                    pose_cov6_csv=out_dir / "pgo_final_pose_cov6.csv"))
+            except Exception:
+                pass
+
         reasons = []
         program_failed = bool(
             res["event_failed_count"] != 0
             or res["indeterminant_count"] != 0
             or res["reset_count"] != 0
         )
-        integrity_failed = bool(res["duration_coverage_ratio"] < 0.98 or kin_stats["kinematic_diverged"])
+        integrity_failed = bool(
+            res["duration_coverage_ratio"] < 0.98
+            or kin_stats["kinematic_diverged"]
+            or integ_stats.get("integrity_declared_unavailable", False)
+        )
         if res["event_failed_count"] != 0:
             reasons.append(f"event_failed={res['event_failed_count']}")
         if res["indeterminant_count"] != 0:
@@ -2894,6 +3230,10 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
             reasons.append(f"dur_cov={res['duration_coverage_ratio']}")
         for dr_item in kin_stats["kinematic_diverge_reasons"]:
             reasons.append(f"kin:{dr_item}")
+        if integ_stats.get("integrity_declared_unavailable", False):
+            reasons.append(
+                f"integrity_unavailable(u={integ_stats.get('unavailable_ratio')},t={integ_stats.get('trusted_availability_ratio')})"
+            )
         rmse_val = res.get("back_indep_rmse_m")
         accuracy_failed = bool(rmse_val is not None and rmse_val > 10.0)
         res["program_failed"] = program_failed
@@ -3636,6 +3976,28 @@ def build_jobs(part):
             jobs.append((seq, "v073_default", 1))
         for seq in ("Offroad1_alpha", "exp01_construction_ground_level"):
             jobs.append((seq, "v073_risk_off", 1))
+    elif part == "v074_calib":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "Tunneling_tunnel4_gamma",
+        ):
+            jobs.append((seq, "v074_calib_raw", 1))
+    elif part == "v074_integrity_eval":
+        for seq in (
+            "exp06_construction_upper_level_3",
+            "Offroad7_gamma",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel5_gamma",
+            "stairs_gamma",
+            "Urban_Tunnel03",
+            "flat_surfaces_aggressive",
+            "Shield_tunnel1_gamma",
+            "Shield_tunnel6_gamma",
+            "exp16_attic_to_upper_gallery_2",
+        ):
+            jobs.append((seq, "v074_default", 1))
     return jobs
 
 
@@ -3650,7 +4012,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation", "v073_risk_check",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation", "v073_risk_check", "v074_calib", "v074_integrity_eval",
         ],
         required=True,
     )

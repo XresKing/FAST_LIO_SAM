@@ -151,6 +151,21 @@ pgo_backend:
     gravity_decoupled_chi2_gate: 25.0
     deterministic_loop_mode: false
     native_fidelity_bypass_en: true
+
+    # v0.7.4 (N03+N18) conformal-calibrated protection levels (4-seq calib split, alpha=0.01)
+    integrity_enabled: true
+    integrity_k_alpha: 1.4317
+    integrity_bias_weak_m: 0.25
+    integrity_bias_vert_m: 0.0346
+    integrity_bias_along_m: 0.1887
+    integrity_bias_lat_m: 0.25
+    integrity_bias_3d_m: 0.25
+    integrity_alert_limit_m: 2.0
+    integrity_local_alert_limit_m: 2.0
+    integrity_hard_global_alert_limit_m: 10.0
+    integrity_max_coasting_sec: 2.0
+    integrity_max_plausible_speed_mps: 25.0
+    integrity_recovery_verify_scans: 5
     enable_entry_exit_bridge: false
     gravity_huber_k_base: 1.345
     gravity_huber_k_drift: 1.345

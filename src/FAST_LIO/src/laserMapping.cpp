@@ -85,6 +85,7 @@ LaserMapper::~LaserMapper()
     map_recovery_pose_sub_.shutdown();
     if(pgo_backend_)
         pgo_backend_ -> stop();
+    writeIntegritySummary();
     if(instance_ == this)
         instance_ = nullptr;
     if(fp_pos_log_)
@@ -612,6 +613,28 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
     nh_.param<double>("pgo_backend/risk_loop_rollback_max_odom_nis_ratio",
                       pgo_config_.risk_limited.loop_rollback_max_odom_nis_ratio, 3.0);
     pgo_config_.structural.risk_limited = pgo_config_.risk_limited;
+    // v0.7.4 (N03 + N18): directional protection levels & localization integrity monitor.
+    nh_.param<bool>("pgo_backend/integrity_enabled", integrity_config_.enabled, true);
+    nh_.param<double>("pgo_backend/integrity_k_alpha", integrity_config_.k_alpha, 1.4317);
+    nh_.param<double>("pgo_backend/integrity_bias_weak_m", integrity_config_.bias_weak_m, 0.25);
+    nh_.param<double>("pgo_backend/integrity_bias_vert_m", integrity_config_.bias_vert_m, 0.0346);
+    nh_.param<double>("pgo_backend/integrity_bias_along_m", integrity_config_.bias_along_m, 0.1887);
+    nh_.param<double>("pgo_backend/integrity_bias_lat_m", integrity_config_.bias_lat_m, 0.25);
+    nh_.param<double>("pgo_backend/integrity_bias_3d_m", integrity_config_.bias_3d_m, 0.25);
+    nh_.param<double>("pgo_backend/integrity_fault_bias_gain", integrity_config_.fault_bias_gain, 1.5);
+    nh_.param<double>("pgo_backend/integrity_alert_limit_m", integrity_config_.alert_limit_m, 2.0);
+    nh_.param<double>("pgo_backend/integrity_local_alert_limit_m", integrity_config_.local_alert_limit_m, 2.0);
+    nh_.param<double>("pgo_backend/integrity_hard_global_alert_limit_m", integrity_config_.hard_global_alert_limit_m, 10.0);
+    nh_.param<double>("pgo_backend/integrity_max_coasting_sec", integrity_config_.max_coasting_sec, 2.0);
+    nh_.param<double>("pgo_backend/integrity_max_plausible_speed_mps", integrity_config_.max_plausible_speed_mps, 25.0);
+    nh_.param<double>("pgo_backend/integrity_max_plausible_accel_mps2", integrity_config_.max_plausible_accel_mps2, 40.0);
+    nh_.param<int>("pgo_backend/integrity_recovery_verify_scans", integrity_config_.recovery_verify_scans, 5);
+    nh_.param<int>("pgo_backend/integrity_recovery_min_matches", integrity_config_.recovery_min_matches, 25);
+    integrity_config_.trust_min_score = pgo_config_.structural.supervision.trust_min_score;
+    integrity_config_.trust_res_ref_m = pgo_config_.structural.supervision.trust_res_ref_m;
+    integrity_config_.mu_degen_thresh = degeneracy_params_.mu_thresh;
+    integrity_config_.geom_obs_trans_thresh = pgo_config_.structural.supervision.geom_obs_trans_thresh;
+    integrity_monitor_.setConfig(integrity_config_);
     nh_.param<bool>("pgo_backend/enable_mu_loop_covariance",
                     pgo_config_.enable_mu_loop_covariance, false);
     nh_.param<double>("pgo_backend/loop_mu_min_thresh",
@@ -973,7 +996,9 @@ void LaserMapper::initializeFiles()
             if(diagnostic::open(pgo_publication_log_, diagnostics_directory_ + "/pgo_publications.csv"))
                 pgo_publication_log_ << "batch,stamp,keyframes,map_published,map_points\n";
             if(diagnostic::open(online_published_log_, diagnostics_directory_ + "/online_published_poses.csv"))
-                online_published_log_ << "t,x,y,z,qx,qy,qz,qw,graph_version,pub_latency_s\n";
+                online_published_log_ << "t,x,y,z,qx,qy,qz,qw,graph_version,pub_latency_s,integrity_state,trusted,pl_3d\n";
+            if(diagnostic::open(integrity_log_, diagnostics_directory_ + "/integrity_log.csv"))
+                integrity_log_ << "t,frame_id,state,trusted,ieskf_committed,cloud_empty,eff_matches,coasting_s,speed_mps,mu_min,lam_t0,trust_score,sigma_weak,sigma_vert,sigma_along,sigma_lat,sigma_3d,pl_weak,pl_vert,pl_along,pl_lat,pl_3d,uw_x,uw_y,uw_z,ua_x,ua_y,ua_z,x,y,z,reason,pl_local_3d\n";
             const std::string csv = degeneracy_params_.path_to_logs.empty()
                 ? diagnostics_directory_ + "/degeneracy_log.csv" : degeneracy_params_.path_to_logs;
             degeneracy_logger_.open(csv);
@@ -1176,6 +1201,8 @@ void LaserMapper::initializeSubscribersAndPublishers(ros::NodeHandle& nh)
         pubPgoMap_ = nh.advertise<sensor_msgs::PointCloud2>("/pgo/map", 1, true);
         pubLoopMarkers_ = nh.advertise<visualization_msgs::MarkerArray>(
             "/pgo/loop_markers", 1, true);
+        pubIntegrityStatus_ = nh.advertise<std_msgs::Float64MultiArray>(
+            "/pgo/integrity_status", 100);
     }
     /****
       [Degeneracy-Aware modification END: Degeneracy-Aware project publisher]
@@ -2727,6 +2754,7 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp, bool ieskf_committed)
     }
     const bool starvation_imu_fallback =
         starvation_retry_en_ && !ieskf_committed && !nis_quarantine_active_ &&
+        integrity_monitor_.allowsCoastingKeyframe() &&
         has_last_keyframe_ &&
         (stamp - last_keyframe_stamp_ >= std::max(0.2, std::min(0.5, pgo_config_.keyframe_max_interval)));
     if(!pgo_backend_ || !pgo_config_.enabled ||
@@ -2961,6 +2989,166 @@ void LaserMapper::submitKeyframeIfNeeded(double stamp, bool ieskf_committed)
     keyframe_in_flight_ = true;
 }
 
+void LaserMapper::updateIntegrityAndLog(double stamp, bool ieskf_committed, bool cloud_empty)
+{
+    if(!integrity_config_.enabled)
+        return;
+
+    Eigen::Isometry3d map_to_odom = Eigen::Isometry3d::Identity();
+    if(pgo_backend_ && pgo_config_.enabled)
+    {
+        (void)pgo_backend_->getMapToOdom(map_to_odom);
+    }
+
+    Eigen::Isometry3d odom_T_imu = Eigen::Isometry3d::Identity();
+    odom_T_imu.linear() = state_point_.rot.toRotationMatrix();
+    odom_T_imu.translation() = state_point_.pos;
+    Eigen::Isometry3d map_T_imu = map_to_odom * odom_T_imu;
+
+    Eigen::Isometry3d imu_T_lidar = Eigen::Isometry3d::Identity();
+    imu_T_lidar.linear() = state_point_.offset_R_L_I.toRotationMatrix();
+    imu_T_lidar.translation() = state_point_.offset_T_L_I;
+
+    pgo::IntegrityObservation obs;
+    obs.stamp = stamp;
+    obs.frame_id = frontend_frame_id_;
+    obs.ieskf_committed = ieskf_committed;
+    obs.cloud_empty = cloud_empty;
+    obs.effective_matches = effct_feat_num_;
+    obs.pos_world = map_T_imu.translation();
+    obs.rot_world_imu = map_T_imu.linear();
+    obs.vel_world = map_to_odom.linear() *
+                    Eigen::Vector3d(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    obs.grav_world = map_to_odom.linear() *
+                     Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
+    obs.geometry = geometry_snapshot_;
+    obs.residual_rms_m = geometry_snapshot_.valid ? geometry_snapshot_.mean_residual_m : 0.0;
+    obs.trust_score = (ieskf_committed && !cloud_empty)
+        ? (geometry_snapshot_.valid ? geometry_snapshot_.meas_trust_score : 1.0)
+        : 0.0;
+    obs.quarantined = nis_quarantine_active_;
+
+    // Causal local operational covariance (IESKF + M1.5 delta since last KF, NOT global open-loop drift).
+    const Eigen::Matrix3d R_ml = map_T_imu.linear() * imu_T_lidar.linear();
+    Eigen::Matrix3d P_local_map =
+        map_to_odom.linear() * kf_.get_P().block<3, 3>(0, 0) * map_to_odom.linear().transpose();
+    Eigen::Matrix3d P_delta_map = Eigen::Matrix3d::Zero();
+    if(rel_odom_propagator_.isInitialized())
+    {
+        pgo::Matrix6 delta_cov = pgo::Matrix6::Zero();
+        const Eigen::Isometry3d curr_odom_lidar = getCurrentOdomLidarPose();
+        if(rel_odom_propagator_.terminalLidarRightCovariance(
+               state_point_.rot.toRotationMatrix(), imu_T_lidar, curr_odom_lidar, delta_cov) &&
+           delta_cov.allFinite())
+        {
+            P_delta_map = R_ml * delta_cov.bottomRightCorner<3, 3>() * R_ml.transpose();
+        }
+    }
+    P_local_map += P_delta_map;
+    obs.local_pos_cov_world = 0.5 * (P_local_map + P_local_map.transpose());
+
+    // Causal 3x3 global map-frame IMU position covariance:
+    // PGO marginal (rotated + lever-arm) + M1.5 delta since last KF, else IESKF P_pos.
+    pgo::Matrix6 sigma_graph = pgo::Matrix6::Zero();
+    if(pgo_backend_ && pgo_config_.enabled && pgo_backend_->getLatestMarginalCovariance(sigma_graph) &&
+       sigma_graph.allFinite())
+    {
+        Eigen::Matrix3d P_rot = sigma_graph.topLeftCorner<3, 3>();
+        Eigen::Matrix3d P_pos_l = sigma_graph.bottomRightCorner<3, 3>();
+        // Right-local LiDAR tangent -> IMU center lever-arm: t_li = -R_il^T * t_il
+        const Eigen::Vector3d t_li = -imu_T_lidar.linear().transpose() * imu_T_lidar.translation();
+        Eigen::Matrix3d skew_t;
+        skew_t << 0.0, -t_li.z(), t_li.y(),
+                  t_li.z(), 0.0, -t_li.x(),
+                  -t_li.y(), t_li.x(), 0.0;
+        Eigen::Matrix3d P_imu_map =
+            R_ml * (P_pos_l + skew_t * P_rot * skew_t.transpose()) * R_ml.transpose() + P_delta_map;
+        obs.pos_cov_world = 0.5 * (P_imu_map + P_imu_map.transpose());
+    }
+    else
+    {
+        obs.pos_cov_world = obs.local_pos_cov_world;
+    }
+
+    const pgo::IntegrityReport rep = integrity_monitor_.update(obs);
+
+    if(integrity_log_.is_open())
+    {
+        integrity_log_ << std::setprecision(15) << rep.stamp << ','
+                       << rep.frame_id << ','
+                       << static_cast<int>(rep.state) << ','
+                       << (rep.trusted ? 1 : 0) << ','
+                       << (rep.ieskf_committed ? 1 : 0) << ','
+                       << (rep.cloud_empty ? 1 : 0) << ','
+                       << rep.effective_matches << ','
+                       << rep.coasting_s << ','
+                       << rep.speed_mps << ','
+                       << rep.mu_min << ','
+                       << rep.lam_t0 << ','
+                       << rep.trust_score << ','
+                       << rep.sigma_weak_m << ','
+                       << rep.sigma_vert_m << ','
+                       << rep.sigma_along_m << ','
+                       << rep.sigma_lat_m << ','
+                       << rep.sigma_3d_m << ','
+                       << rep.pl_weak_m << ','
+                       << rep.pl_vert_m << ','
+                       << rep.pl_along_m << ','
+                       << rep.pl_lat_m << ','
+                       << rep.pl_3d_m << ','
+                       << rep.u_weak_world.x() << ',' << rep.u_weak_world.y() << ',' << rep.u_weak_world.z() << ','
+                       << rep.u_along_world.x() << ',' << rep.u_along_world.y() << ',' << rep.u_along_world.z() << ','
+                       << rep.pos_world.x() << ',' << rep.pos_world.y() << ',' << rep.pos_world.z() << ','
+                       << rep.reason << ','
+                       << rep.pl_local_3d_m << '\n';
+    }
+    if(pubIntegrityStatus_.getNumSubscribers() > 0)
+    {
+        std_msgs::Float64MultiArray msg;
+        msg.data = {
+            rep.stamp,
+            static_cast<double>(static_cast<int>(rep.state)),
+            rep.trusted ? 1.0 : 0.0,
+            rep.coasting_s,
+            rep.pl_weak_m,
+            rep.pl_vert_m,
+            rep.pl_along_m,
+            rep.pl_lat_m,
+            rep.pl_3d_m,
+            rep.speed_mps
+        };
+        pubIntegrityStatus_.publish(msg);
+    }
+}
+
+void LaserMapper::writeIntegritySummary()
+{
+    if(integrity_summary_written_ || diagnostics_directory_.empty() || !integrity_config_.enabled)
+        return;
+    integrity_summary_written_ = true;
+    const auto& s = integrity_monitor_.summary();
+    std::ofstream out;
+    if(diagnostic::open(out, diagnostics_directory_ + "/integrity_summary.csv"))
+    {
+        out << "total_scans,nominal,degraded,coasting,unavailable,recovering,"
+               "trusted_ratio,first_degraded_t,first_unavail_t,outage_total_s,"
+               "recovery_episodes,recovery_successes,k_alpha,alert_limit_m\n"
+            << s.total_scans << ','
+            << s.state_counts[0] << ',' << s.state_counts[1] << ','
+            << s.state_counts[2] << ',' << s.state_counts[3] << ','
+            << s.state_counts[4] << ','
+            << s.trusted_ratio << ','
+            << std::setprecision(15) << s.first_degraded_t << ','
+            << s.first_unavail_t << ','
+            << s.outage_total_s << ','
+            << s.recovery_episodes << ','
+            << s.recovery_successes << ','
+            << integrity_config_.k_alpha << ','
+            << integrity_config_.alert_limit_m << '\n';
+        diagnostic::check(out, "integrity_summary.csv", true);
+    }
+}
+
 void LaserMapper::publishPgoResults(const ros::Time& stamp)
 {
     if(!pgo_backend_ || !pgo_config_.enabled)
@@ -2993,12 +3181,16 @@ void LaserMapper::publishPgoResults(const ros::Time& stamp)
     {
         const double pub_latency_s =
             (pub_latest_kf_stamp > 0.0) ? (stamp.toSec() - pub_latest_kf_stamp) : 0.0;
+        const auto& irep = integrity_monitor_.latestReport();
         online_published_log_ << std::setprecision(15) << stamp.toSec() << ','
                               << pose.translation().x() << ',' << pose.translation().y() << ','
                               << pose.translation().z() << ','
                               << orientation.x() << ',' << orientation.y() << ','
                               << orientation.z() << ',' << orientation.w() << ','
-                              << pub_graph_version << ',' << pub_latency_s << '\n';
+                              << pub_graph_version << ',' << pub_latency_s << ','
+                              << static_cast<int>(irep.state) << ','
+                              << (irep.trusted ? 1 : 0) << ','
+                              << irep.pl_3d_m << '\n';
     }
     nav_msgs::Odometry odometry;
     odometry.header.stamp = stamp;
@@ -3219,17 +3411,21 @@ void LaserMapper::run()
                 if(map_seeded_) observe_scan(0, 0, finite_prediction);
                 logMapWrite("empty", 0, 0, false, 0, 0);
                 FL_WARN_EVERY(2.0, "LIDAR", "scan_skipped", "reason=empty_cloud");
-                if(pgo_config_.takeover.enabled)
+                effct_feat_num_ = 0;
+                geometry_snapshot_ = pgo::GeometrySnapshot();
+                geometry_snapshot_.stamp = lidar_end_time_;
+                geometry_snapshot_.frame_id = frontend_frame_id_;
+                if(pgo_config_.takeover.enabled || starvation_retry_en_)
                 {
-                    effct_feat_num_ = 0;
-                    geometry_snapshot_ = pgo::GeometrySnapshot();
-                    geometry_snapshot_.stamp = lidar_end_time_;
-                    geometry_snapshot_.frame_id = frontend_frame_id_;
                     evaluateNisAndUpdateQuarantine(lidar_end_time_);
                     updateIntervalWorstMetrics();
-                    submitKeyframeIfNeeded(lidar_end_time_);
-                    publishPgoResults(ros::Time().fromSec(lidar_end_time_));
                 }
+                updateIntegrityAndLog(lidar_end_time_, false, true);
+                if(pgo_config_.takeover.enabled || starvation_retry_en_)
+                {
+                    submitKeyframeIfNeeded(lidar_end_time_, false);
+                }
+                publishPgoResults(ros::Time().fromSec(lidar_end_time_));
                 continue;
             }
 
@@ -3309,17 +3505,21 @@ void LaserMapper::run()
                 observe_scan(0, feats_down_size_, finite_prediction);
                 logMapWrite("too_few", feats_down_size_, 0, crop_called, 0, 0);
                 FL_WARN_EVERY(2.0, "LIDAR", "scan_skipped", "reason=insufficient_points points=" << feats_down_size_);
+                effct_feat_num_ = 0;
+                geometry_snapshot_ = pgo::GeometrySnapshot();
+                geometry_snapshot_.stamp = lidar_end_time_;
+                geometry_snapshot_.frame_id = frontend_frame_id_;
                 if(pgo_config_.takeover.enabled || starvation_retry_en_)
                 {
-                    effct_feat_num_ = 0;
-                    geometry_snapshot_ = pgo::GeometrySnapshot();
-                    geometry_snapshot_.stamp = lidar_end_time_;
-                    geometry_snapshot_.frame_id = frontend_frame_id_;
                     evaluateNisAndUpdateQuarantine(lidar_end_time_);
                     updateIntervalWorstMetrics();
-                    submitKeyframeIfNeeded(lidar_end_time_, false);
-                    publishPgoResults(ros::Time().fromSec(lidar_end_time_));
                 }
+                updateIntegrityAndLog(lidar_end_time_, false, false);
+                if(pgo_config_.takeover.enabled || starvation_retry_en_)
+                {
+                    submitKeyframeIfNeeded(lidar_end_time_, false);
+                }
+                publishPgoResults(ros::Time().fromSec(lidar_end_time_));
                 continue;
             }
 
@@ -3599,6 +3799,7 @@ void LaserMapper::run()
                                     degeneracy_params_);
             }
             updateIntervalWorstMetrics();
+            updateIntegrityAndLog(lidar_end_time_, ieskf_committed, false);
             submitKeyframeIfNeeded(lidar_end_time_, ieskf_committed);
             {
                 const Eigen::Vector3d v_now(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
@@ -3814,6 +4015,12 @@ void LaserMapper::saveOutputs()
         diagnostic::check(online_published_log_, "online_published_poses.csv", true);
         online_published_log_.close();
     }
+    if(integrity_log_.is_open())
+    {
+        diagnostic::check(integrity_log_, "integrity_log.csv", true);
+        integrity_log_.close();
+    }
+    writeIntegritySummary();
 
     if(runtime_pos_log_)
     {
