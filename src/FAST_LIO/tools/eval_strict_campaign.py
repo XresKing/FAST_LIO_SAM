@@ -2129,6 +2129,81 @@ MODE_OVERRIDES = {
         "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
         "pgo": {"deterministic_loop_mode": True, "integrity_enabled": True},
     },
+    "v075_default": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "integrity_enabled": True},
+    },
+    "v075_a0_v0618": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "use_correlated_chain_cov": False,
+            "spatial_info_mode": "c1_fixed_angle",
+            "loop_use_equal_solid_angle_patch": False,
+            "plane_thinning_policy": "arc_length",
+            "risk_limited_enabled": False,
+            "bypass_exit_window_kfs": 1000000,
+            "integrity_enabled": False,
+        },
+    },
+    "v075_a1_m15": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "use_correlated_chain_cov": True,
+            "spatial_info_mode": "c1_fixed_angle",
+            "loop_use_equal_solid_angle_patch": False,
+            "plane_thinning_policy": "arc_length",
+            "risk_limited_enabled": False,
+            "bypass_exit_window_kfs": 1000000,
+            "integrity_enabled": False,
+        },
+    },
+    "v075_a2_m4": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "use_correlated_chain_cov": True,
+            "spatial_info_mode": "c2_equal_solid_angle",
+            "loop_use_equal_solid_angle_patch": True,
+            "plane_thinning_policy": "arc_length",
+            "risk_limited_enabled": False,
+            "bypass_exit_window_kfs": 1000000,
+            "integrity_enabled": False,
+        },
+    },
+    "v075_a3_m5": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "use_correlated_chain_cov": True,
+            "spatial_info_mode": "c2_equal_solid_angle",
+            "loop_use_equal_solid_angle_patch": True,
+            "plane_thinning_policy": "weak_subspace_info",
+            "risk_limited_enabled": False,
+            "bypass_exit_window_kfs": 1000000,
+            "integrity_enabled": False,
+        },
+    },
+    "v075_a4_m6": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {
+            "deterministic_loop_mode": True,
+            "use_correlated_chain_cov": True,
+            "spatial_info_mode": "c2_equal_solid_angle",
+            "loop_use_equal_solid_angle_patch": True,
+            "plane_thinning_policy": "weak_subspace_info",
+            "risk_limited_enabled": True,
+            "bypass_exit_window_kfs": 10,
+            "integrity_enabled": False,
+        },
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -3191,23 +3266,25 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
 
         # v0.7.5: RPE (1s / 10m) & weak-axis RMSE.
         if truth_for_integ is not None and pgo_enable:
+            raw_link2 = out_dir / "raw_logs"
+            created_link2 = False
             try:
                 front_t = read_tum(traj_dir / "fastlio_frontend_lidar.tum")
                 back_t = read_tum(traj_dir / "pgo_final_lidar.tum")
-                raw_link2 = out_dir / "raw_logs_rpe"
-                if raw_link2.exists() or raw_link2.is_symlink():
-                    raw_link2.unlink()
-                raw_link2.symlink_to(run_dir)
-                try:
-                    _, back_imu_rpe = imu_trajectory(out_dir, front_t, back_t)
-                finally:
-                    if raw_link2.is_symlink():
-                        raw_link2.unlink()
+                if not raw_link2.exists() and (out_dir / "keyframes.csv").is_file():
+                    raw_link2.symlink_to(out_dir)
+                    created_link2 = True
+                _, back_imu_rpe = imu_trajectory(out_dir, front_t, back_t)
+                if transform_name != "none":
+                    back_imu_rpe = convert_platform_trajectory(back_imu_rpe, transform_name)
                 res.update(compute_rpe_and_weak_axis(
                     back_imu_rpe, truth_for_integ, gap=gap, sparse=sparse,
                     pose_cov6_csv=out_dir / "pgo_final_pose_cov6.csv"))
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WARN] RPE/weak-axis computation failed for {seq_name}/{mode_name}: {exc}")
+            finally:
+                if created_link2 and raw_link2.is_symlink():
+                    raw_link2.unlink()
 
         reasons = []
         program_failed = bool(
@@ -3998,7 +4075,91 @@ def build_jobs(part):
             "exp16_attic_to_upper_gallery_2",
         ):
             jobs.append((seq, "v074_default", 1))
+    elif part == "v075_full19":
+        for seq in (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "Offroad7_gamma",
+            "Tunneling_tunnel1_gamma",
+            "Tunneling_tunnel4_gamma",
+            "Tunneling_tunnel5_gamma",
+            "Shield_tunnel6_gamma",
+            "Shield_tunnel1_gamma",
+            "hallway",
+            "exp16_attic_to_upper_gallery_2",
+            "bridge01",
+            "flat_surfaces_smooth",
+            "flat_surfaces_aggressive",
+            "Urban_Tunnel01",
+            "Urban_Tunnel03",
+            "Inland_Waterways_Long_Alpha",
+            "stairs_gamma",
+        ):
+            jobs.append((seq, "v075_default", 1))
+    elif part == "v075_ablation":
+        # Orthogonal ladder A0..A4 on high-signal 8-seq subset (+ stairs for A4 vs A5);
+        # A5 (v075_default) is reused directly from v075_full19.
+        abl_seqs = (
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "exp07_long_corridor",
+            "Offroad1_alpha",
+            "Tunneling_tunnel4_gamma",
+            "hallway",
+            "Shield_tunnel6_gamma",
+            "Urban_Tunnel03",
+        )
+        for m in ("v075_a0_v0618", "v075_a1_m15", "v075_a2_m4", "v075_a3_m5", "v075_a4_m6"):
+            for seq in abl_seqs:
+                jobs.append((seq, m, 1))
+        jobs.append(("stairs_gamma", "v075_a4_m6", 1))
     return jobs
+
+
+def load_lockbox_manifest(manifest_path):
+    """Load external unseen Lock-box sequences from JSON without modifying source code (N09)."""
+    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    entries = data.get("sequences", [])
+    seqs = {}
+    jobs = []
+    for e in entries:
+        name = str(e["name"])
+        platform = str(e.get("platform", "hesai"))
+        bag = Path(e["bag"])
+        gt_raw = e.get("gt_path") or ""
+        gt_path = Path(gt_raw) if gt_raw else None
+        gt_tf = str(e.get("gt_transform", "none"))
+        gap = float(e.get("max_gap_s", 0.2))
+        sparse = bool(e.get("sparse", False))
+        rate = float(e.get("replay_rate", 1.0))
+        seqs[name] = (platform, bag, gt_path, gt_tf, gap, sparse, rate)
+        jobs.append((name, "v075_default", 1))
+    return seqs, jobs
+
+
+def write_lockbox_summary_table(results, out_md):
+    lines = [
+        "# External Unseen Lock-box Evaluation (`v0.7.5` frozen)",
+        "",
+        "| Sequence | FE (m) | ON_pub (m) | BK (m) | RPE 1s/10m | L-NEES | Trusted Avail | HMI (2m) | Status |",
+        "| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |",
+    ]
+    for r in results:
+        def _fv(k, n=4):
+            v = r.get(k)
+            return f"{float(v):.{n}f}" if isinstance(v, (int, float)) else "-"
+        def _pv(k):
+            v = r.get(k)
+            return f"{100.0*float(v):.1f}%" if isinstance(v, (int, float)) else "-"
+        st = "PASS" if not r.get("tim_failed", True) else ("UNAVAIL" if r.get("integrity_declared_unavailable") else "FAIL")
+        lines.append(
+            f"| `{r['sequence']}` | {_fv('front_rmse_m')} | {_fv('online_published_indep_rmse_m')} "
+            f"| {_fv('back_indep_rmse_m')} | {_fv('rpe_1s_m',3)}/{_fv('rpe_10m_m',3)} "
+            f"| {_fv('gt_leverarm_nees_mean',2)} | {_pv('trusted_availability_ratio')} | {_pv('hmi_rate_2m')} | {st} |"
+        )
+    Path(out_md).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
@@ -4012,13 +4173,15 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation", "v073_risk_check", "v074_calib", "v074_integrity_eval",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation", "v073_risk_check", "v074_calib", "v074_integrity_eval", "v075_full19", "v075_ablation", "v075_lockbox",
         ],
         required=True,
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--bags-root", type=Path, default=DEFAULT_BAGS_ROOT,
                         help="Root directory containing GEODE/, exp/, and hallway.bag datasets (or set FASTLIO_BAGS_ROOT).")
+    parser.add_argument("--lockbox-manifest", type=Path, default=None,
+                        help="JSON manifest for external unseen Lock-box bags used with --part v075_lockbox (N09).")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--require-clean-git", action="store_true",
                         help="Abort immediately if git working tree has uncommitted changes.")
@@ -4026,7 +4189,13 @@ def main():
     commit_sha, is_dirty = git_commit_and_dirty(WS_ROOT)
     if args.require_clean_git and is_dirty:
         raise SystemExit(f"ERROR: --require-clean-git set but git working tree is dirty at {commit_sha}")
-    sequences = build_sequences(args.bags_root)
+    if args.part == "v075_lockbox":
+        if args.lockbox_manifest is None or not args.lockbox_manifest.is_file():
+            raise SystemExit("ERROR: --part v075_lockbox requires an existing --lockbox-manifest JSON file.")
+        sequences, lockbox_jobs = load_lockbox_manifest(args.lockbox_manifest)
+    else:
+        sequences = build_sequences(args.bags_root)
+        lockbox_jobs = None
 
     args.out.mkdir(parents=True, exist_ok=True)
     out_json = args.out / f"results_{args.part}.json"
@@ -4051,7 +4220,7 @@ def main():
                 key = (r["sequence"], r.get("backend", "ikdtree"))
                 ref_kf_map[key] = max(ref_kf_map.get(key, 0), r["keyframes"])
 
-    jobs = build_jobs(args.part)
+    jobs = lockbox_jobs if lockbox_jobs is not None else build_jobs(args.part)
     rate_ovr = 1.0 if args.part == "tim_runtime" else None
     for i, (seq, mode, ridx) in enumerate(jobs, 1):
         spec = prepare_run_spec(seq, mode, ridx, args.out, sequences, rate_override=rate_ovr)
@@ -4110,6 +4279,8 @@ def main():
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     verify_campaign_manifest(args.out, args.part)
+    if args.part == "v075_lockbox":
+        write_lockbox_summary_table(results, args.out / "lockbox_summary_table.md")
     print(f"[{args.part}] MANIFEST VERIFIED: {len(results)} runs consistent.", flush=True)
 
 

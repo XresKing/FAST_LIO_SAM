@@ -1,0 +1,31 @@
+{
+  "_comment": "Template for external unseen Lock-box datasets (N09). Copy, fill absolute paths, and run: python3 src/FAST_LIO/tools/eval_strict_campaign.py --part v075_lockbox --lockbox-manifest <this_file.json> --out /tmp/tim_v075/lockbox",
+  "sequences": [
+    {
+      "name": "example_unseen_corridor_01",
+      "platform": "hesai",
+      "lidar_platform": "Hesai XT-32 (or Livox Avia / Mid-360 / VLP-16 / Ouster64)",
+      "bag": "/abs/path/to/unseen_corridor_01.bag",
+      "config_yaml": "/abs/path/to/custom_or_default.yaml",
+      "gt_path": "/abs/path/to/unseen_corridor_01_gt.txt",
+      "gt_transform": "none",
+      "max_gap_s": 0.2,
+      "sparse": false,
+      "replay_rate": 1.0,
+      "u0_tum_path": ""
+    },
+    {
+      "name": "example_unseen_tunnel_01",
+      "platform": "geode_gamma",
+      "lidar_platform": "Livox Avia",
+      "bag": "/abs/path/to/unseen_tunnel_01.bag",
+      "config_yaml": "",
+      "gt_path": "/abs/path/to/unseen_tunnel_01_gt.txt",
+      "gt_transform": "gamma-leica",
+      "max_gap_s": 0.75,
+      "sparse": false,
+      "replay_rate": 1.0,
+      "u0_tum_path": ""
+    }
+  ]
+}
