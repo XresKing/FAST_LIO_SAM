@@ -103,13 +103,38 @@ public:
     const std::vector<SmartPlaneObs>& observations() const { return obs_; }
 
     /**
+     * @brief M5 (v0.7.2): Per-observation Schur blocks exposed for O(M) incremental drop-loss evaluation.
+     */
+    struct SchurObsBlocks
+    {
+        std::vector<Eigen::Matrix<double, 6, 6>> A_diag;
+        std::vector<Eigen::Matrix<double, 6, 3>> B_cols;
+        std::vector<Eigen::Matrix3d> C_obs;
+        Eigen::Matrix3d C_total = Eigen::Matrix3d::Zero();
+        std::vector<bool> valid;
+    };
+
+    /**
      * @brief Compute Schur-eliminated pose-only Hessian blocks (and optional dense 6M x 6M Delta S).
      */
     bool computeSchurSystem(const gtsam::Values& c,
                             std::vector<gtsam::Matrix>& Gs_upper,
                             std::vector<gtsam::Vector>& gs,
                             double& f_const,
-                            Eigen::MatrixXd* dense_delta_S = nullptr) const;
+                            Eigen::MatrixXd* dense_delta_S = nullptr,
+                            SchurObsBlocks* obs_blocks_out = nullptr) const;
+
+    /**
+     * @brief M5 (v0.7.2): Evaluates incremental drop loss L_j for removing each unprotected
+     *        observation j using C_{-j} = C_total - C_obs[j]. Returns +inf for protected indices
+     *        or indices whose removal renders C_{-j} singular.
+     */
+    std::vector<double> evaluateWeakSubspaceDropLosses(
+        const gtsam::Values& c,
+        const Eigen::Vector3d& weak_dir_world,
+        const std::vector<bool>& protected_mask,
+        bool use_weak_subspace = true,
+        double* retained_weak_ratio_out = nullptr) const;
 
     /**
      * @brief Trace of the Schur-eliminated pose information matrix Delta S = sum diag(G_aa).

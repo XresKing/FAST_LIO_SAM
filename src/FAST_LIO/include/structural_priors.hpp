@@ -32,6 +32,18 @@
 namespace pgo
 {
 
+enum class PlaneThinningPolicy
+{
+    RecentOnly_A,
+    UniformTime_B,
+    ArcLength_C,
+    FullInfoGain_D,
+    WeakSubspaceInfo_E
+};
+
+PlaneThinningPolicy parsePlaneThinningPolicy(const std::string& name);
+const char* planeThinningPolicyName(PlaneThinningPolicy policy) noexcept;
+
 struct StructuralPriorConfig
 {
     std::string structural_backend_mode = "gauge_free"; // "gauge_free" | "legacy_anchored"
@@ -70,6 +82,7 @@ struct StructuralPriorConfig
     bool plane_long_horizon_striding_en = false;
     double plane_long_horizon_max_arc_m = 50.0;
     int plane_strided_tail_size = 4;
+    PlaneThinningPolicy plane_thinning_policy = PlaneThinningPolicy::WeakSubspaceInfo_E;
     int plane_max_gap_keyframes = 6;
     int plane_min_track_obs = 3;
     double plane_normal_sigma_deg = 2.0;
@@ -731,6 +744,17 @@ void stridePlaneTrackObservations(
     std::vector<double>& pose_arc_lens_m,
     std::size_t max_keep,
     std::size_t tail_keep);
+
+void thinPlaneTrackObservations(
+    std::vector<std::size_t>& pose_kf_ids,
+    std::vector<SmartPlaneObs>& smart_obs,
+    std::vector<double>& pose_arc_lens_m,
+    std::size_t max_keep,
+    std::size_t tail_keep,
+    PlaneThinningPolicy policy,
+    const gtsam::Values* values = nullptr,
+    const Eigen::Vector3d* weak_dir_world = nullptr,
+    double* retained_weak_ratio_out = nullptr);
 
 } // namespace pgo
 

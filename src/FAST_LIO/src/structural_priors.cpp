@@ -1,4 +1,5 @@
 #include "structural_priors.hpp"
+#include "console_log.hpp"
 
 #include <gtsam/linear/LossFunctions.h>
 #include <gtsam/nonlinear/Marginals.h>
@@ -2170,6 +2171,32 @@ SegmentConstellation StructuralPriorManager::finalizeSegmentConstellation(const 
     return out;
 }
 
+PlaneThinningPolicy parsePlaneThinningPolicy(const std::string& name)
+{
+    if(name == "recent_only" || name == "A" || name == "a")
+        return PlaneThinningPolicy::RecentOnly_A;
+    if(name == "uniform_time" || name == "B" || name == "b")
+        return PlaneThinningPolicy::UniformTime_B;
+    if(name == "arc_length" || name == "C" || name == "c")
+        return PlaneThinningPolicy::ArcLength_C;
+    if(name == "full_info" || name == "D" || name == "d")
+        return PlaneThinningPolicy::FullInfoGain_D;
+    return PlaneThinningPolicy::WeakSubspaceInfo_E;
+}
+
+const char* planeThinningPolicyName(const PlaneThinningPolicy policy) noexcept
+{
+    switch(policy)
+    {
+        case PlaneThinningPolicy::RecentOnly_A: return "recent_only";
+        case PlaneThinningPolicy::UniformTime_B: return "uniform_time";
+        case PlaneThinningPolicy::ArcLength_C: return "arc_length";
+        case PlaneThinningPolicy::FullInfoGain_D: return "full_info";
+        case PlaneThinningPolicy::WeakSubspaceInfo_E: return "weak_subspace_info";
+    }
+    return "weak_subspace_info";
+}
+
 void stridePlaneTrackObservations(
     std::vector<std::size_t>& pose_kf_ids,
     std::vector<SmartPlaneObs>& smart_obs,
@@ -2177,6 +2204,24 @@ void stridePlaneTrackObservations(
     const std::size_t max_keep,
     const std::size_t tail_keep)
 {
+    thinPlaneTrackObservations(
+        pose_kf_ids, smart_obs, pose_arc_lens_m, max_keep, tail_keep,
+        PlaneThinningPolicy::ArcLength_C, nullptr, nullptr, nullptr);
+}
+
+void thinPlaneTrackObservations(
+    std::vector<std::size_t>& pose_kf_ids,
+    std::vector<SmartPlaneObs>& smart_obs,
+    std::vector<double>& pose_arc_lens_m,
+    const std::size_t max_keep,
+    const std::size_t tail_keep,
+    const PlaneThinningPolicy policy,
+    const gtsam::Values* values,
+    const Eigen::Vector3d* weak_dir_world,
+    double* retained_weak_ratio_out)
+{
+    if(retained_weak_ratio_out)
+        *retained_weak_ratio_out = 1.0;
     if(pose_kf_ids.size() != smart_obs.size() || pose_kf_ids.size() != pose_arc_lens_m.size())
         return;
     if(max_keep < 2u || pose_kf_ids.size() <= max_keep)
@@ -2189,14 +2234,105 @@ void stridePlaneTrackObservations(
             break;
         const std::size_t last_interior = n - safe_tail - 1u;
         std::size_t best_idx = 1u;
-        double best_span = pose_arc_lens_m[2u] - pose_arc_lens_m[0u];
-        for(std::size_t i = 2u; i <= last_interior; ++i)
+
+        if(policy == PlaneThinningPolicy::RecentOnly_A)
         {
-            const double span = pose_arc_lens_m[i + 1u] - pose_arc_lens_m[i - 1u];
-            if(span < best_span)
+            best_idx = 1u;
+        }
+        else if(policy == PlaneThinningPolicy::UniformTime_B)
+        {
+            std::size_t best_gap = pose_kf_ids[2u] - pose_kf_ids[0u];
+            for(std::size_t i = 2u; i <= last_interior; ++i)
             {
-                best_span = span;
-                best_idx = i;
+                const std::size_t gap = pose_kf_ids[i + 1u] - pose_kf_ids[i - 1u];
+                if(gap < best_gap)
+                {
+                    best_gap = gap;
+                    best_idx = i;
+                }
+            }
+        }
+        else if(policy == PlaneThinningPolicy::ArcLength_C || !values)
+        {
+            double best_span = pose_arc_lens_m[2u] - pose_arc_lens_m[0u];
+            for(std::size_t i = 2u; i <= last_interior; ++i)
+            {
+                const double span = pose_arc_lens_m[i + 1u] - pose_arc_lens_m[i - 1u];
+                if(span < best_span)
+                {
+                    best_span = span;
+                    best_idx = i;
+                }
+            }
+        }
+        else
+        {
+            // Policies D (FullInfoGain_D) and E (WeakSubspaceInfo_E)
+            gtsam::KeyVector keys;
+            keys.reserve(n);
+            bool all_exist = true;
+            for(std::size_t i = 0; i < n; ++i)
+            {
+                const gtsam::Key k = gtsam::Symbol('x', pose_kf_ids[i]);
+                if(!values->exists(k))
+                {
+                    all_exist = false;
+                    break;
+                }
+                keys.push_back(k);
+            }
+            if(!all_exist)
+            {
+                double best_span = pose_arc_lens_m[2u] - pose_arc_lens_m[0u];
+                for(std::size_t i = 2u; i <= last_interior; ++i)
+                {
+                    const double span = pose_arc_lens_m[i + 1u] - pose_arc_lens_m[i - 1u];
+                    if(span < best_span)
+                    {
+                        best_span = span;
+                        best_idx = i;
+                    }
+                }
+            }
+            else
+            {
+                std::vector<bool> protected_mask(n, false);
+                protected_mask[0] = true;
+                for(std::size_t i = n - safe_tail; i < n; ++i)
+                    protected_mask[i] = true;
+                const bool use_weak = (policy == PlaneThinningPolicy::WeakSubspaceInfo_E);
+                const Eigen::Vector3d wdir = (weak_dir_world && weak_dir_world->allFinite() &&
+                                              weak_dir_world->norm() > 1e-6)
+                    ? weak_dir_world->normalized()
+                    : Eigen::Vector3d::UnitX();
+                SmartPlaneTrackFactor factor(keys, smart_obs);
+                const std::vector<double> losses = factor.evaluateWeakSubspaceDropLosses(
+                    *values, wdir, protected_mask, use_weak, retained_weak_ratio_out);
+                double best_loss = std::numeric_limits<double>::infinity();
+                bool found = false;
+                for(std::size_t i = 1u; i <= last_interior; ++i)
+                {
+                    if(std::isfinite(losses[i]) && losses[i] < best_loss)
+                    {
+                        best_loss = losses[i];
+                        best_idx = i;
+                        found = true;
+                    }
+                }
+                if(!found)
+                {
+                    // Graceful arc-length fallback if every interior drop would make C singular.
+                    double best_span = pose_arc_lens_m[2u] - pose_arc_lens_m[0u];
+                    for(std::size_t i = 2u; i <= last_interior; ++i)
+                    {
+                        const double span = pose_arc_lens_m[i + 1u] - pose_arc_lens_m[i - 1u];
+                        if(span < best_span)
+                        {
+                            best_span = span;
+                            best_idx = i;
+                        }
+                    }
+                }
             }
         }
         pose_kf_ids.erase(pose_kf_ids.begin() + static_cast<std::ptrdiff_t>(best_idx));
@@ -2254,9 +2390,35 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
             {
                 const std::size_t tail_keep =
                     static_cast<std::size_t>(std::max(1, config_.plane_strided_tail_size));
-                stridePlaneTrackObservations(
+                gtsam::Values track_vals;
+                if(config_.plane_thinning_policy == PlaneThinningPolicy::FullInfoGain_D ||
+                   config_.plane_thinning_policy == PlaneThinningPolicy::WeakSubspaceInfo_E)
+                {
+                    for(std::size_t id : it->pose_kf_ids)
+                    {
+                        const gtsam::Key k = gtsam::Symbol('x', id);
+                        if(optimized_estimates.exists(k))
+                            track_vals.insert(k, optimized_estimates.at<gtsam::Pose3>(k));
+                        else if(initial_estimates.exists(k))
+                            track_vals.insert(k, initial_estimates.at<gtsam::Pose3>(k));
+                    }
+                }
+                const Eigen::Vector3d weak_dir_world =
+                    (geometry.valid && geometry.V_t_imu.allFinite())
+                        ? (geometry.world_T_imu.linear() * geometry.V_t_imu.col(0)).normalized()
+                        : Eigen::Vector3d::UnitX();
+                double retained_weak_ratio = 1.0;
+                thinPlaneTrackObservations(
                     it->pose_kf_ids, it->smart_obs, it->pose_arc_lens_m,
-                    max_obs - 1u, tail_keep);
+                    max_obs - 1u, tail_keep, config_.plane_thinning_policy,
+                    &track_vals, &weak_dir_world, &retained_weak_ratio);
+                if(config_.plane_thinning_policy == PlaneThinningPolicy::WeakSubspaceInfo_E ||
+                   config_.plane_thinning_policy == PlaneThinningPolicy::FullInfoGain_D)
+                {
+                    FL_DETAIL("STRUCT", "plane_thinning",
+                              "policy=" << planeThinningPolicyName(config_.plane_thinning_policy)
+                                        << " retained_weak_info_ratio=" << retained_weak_ratio);
+                }
                 ++it;
             }
             else if(within_seg && !it->pose_kf_ids.empty() && !it->smart_obs.empty())

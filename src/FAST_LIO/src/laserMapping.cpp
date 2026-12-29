@@ -702,6 +702,11 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                       pgo_config_.structural.plane_long_horizon_max_arc_m, 50.0);
     nh_.param<int>("pgo_backend/plane_strided_tail_size",
                    pgo_config_.structural.plane_strided_tail_size, 4);
+    {
+        std::string policy_str = "weak_subspace_info";
+        nh_.param<std::string>("pgo_backend/plane_thinning_policy", policy_str, policy_str);
+        pgo_config_.structural.plane_thinning_policy = pgo::parsePlaneThinningPolicy(policy_str);
+    }
     nh_.param<int>("pgo_backend/plane_max_gap_keyframes",
                    pgo_config_.structural.plane_max_gap_keyframes, 6);
     nh_.param<int>("pgo_backend/plane_min_track_obs",

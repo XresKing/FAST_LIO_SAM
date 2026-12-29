@@ -1759,6 +1759,72 @@ MODE_OVERRIDES = {
         "pgo": {"deterministic_loop_mode": True, "use_correlated_chain_cov": True,
                 "spatial_info_mode": "c4_woodbury_cross", "loop_use_equal_solid_angle_patch": True},
     },
+    # v0.7.2 M5: weak-subspace plane thinning policies A-E (budget <= 10 obs)
+    "v072_m5_a": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "plane_long_horizon_striding_en": True,
+                "max_obs_per_track": 10, "plane_thinning_policy": "recent_only"},
+    },
+    "v072_m5_b": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "plane_long_horizon_striding_en": True,
+                "max_obs_per_track": 10, "plane_thinning_policy": "uniform_time"},
+    },
+    "v072_m5_c": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "plane_long_horizon_striding_en": True,
+                "max_obs_per_track": 10, "plane_thinning_policy": "arc_length"},
+    },
+    "v072_m5_d": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "plane_long_horizon_striding_en": True,
+                "max_obs_per_track": 10, "plane_thinning_policy": "full_info"},
+    },
+    "v072_m5_e": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "plane_long_horizon_striding_en": True,
+                "max_obs_per_track": 10, "plane_thinning_policy": "weak_subspace_info"},
+    },
+    "v072_m5_a_noloop": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "enable_loop_factors": False,
+                "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
+                "plane_thinning_policy": "recent_only"},
+    },
+    "v072_m5_b_noloop": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "enable_loop_factors": False,
+                "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
+                "plane_thinning_policy": "uniform_time"},
+    },
+    "v072_m5_c_noloop": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "enable_loop_factors": False,
+                "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
+                "plane_thinning_policy": "arc_length"},
+    },
+    "v072_m5_d_noloop": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "enable_loop_factors": False,
+                "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
+                "plane_thinning_policy": "full_info"},
+    },
+    "v072_m5_e_noloop": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "enable_loop_factors": False,
+                "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
+                "plane_thinning_policy": "weak_subspace_info"},
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -3529,6 +3595,18 @@ def build_jobs(part):
                         base["top_overrides"] = {"point_filter_num": pfn}
                         MODE_OVERRIDES[mode_key] = base
                     jobs.append((seq, mode_key, 1))
+    elif part == "v072_m5_ablation":
+        # Tightened 19 high-signal runs (budget <= 10 obs):
+        for m in ("v072_m5_a", "v072_m5_b", "v072_m5_c", "v072_m5_d", "v072_m5_e"):
+            jobs.append(("exp07_long_corridor", m, 1))
+        for m in ("v072_m5_a_noloop", "v072_m5_b_noloop", "v072_m5_c_noloop",
+                  "v072_m5_d_noloop", "v072_m5_e_noloop"):
+            jobs.append(("hallway", m, 1))
+        for m in ("v072_m5_a", "v072_m5_b", "v072_m5_c", "v072_m5_d", "v072_m5_e"):
+            jobs.append(("exp06_construction_upper_level_3", m, 1))
+        for seq in ("exp01_construction_ground_level", "Tunneling_tunnel5_gamma"):
+            jobs.append((seq, "v072_m5_c", 1))
+            jobs.append((seq, "v072_m5_e", 1))
     return jobs
 
 
@@ -3543,7 +3621,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation",
         ],
         required=True,
     )

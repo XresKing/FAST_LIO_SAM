@@ -5,6 +5,7 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <iostream>
 
 namespace pgo
@@ -266,7 +267,8 @@ bool SmartPlaneTrackFactor::computeSchurSystem(
     std::vector<gtsam::Matrix>& Gs_upper,
     std::vector<gtsam::Vector>& gs,
     double& f_const,
-    Eigen::MatrixXd* dense_delta_S) const
+    Eigen::MatrixXd* dense_delta_S,
+    SchurObsBlocks* obs_blocks_out) const
 {
     const std::size_t M = std::min(keys_.size(), obs_.size());
     Gs_upper.clear();
@@ -274,6 +276,8 @@ bool SmartPlaneTrackFactor::computeSchurSystem(
     f_const = 0.0;
     if(dense_delta_S)
         dense_delta_S->resize(0, 0);
+    if(obs_blocks_out)
+        *obs_blocks_out = SchurObsBlocks();
 
     if(M < 2)
         return false;
@@ -289,6 +293,8 @@ bool SmartPlaneTrackFactor::computeSchurSystem(
     std::vector<Eigen::Matrix3d> Omega(M, Eigen::Matrix3d::Zero());
     std::vector<Eigen::Matrix<double, 6, 6>> A_diag(M, Eigen::Matrix<double, 6, 6>::Zero());
     std::vector<Eigen::Matrix<double, 6, 3>> B_cols(M, Eigen::Matrix<double, 6, 3>::Zero());
+    std::vector<Eigen::Matrix3d> C_obs(M, Eigen::Matrix3d::Zero());
+    std::vector<bool> obs_valid(M, false);
     std::vector<Eigen::Matrix<double, 6, 1>> g_x(M, Eigen::Matrix<double, 6, 1>::Zero());
     Eigen::Matrix3d C = Eigen::Matrix3d::Zero();
     Eigen::Vector3d g_p = Eigen::Vector3d::Zero();
@@ -317,18 +323,29 @@ bool SmartPlaneTrackFactor::computeSchurSystem(
         const Eigen::Matrix3d E_j = err_H_pred * pred_H_pw;
         const Eigen::Matrix<double, 3, 6> F_j = err_H_pred * pred_H_wj;
         const Eigen::Matrix3d Om_j = w * info_j;
+        const Eigen::Matrix3d C_j = E_j.transpose() * Om_j * E_j;
 
         F[j] = F_j;
         Omega[j] = Om_j;
         A_diag[j] = F_j.transpose() * Om_j * F_j;
         B_cols[j] = F_j.transpose() * Om_j * E_j;
+        C_obs[j] = 0.5 * (C_j + C_j.transpose());
+        obs_valid[j] = true;
         g_x[j] = -(F_j.transpose() * Om_j * e_j);
-        C.noalias() += E_j.transpose() * Om_j * E_j;
+        C.noalias() += C_obs[j];
         g_p.noalias() -= E_j.transpose() * Om_j * e_j;
         f0 += e_j.dot(Om_j * e_j);
     }
 
     C = 0.5 * (C + C.transpose());
+    if(obs_blocks_out)
+    {
+        obs_blocks_out->A_diag = A_diag;
+        obs_blocks_out->B_cols = B_cols;
+        obs_blocks_out->C_obs = C_obs;
+        obs_blocks_out->C_total = C;
+        obs_blocks_out->valid = obs_valid;
+    }
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_c(C);
     Eigen::Matrix3d C_pinv = Eigen::Matrix3d::Zero();
     if(eig_c.info() == Eigen::Success && eig_c.eigenvalues().maxCoeff() > 1e-12)
@@ -390,6 +407,141 @@ double SmartPlaneTrackFactor::schurInformationTrace(const gtsam::Values& c) cons
         idx += (M - a);
     }
     return std::max(0.0, tr);
+}
+
+std::vector<double> SmartPlaneTrackFactor::evaluateWeakSubspaceDropLosses(
+    const gtsam::Values& c,
+    const Eigen::Vector3d& weak_dir_world,
+    const std::vector<bool>& protected_mask,
+    const bool use_weak_subspace,
+    double* retained_weak_ratio_out) const
+{
+    const std::size_t M = std::min(keys_.size(), obs_.size());
+    std::vector<double> losses(M, std::numeric_limits<double>::infinity());
+    if(retained_weak_ratio_out)
+        *retained_weak_ratio_out = 1.0;
+    if(M < 3)
+        return losses;
+
+    std::vector<gtsam::Matrix> Gs;
+    std::vector<gtsam::Vector> gs;
+    double f = 0.0;
+    SchurObsBlocks blocks;
+    if(!computeSchurSystem(c, Gs, gs, f, nullptr, &blocks))
+        return losses;
+
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_full(blocks.C_total);
+    if(eig_full.info() != Eigen::Success || eig_full.eigenvalues().maxCoeff() <= 1e-12)
+        return losses;
+    const double c_cut = std::max(1e-12, eig_full.eigenvalues().maxCoeff() * 1e-10);
+    Eigen::Matrix3d C_inv = Eigen::Matrix3d::Zero();
+    for(int k = 0; k < 3; ++k)
+    {
+        if(eig_full.eigenvalues()(k) > c_cut)
+            C_inv += (1.0 / eig_full.eigenvalues()(k)) *
+                     (eig_full.eigenvectors().col(k) * eig_full.eigenvectors().col(k).transpose());
+    }
+
+    const bool have_weak = use_weak_subspace && weak_dir_world.allFinite() &&
+                           weak_dir_world.norm() > 1e-6;
+    const Eigen::Vector3d u_w = have_weak ? weak_dir_world.normalized() : Eigen::Vector3d::UnitX();
+
+    // Per-pose weighting matrix W_a^{1/2} in Pose3 right-local [rot, trans] tangent coordinates.
+    std::vector<Eigen::Matrix<double, 6, 6>> W_sqrt(M, Eigen::Matrix<double, 6, 6>::Identity());
+    if(have_weak)
+    {
+        for(std::size_t a = 0; a < M; ++a)
+        {
+            const Eigen::Matrix3d R_wa = c.at<gtsam::Pose3>(keys_[a]).rotation().matrix();
+            const Eigen::Vector3d u_local = R_wa.transpose() * u_w;
+            Eigen::Matrix3d Wt = 1e-3 * Eigen::Matrix3d::Identity() + u_local * u_local.transpose();
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(0.5 * (Wt + Wt.transpose()));
+            Eigen::Matrix<double, 6, 6> Ws = Eigen::Matrix<double, 6, 6>::Zero();
+            Ws.topLeftCorner<3, 3>() = 0.1 * Eigen::Matrix3d::Identity(); // sqrt(1e-2) on rot
+            Ws.bottomRightCorner<3, 3>() =
+                es.eigenvectors() * es.eigenvalues().cwiseMax(0.0).cwiseSqrt().asDiagonal() *
+                es.eigenvectors().transpose();
+            W_sqrt[a] = Ws;
+        }
+    }
+
+    auto logDetInfo = [](const Eigen::Matrix<double, 6, 6>& M6) -> double {
+        const Eigen::Matrix<double, 6, 6> sym =
+            Eigen::Matrix<double, 6, 6>::Identity() + 0.5 * (M6 + M6.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(sym);
+        if(es.info() != Eigen::Success)
+            return 0.0;
+        double sum = 0.0;
+        for(int k = 0; k < 6; ++k)
+            sum += std::log(std::max(1.0, es.eigenvalues()(k)));
+        return sum;
+    };
+
+    // Baseline weighted diagonal information for retained ratio reporting.
+    std::vector<Eigen::Matrix<double, 6, 6>> G_diag_full(M);
+    double total_info = 0.0;
+    for(std::size_t a = 0; a < M; ++a)
+    {
+        Eigen::Matrix<double, 6, 6> Gaa =
+            blocks.A_diag[a] - blocks.B_cols[a] * C_inv * blocks.B_cols[a].transpose();
+        Gaa = 0.5 * (Gaa + Gaa.transpose());
+        G_diag_full[a] = Gaa;
+        total_info += logDetInfo(W_sqrt[a] * Gaa * W_sqrt[a]);
+    }
+
+    double min_loss = std::numeric_limits<double>::infinity();
+    for(std::size_t j = 0; j < M; ++j)
+    {
+        if(j < protected_mask.size() && protected_mask[j])
+            continue;
+        if(!blocks.valid[j])
+        {
+            losses[j] = 0.0;
+            min_loss = 0.0;
+            continue;
+        }
+
+        // Incremental landmark Schur update: C_{-j} = C_total - C_obs[j]
+        Eigen::Matrix3d C_minus = 0.5 * ((blocks.C_total - blocks.C_obs[j]) +
+                                         (blocks.C_total - blocks.C_obs[j]).transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_m(C_minus);
+        if(eig_m.info() != Eigen::Success || eig_m.eigenvalues().minCoeff() <= c_cut)
+        {
+            losses[j] = std::numeric_limits<double>::infinity();
+            continue;
+        }
+        const Eigen::Matrix3d C_minus_inv =
+            eig_m.eigenvectors() * eig_m.eigenvalues().cwiseInverse().asDiagonal() *
+            eig_m.eigenvectors().transpose();
+        const Eigen::Matrix3d dC_inv = C_minus_inv - C_inv;
+
+        double loss_j = 0.0;
+        for(std::size_t a = 0; a < M; ++a)
+        {
+            Eigen::Matrix<double, 6, 6> dG_aa;
+            if(a == j)
+            {
+                dG_aa = G_diag_full[a];
+            }
+            else
+            {
+                dG_aa = blocks.B_cols[a] * dC_inv * blocks.B_cols[a].transpose();
+            }
+            dG_aa = 0.5 * (dG_aa + dG_aa.transpose());
+            loss_j += logDetInfo(W_sqrt[a] * dG_aa * W_sqrt[a]);
+        }
+        if(std::isfinite(loss_j))
+        {
+            losses[j] = std::max(0.0, loss_j);
+            min_loss = std::min(min_loss, losses[j]);
+        }
+    }
+
+    if(retained_weak_ratio_out && total_info > 1e-12 && std::isfinite(min_loss))
+    {
+        *retained_weak_ratio_out = std::clamp((total_info - min_loss) / total_info, 0.0, 1.0);
+    }
+    return losses;
 }
 
 boost::shared_ptr<gtsam::GaussianFactor> SmartPlaneTrackFactor::linearize(const gtsam::Values& c) const
