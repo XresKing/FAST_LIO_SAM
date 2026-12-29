@@ -575,6 +575,43 @@ void LaserMapper::readParameters(ros::NodeHandle& nh)
                     pgo_config_.deterministic_loop_mode, false);
     nh_.param<bool>("pgo_backend/native_fidelity_bypass_en",
                     pgo_config_.native_fidelity_bypass_en, true);
+    nh_.param<int>("pgo_backend/bypass_exit_window_kfs",
+                   pgo_config_.bypass_exit_window_kfs, 10);
+    nh_.param<double>("pgo_backend/bypass_exit_trans_tol_m",
+                      pgo_config_.bypass_exit_trans_tol_m, 0.005);
+    nh_.param<double>("pgo_backend/bypass_exit_rot_tol_deg",
+                      pgo_config_.bypass_exit_rot_tol_deg, 0.15);
+    nh_.param<double>("pgo_backend/bypass_identity_snap_trans_m",
+                      pgo_config_.bypass_identity_snap_trans_m, 0.002);
+    nh_.param<double>("pgo_backend/bypass_identity_snap_rot_deg",
+                      pgo_config_.bypass_identity_snap_rot_deg, 0.05);
+    nh_.param<bool>("pgo_backend/risk_limited_enabled",
+                    pgo_config_.risk_limited.enabled, true);
+    nh_.param<double>("pgo_backend/risk_loop_bias_fit_scale",
+                      pgo_config_.risk_limited.loop_bias_fit_scale, 0.35);
+    nh_.param<double>("pgo_backend/risk_loop_bias_voxel_scale",
+                      pgo_config_.risk_limited.loop_bias_voxel_scale, 0.25);
+    nh_.param<double>("pgo_backend/risk_loop_min_worst_eig_margin",
+                      pgo_config_.risk_limited.loop_min_worst_eig_margin, 0.0);
+    nh_.param<double>("pgo_backend/risk_loop_min_trace_gain",
+                      pgo_config_.risk_limited.loop_min_trace_gain, 1e-5);
+    nh_.param<bool>("pgo_backend/risk_enable_plane_gate",
+                    pgo_config_.risk_limited.enable_plane_risk_gate, true);
+    nh_.param<double>("pgo_backend/risk_plane_bias_rmse_scale",
+                      pgo_config_.risk_limited.plane_bias_rmse_scale, 1.0);
+    nh_.param<double>("pgo_backend/risk_plane_bias_normal_floor_deg",
+                      pgo_config_.risk_limited.plane_bias_normal_floor_deg, 0.35);
+    nh_.param<double>("pgo_backend/risk_plane_bias_dist_floor_m",
+                      pgo_config_.risk_limited.plane_bias_dist_floor_m, 0.015);
+    nh_.param<double>("pgo_backend/risk_plane_min_worst_eig_margin",
+                      pgo_config_.risk_limited.plane_min_worst_eig_margin, -1e-6);
+    nh_.param<bool>("pgo_backend/risk_enable_loop_rollback",
+                    pgo_config_.risk_limited.enable_loop_rollback, true);
+    nh_.param<double>("pgo_backend/risk_loop_rollback_max_res",
+                      pgo_config_.risk_limited.loop_rollback_max_res, 25.0);
+    nh_.param<double>("pgo_backend/risk_loop_rollback_max_odom_nis_ratio",
+                      pgo_config_.risk_limited.loop_rollback_max_odom_nis_ratio, 3.0);
+    pgo_config_.structural.risk_limited = pgo_config_.risk_limited;
     nh_.param<bool>("pgo_backend/enable_mu_loop_covariance",
                     pgo_config_.enable_mu_loop_covariance, false);
     nh_.param<double>("pgo_backend/loop_mu_min_thresh",

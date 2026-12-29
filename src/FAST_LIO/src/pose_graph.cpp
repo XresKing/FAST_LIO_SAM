@@ -310,7 +310,7 @@ void PgoBackend::stop()
         std::ofstream final;
         if(diagnostic::open(final, config_.diagnostics_directory + "/pgo_final.csv"))
         {
-            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks,reg_rejected_low_gain,reg_gain_min_mean,reg_gain_weak_mean,odom_nis_count,odom_nis_mean,odom_nis_p90,odom_nis_in99_ratio,reg_rejected_consistency,deterministic_loop_mode,ikdtree_sync_rebuild_en,empty_cloud_keyframes,max_consec_empty_kfs,valid_lidar_update_cov_ratio\n"
+            final << "last_successful_batch,keyframes,estimates,verified_loops,grav_inv_checks,grav_inv_inflated,plane_bridges,plane_bridge_median_norm_res,plane_bridge_dcs_downweighted_ratio,p_landmarks,reg_attempted,reg_accepted,reg_rejected_chi2,reg_rejected_low_rank,reg_rank_mean,marg_info_loss_mean,max_active_tracks,reg_rejected_low_gain,reg_gain_min_mean,reg_gain_weak_mean,odom_nis_count,odom_nis_mean,odom_nis_p90,odom_nis_in99_ratio,reg_rejected_consistency,deterministic_loop_mode,ikdtree_sync_rebuild_en,empty_cloud_keyframes,max_consec_empty_kfs,valid_lidar_update_cov_ratio,fidelity_mode,fidelity_enter_count,fidelity_exit_count,loop_rejected_risk,loop_rolled_back,plane_rejected_risk\n"
                   << graph_version_.load() << ',' << total_keyframes << ','
                   << total_estimates << ',' << loop_constraints_.size() << ','
                   << structural_priors_.totalPlaneGravInvChecks() << ','
@@ -338,7 +338,13 @@ void PgoBackend::stop()
                   << (config_.ikdtree_sync_rebuild_en ? 1 : 0) << ','
                   << empty_cloud_kfs << ','
                   << max_consec_empty << ','
-                  << valid_lidar_cov_ratio << '\n';
+                  << valid_lidar_cov_ratio << ','
+                  << static_cast<int>(fidelity_mode_) << ','
+                  << fidelity_enter_count_ << ','
+                  << fidelity_exit_count_ << ','
+                  << loop_rejected_risk_ << ','
+                  << loop_rolled_back_count_ << ','
+                  << structural_priors_.totalPlaneRejectedRisk() << '\n';
             diagnostic::check(final, "pgo_final.csv", true);
         }
         std::ofstream pos_cov_out;
@@ -509,7 +515,9 @@ void PgoBackend::stop()
                        << "loop_nis_count,loop_nis_mean,loop_nis_in99_ratio,"
                        << "grav_nis_count,grav_nis_mean,grav_nis_in99_ratio,"
                        << "loop_nis_all_count,loop_nis_all_mean,loop_nis_all_in99_ratio,"
-                       << "loop_nis_rej_count,loop_nis_rej_mean\n"
+                       << "loop_nis_rej_count,loop_nis_rej_mean,"
+                       << "loop_rejected_risk,loop_rolled_back,plane_rejected_risk,"
+                       << "fidelity_mode,fidelity_enter_count,fidelity_exit_count\n"
                        << pgo_kf_total_ms_.size() << ','
                        << percentileMs(pgo_kf_total_ms_, 0.50) << ','
                        << percentileMs(pgo_kf_total_ms_, 0.90) << ','
@@ -534,7 +542,11 @@ void PgoBackend::stop()
                        << loop_cnt << ',' << loop_mean << ',' << loop_in99 << ','
                        << grav_cnt << ',' << grav_mean << ',' << grav_in99 << ','
                        << loop_all_cnt << ',' << loop_all_mean << ',' << loop_all_in99 << ','
-                       << loop_rej_cnt << ',' << loop_rej_mean << '\n';
+                       << loop_rej_cnt << ',' << loop_rej_mean << ','
+                       << loop_rejected_risk_ << ',' << loop_rolled_back_count_ << ','
+                       << structural_priors_.totalPlaneRejectedRisk() << ','
+                       << static_cast<int>(fidelity_mode_) << ','
+                       << fidelity_enter_count_ << ',' << fidelity_exit_count_ << '\n';
             diagnostic::check(timing_out, "pgo_timing_summary.csv", true);
         }
         for(auto* out : {&keyframe_log_, &pose_history_log_, &batch_log_, &factor_log_,
@@ -705,6 +717,10 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
     const double saved_last_valid_grav_stamp = last_valid_gravity_stamp_;
     const double saved_grav_latch_start_stamp = gravity_drift_latch_start_stamp_;
     const std::size_t saved_non_odom_interventions = non_odom_interventions_;
+    const std::size_t saved_active_gravity_count = active_gravity_count_;
+    const std::size_t saved_loop_rejected_risk = loop_rejected_risk_;
+    const std::size_t saved_loop_rolled_back = loop_rolled_back_count_;
+    const std::vector<PendingLoopFactorSlot> saved_pending_loop_slots = pending_loop_factor_slots_;
     const int saved_struct_consistent_streak = struct_consistent_streak_;
     const bool saved_has_last_loop_kf = has_last_loop_kf_;
     const std::size_t saved_last_loop_kf_id = last_loop_kf_id_;
@@ -1158,6 +1174,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                         last_gravity_kf_id_ = keyframe.id;
                         last_gravity_arc_len_m_ = arc_len_m_;
                         last_valid_gravity_stamp_ = keyframe.stamp;
+                        ++active_gravity_count_;
                         ++non_odom_interventions_;
                     }
                 }
@@ -1479,6 +1496,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
                 has_last_gravity_kf_ = true;
                 last_gravity_kf_id_ = keyframe.id;
                 last_gravity_arc_len_m_ = arc_len_m_;
+                ++active_gravity_count_;
                 ++non_odom_interventions_;
             }
         }
@@ -1574,6 +1592,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         }
     }
     const auto t_struct0 = std::chrono::steady_clock::now();
+    const pgo::Matrix6* prior_pose_cov_ptr =
+        has_latest_marginal_cov_ ? &latest_marginal_cov_ : nullptr;
     const pgo::StructuralStepReport struct_report = structural_priors_.processKeyframe(
         keyframe.id,
         arc_len_m_,
@@ -1588,7 +1608,8 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         optimized_estimates_,
         &med_grav_hint,
         plane_arb_sigma_scale,
-        &keyframe.odom_pose_lidar);
+        &keyframe.odom_pose_lidar,
+        prior_pose_cov_ptr);
     pgo_structural_ms_.push_back(std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_struct0).count());
     if(struct_report.plane_factors_added > 0 || struct_report.plane_bridges_added > 0 ||
@@ -1710,6 +1731,10 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
         last_valid_gravity_stamp_ = saved_last_valid_grav_stamp;
         gravity_drift_latch_start_stamp_ = saved_grav_latch_start_stamp;
         non_odom_interventions_ = saved_non_odom_interventions;
+        active_gravity_count_ = saved_active_gravity_count;
+        loop_rejected_risk_ = saved_loop_rejected_risk;
+        loop_rolled_back_count_ = saved_loop_rolled_back;
+        pending_loop_factor_slots_ = saved_pending_loop_slots;
         struct_consistent_streak_ = saved_struct_consistent_streak;
         has_last_loop_kf_ = saved_has_last_loop_kf;
         last_loop_kf_id_ = saved_last_loop_kf_id;
@@ -1854,6 +1879,7 @@ bool PgoBackend::processKeyframe(KeyFrameData keyframe)
             enqueueLoopSearchJob(keyframes_.back(), candidate_indices);
         }
     }
+    updateFidelityBypassState(non_odom_interventions_ > saved_non_odom_interventions);
     updateMapToOdomCorrection();
     ++graph_version_;
     publishReadState();
@@ -2235,6 +2261,18 @@ void PgoBackend::executeLoopSearchJob(LoopSearchJob job, TargetSubmapCache* targ
     }
 }
 
+void PgoBackend::applyLoopConstraintForTest(const KeyFrameData& current_kf, const LoopConstraint& loop_constraint)
+{
+    std::lock_guard<std::mutex> lock(graph_mutex_);
+    const std::size_t prev_interventions = non_odom_interventions_;
+    applyVerifiedLoopConstraint(current_kf, loop_constraint);
+    updateIsam();
+    updateFidelityBypassState(non_odom_interventions_ > prev_interventions);
+    updateMapToOdomCorrection();
+    ++graph_version_;
+    publishReadState();
+}
+
 void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, const LoopConstraint& verified_loop)
 {
     LoopConstraint best_constraint = verified_loop;
@@ -2362,6 +2400,31 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
                         FL_WARN("LOOP", "rejected", "target=" << best_constraint.target_id
                                         << " source=" << best_constraint.source_id
                                         << " reason=loop_nis_inconsistent nis=" << best_constraint.loop_nis);
+                    }
+                    else if(config_.risk_limited.enabled)
+                    {
+                        const pgo::Matrix6 B_loop = pgo::buildLoopBiasEllipsoid(
+                            best_constraint.hessian,
+                            best_constraint.char_length_m,
+                            best_constraint.fitness_score,
+                            best_constraint.inlier_ratio,
+                            config_.gicp_voxel_leaf,
+                            config_.risk_limited);
+                        const pgo::RiskEvaluationResult risk_res = pgo::evaluateLoopRiskLimited(
+                            path_cov, loop_cov, B_loop,
+                            best_constraint.char_length_m, nullptr, config_.risk_limited);
+                        if(!risk_res.valid || !risk_res.admitted)
+                        {
+                            accept_loop = false;
+                            ++loop_rejected_risk_;
+                            best_constraint.rejection_reason = risk_res.rejection_reason;
+                            FL_WARN("LOOP", "rejected", "target=" << best_constraint.target_id
+                                            << " source=" << best_constraint.source_id
+                                            << " reason=risk_limited_mse detail=" << risk_res.rejection_reason
+                                            << " min_margin=" << risk_res.min_active_mse_margin
+                                            << " trace_gain=" << risk_res.normalized_trace_gain
+                                            << " bias_pen=" << risk_res.max_bias_penalty);
+                        }
                     }
                 }
                 else
@@ -2498,6 +2561,11 @@ void PgoBackend::applyVerifiedLoopConstraint(const KeyFrameData& current_kf, con
             graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(
                 target_symbol, source_symbol,
                 toPose3(best_constraint.relative_pose), noise));
+            pending_loop_factor_slots_.push_back(PendingLoopFactorSlot{
+                loop_constraints_.size() - 1u,
+                graph_.size() - 1u,
+                best_constraint.source_id,
+                best_constraint.target_id});
             writeFactorDiagnostic("loop", best_constraint.target_id, current_kf.id,
                                   best_constraint.relative_pose, loop_cov,
                                   (config_.enable_mu_loop_covariance && best_constraint.hessian_valid)
@@ -3180,6 +3248,11 @@ void PgoBackend::updateIsam()
     }
     gtsam::ISAM2 isam_backup = isam_;
     gtsam::ISAM2Result isam_res;
+    const OdomNisSummary pre_odom_nis =
+        (config_.risk_limited.enabled && config_.risk_limited.enable_loop_rollback &&
+         !pending_loop_factor_slots_.empty())
+            ? computeOdomNisSummaryLocked(20)
+            : OdomNisSummary();
     const auto t_isam0 = std::chrono::steady_clock::now();
     try
     {
@@ -3190,6 +3263,7 @@ void PgoBackend::updateIsam()
         isam_ = std::move(isam_backup);
         graph_.resize(0);
         initial_estimates_.clear();
+        pending_loop_factor_slots_.clear();
         throw;
     }
     pending_remove_factor_indices_.clear();
@@ -3199,9 +3273,99 @@ void PgoBackend::updateIsam()
             isam_res.newFactorsIndices, pending_smart_factor_slots_);
         pending_smart_factor_slots_.clear();
     }
+    std::vector<PendingLoopFactorSlot> new_loop_slots;
+    new_loop_slots.swap(pending_loop_factor_slots_);
+    const std::size_t new_graph_size = graph_.size();
     graph_.resize(0);
     initial_estimates_.clear();
     optimized_estimates_ = isam_.calculateEstimate();
+
+    if(!new_loop_slots.empty() && isam_res.newFactorsIndices.size() == new_graph_size)
+    {
+        std::vector<ActiveLoopRecord> newly_inserted;
+        newly_inserted.reserve(new_loop_slots.size());
+        for(const auto& slot : new_loop_slots)
+        {
+            if(slot.graph_index >= isam_res.newFactorsIndices.size())
+                continue;
+            const ActiveLoopRecord rec{
+                isam_res.newFactorsIndices[slot.graph_index], slot.source_id, slot.target_id};
+            active_loop_factors_.push_back(rec);
+            newly_inserted.push_back(rec);
+        }
+        if(config_.risk_limited.enabled && config_.risk_limited.enable_loop_rollback && !newly_inserted.empty())
+        {
+            const auto& all_factors = isam_.getFactorsUnsafe();
+            const OdomNisSummary post_odom_nis = computeOdomNisSummaryLocked(20);
+            const bool odom_nis_spiked =
+                (post_odom_nis.count > 0 && std::isfinite(post_odom_nis.mean) &&
+                 post_odom_nis.mean > 12.0 &&
+                 post_odom_nis.mean > config_.risk_limited.loop_rollback_max_odom_nis_ratio *
+                                          std::max(1.0, pre_odom_nis.mean));
+            gtsam::FactorIndices rollback_indices;
+            std::vector<ActiveLoopRecord> rolled_back_records;
+            for(const auto& rec : newly_inserted)
+            {
+                bool bad = odom_nis_spiked;
+                double whitened_sq2 = 0.0;
+                if(!bad && rec.isam_factor_idx < all_factors.size() && all_factors[rec.isam_factor_idx])
+                {
+                    try
+                    {
+                        const double err = all_factors[rec.isam_factor_idx]->error(optimized_estimates_);
+                        whitened_sq2 = 2.0 * err;
+                        if(!std::isfinite(err) || whitened_sq2 > config_.risk_limited.loop_rollback_max_res)
+                            bad = true;
+                    }
+                    catch(...)
+                    {
+                        bad = true;
+                    }
+                }
+                if(bad)
+                {
+                    rollback_indices.push_back(rec.isam_factor_idx);
+                    rolled_back_records.push_back(rec);
+                    FL_WARN("LOOP", "rolled_back", "target=" << rec.target_id
+                                    << " source=" << rec.source_id
+                                    << " post_res=" << whitened_sq2
+                                    << " pre_odom_nis=" << pre_odom_nis.mean
+                                    << " post_odom_nis=" << post_odom_nis.mean);
+                }
+            }
+            if(!rollback_indices.empty())
+            {
+                try
+                {
+                    isam_.update(gtsam::NonlinearFactorGraph(), gtsam::Values(), rollback_indices);
+                    optimized_estimates_ = isam_.calculateEstimate();
+                    for(const auto& rb : rolled_back_records)
+                    {
+                        active_loop_factors_.erase(
+                            std::remove_if(active_loop_factors_.begin(), active_loop_factors_.end(),
+                                           [&](const ActiveLoopRecord& a) {
+                                               return a.isam_factor_idx == rb.isam_factor_idx;
+                                           }),
+                            active_loop_factors_.end());
+                        loop_constraints_.erase(
+                            std::remove_if(loop_constraints_.begin(), loop_constraints_.end(),
+                                           [&](const LoopConstraint& lc) {
+                                               return lc.source_id == rb.source_id &&
+                                                      lc.target_id == rb.target_id;
+                                           }),
+                            loop_constraints_.end());
+                        ++loop_rolled_back_count_;
+                        if(non_odom_interventions_ > 0)
+                            --non_odom_interventions_;
+                    }
+                }
+                catch(const std::exception& error)
+                {
+                    FL_ERROR("LOOP", "rollback_failed", "reason=" << error.what());
+                }
+            }
+        }
+    }
     pgo_isam_ms_.push_back(std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_isam0).count());
     if(residual_log_.is_open() && full_diagnostics)
@@ -3373,7 +3537,7 @@ void PgoBackend::writePoseHistory()
         }
     }
     const bool bypass_native = config_.native_fidelity_bypass_en &&
-                               non_odom_interventions_ == 0 &&
+                               fidelity_mode_ == FidelityBypassMode::NativeBypass &&
                                archived_sessions_.empty() &&
                                !in_blind_flight_;
     for(const auto& frame : keyframes_)
@@ -3390,13 +3554,123 @@ void PgoBackend::writePoseHistory()
     last_pose_history_batch_ = batch;
 }
 
+void PgoBackend::updateFidelityBypassState(const bool step_added_non_odom)
+{
+    if(!config_.native_fidelity_bypass_en)
+    {
+        if(fidelity_mode_ != FidelityBypassMode::Enhanced)
+        {
+            fidelity_mode_ = FidelityBypassMode::Enhanced;
+            ++fidelity_enter_count_;
+        }
+        nominal_idle_streak_kfs_ = 0;
+        return;
+    }
+
+    const bool has_active_enhancement =
+        !active_loop_factors_.empty() ||
+        active_gravity_count_ > 0 ||
+        structural_priors_.activeInIsamTrackCount() > 0 ||
+        !archived_sessions_.empty() ||
+        in_blind_flight_;
+
+    // Immediate return to NativeBypass when no non-odom constraints remain (e.g., after rollback).
+    if(!has_active_enhancement && non_odom_interventions_ == 0)
+    {
+        if(fidelity_mode_ != FidelityBypassMode::NativeBypass)
+        {
+            ++fidelity_exit_count_;
+        }
+        fidelity_mode_ = FidelityBypassMode::NativeBypass;
+        frozen_map_to_odom_.setIdentity();
+        nominal_idle_streak_kfs_ = 0;
+        return;
+    }
+
+    // Compute latest incremental correction delta relative to previous keyframe's map_to_odom.
+    bool small_incremental_delta = false;
+    bool latest_is_nominal = false;
+    if(!keyframes_.empty())
+    {
+        const KeyFrameData& latest = keyframes_.back();
+        const double mu_floor = config_.structural.supervision.mu_native_floor;
+        latest_is_nominal = !latest.in_degenerate_regime &&
+                            (!latest.geometry.mu_valid || latest.geometry.mu(0) >= mu_floor);
+        const gtsam::Symbol latest_sym('x', latest.id);
+        if(optimized_estimates_.exists(latest_sym))
+        {
+            const Eigen::Isometry3d cand_m2o =
+                toIsometry(optimized_estimates_.at<gtsam::Pose3>(latest_sym)) *
+                latest.odom_pose_lidar.inverse();
+            const Eigen::Isometry3d dT = map_to_odom_.inverse() * cand_m2o;
+            const double d_trans = dT.translation().norm();
+            const double d_rot_deg =
+                Eigen::AngleAxisd(dT.linear()).angle() * (180.0 / M_PI);
+            small_incremental_delta =
+                (d_trans < config_.bypass_exit_trans_tol_m) &&
+                (d_rot_deg < config_.bypass_exit_rot_tol_deg);
+        }
+    }
+
+    if(step_added_non_odom || (has_active_enhancement && !small_incremental_delta))
+    {
+        if(fidelity_mode_ != FidelityBypassMode::Enhanced)
+        {
+            ++fidelity_enter_count_;
+        }
+        fidelity_mode_ = FidelityBypassMode::Enhanced;
+        nominal_idle_streak_kfs_ = 0;
+        return;
+    }
+
+    if(fidelity_mode_ == FidelityBypassMode::Enhanced)
+    {
+        if(!step_added_non_odom && latest_is_nominal && small_incremental_delta &&
+           archived_sessions_.empty() && !in_blind_flight_)
+        {
+            ++nominal_idle_streak_kfs_;
+            if(nominal_idle_streak_kfs_ >= std::max(1, config_.bypass_exit_window_kfs))
+            {
+                frozen_map_to_odom_ = map_to_odom_;
+                const double t_norm = frozen_map_to_odom_.translation().norm();
+                const double r_deg =
+                    Eigen::AngleAxisd(frozen_map_to_odom_.linear()).angle() * (180.0 / M_PI);
+                if(t_norm < config_.bypass_identity_snap_trans_m &&
+                   r_deg < config_.bypass_identity_snap_rot_deg)
+                {
+                    frozen_map_to_odom_.setIdentity();
+                    fidelity_mode_ = FidelityBypassMode::NativeBypass;
+                }
+                else
+                {
+                    fidelity_mode_ = FidelityBypassMode::RigidFrozenBypass;
+                }
+                ++fidelity_exit_count_;
+                nominal_idle_streak_kfs_ = 0;
+            }
+        }
+        else
+        {
+            nominal_idle_streak_kfs_ = 0;
+        }
+    }
+}
+
 void PgoBackend::updateMapToOdomCorrection()
 {
   if (keyframes_.empty()) return;
-  if (config_.native_fidelity_bypass_en && non_odom_interventions_ == 0 &&
+  if (config_.native_fidelity_bypass_en &&
+      fidelity_mode_ == FidelityBypassMode::NativeBypass &&
       archived_sessions_.empty() && !in_blind_flight_)
   {
     map_to_odom_ = Eigen::Isometry3d::Identity();
+    return;
+  }
+  if (config_.native_fidelity_bypass_en &&
+      fidelity_mode_ == FidelityBypassMode::RigidFrozenBypass &&
+      archived_sessions_.empty() && !in_blind_flight_)
+  {
+    map_to_odom_ = frozen_map_to_odom_;
     return;
   }
   const KeyFrameData &latest = keyframes_.back();
@@ -3470,7 +3744,7 @@ void PgoBackend::publishReadState()
     snapshot -> loop_constraints = loop_constraints_;
     snapshot -> keyframes.reserve(keyframes_.size());
     const bool bypass_native = config_.native_fidelity_bypass_en &&
-                               non_odom_interventions_ == 0 &&
+                               fidelity_mode_ == FidelityBypassMode::NativeBypass &&
                                archived_sessions_.empty() &&
                                !in_blind_flight_;
     for(const KeyFrameData& keyframe : keyframes_)
@@ -3861,6 +4135,12 @@ void PgoBackend::attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsa
     structural_priors_.resetSession();
     pending_remove_factor_indices_.clear();
     pending_smart_factor_slots_.clear();
+    pending_loop_factor_slots_.clear();
+    active_loop_factors_.clear();
+    active_gravity_count_ = 0;
+    fidelity_mode_ = FidelityBypassMode::NativeBypass;
+    frozen_map_to_odom_.setIdentity();
+    nominal_idle_streak_kfs_ = 0;
     gravity_drift_streak_ = 0;
     gravity_drift_active_ = false;
     gravity_drift_latch_kfs_ = 0;

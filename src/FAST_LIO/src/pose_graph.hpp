@@ -16,6 +16,7 @@
 #include <common_lib.h>
 #include "inertial_takeover.hpp"
 #include "pgo_measurements.hpp"
+#include "risk_limited_fusion.hpp"
 #include "scan_context.hpp"
 #include "spatial_corr_info.hpp"
 #include "structural_priors.hpp"
@@ -234,6 +235,14 @@ struct PgoConfig {
     bool deterministic_loop_mode = false;
     bool ikdtree_sync_rebuild_en = false;
     bool native_fidelity_bypass_en = true;
+    // v0.7.3 (N14): true stateful fidelity bypass enter/exit controls.
+    int bypass_exit_window_kfs = 10;
+    double bypass_exit_trans_tol_m = 0.005;
+    double bypass_exit_rot_tol_deg = 0.15;
+    double bypass_identity_snap_trans_m = 0.002;
+    double bypass_identity_snap_rot_deg = 0.05;
+    // v0.7.3 (N17): directional MSE risk-limited fusion & loop rollback.
+    pgo::RiskLimitedConfig risk_limited;
 
     bool enable_mu_loop_covariance = false;
     double loop_mu_min_thresh = 0.02;
@@ -355,6 +364,19 @@ public:
     std::uint64_t gicpCallCount() const { return gicp_call_count_.load(std::memory_order_relaxed); }
     std::uint64_t droppedLoopJobs() const { return dropped_loop_jobs_.load(std::memory_order_relaxed); }
     std::size_t nonOdomInterventions() const { std::lock_guard<std::mutex> lock(graph_mutex_); return non_odom_interventions_; }
+    enum class FidelityBypassMode : int
+    {
+        NativeBypass = 0,
+        Enhanced = 1,
+        RigidFrozenBypass = 2
+    };
+    FidelityBypassMode fidelityBypassMode() const { std::lock_guard<std::mutex> lock(graph_mutex_); return fidelity_mode_; }
+    std::size_t fidelityEnterCount() const { std::lock_guard<std::mutex> lock(graph_mutex_); return fidelity_enter_count_; }
+    std::size_t fidelityExitCount() const { std::lock_guard<std::mutex> lock(graph_mutex_); return fidelity_exit_count_; }
+    std::size_t loopRejectedRiskCount() const { std::lock_guard<std::mutex> lock(graph_mutex_); return loop_rejected_risk_; }
+    std::size_t loopRolledBackCount() const { std::lock_guard<std::mutex> lock(graph_mutex_); return loop_rolled_back_count_; }
+    // Test/diagnostic hook: inject a verified loop constraint directly into the pending graph batch.
+    void applyLoopConstraintForTest(const KeyFrameData& current_kf, const LoopConstraint& loop_constraint);
     bool tryCrossSessionStitch(std::size_t archived_idx,
                                std::size_t kf_a_idx,
                                std::size_t kf_b_idx,
@@ -431,6 +453,7 @@ private:
         TargetSubmapCache* target_cache = nullptr) const;
     // gtsam::noiseModel::Diagonal::shared_ptr calculateDynamicNoiseModel(const LoopConstraint& constraint) const;
     void updateIsam();
+    void updateFidelityBypassState(bool step_added_non_odom);
     void updateMapToOdomCorrection();
     void publishReadState();
     void attemptQuarantineExitRecovery(KeyFrameData& exit_kf, const gtsam::Symbol& exit_symbol);
@@ -536,6 +559,29 @@ private:
     std::size_t loop_rejected_low_mu_ = 0;
     std::size_t loop_rejected_consistency_ = 0;
     std::size_t loop_rejected_degenerate_ = 0;
+    std::size_t loop_rejected_risk_ = 0;
+    std::size_t loop_rolled_back_count_ = 0;
+    std::size_t active_gravity_count_ = 0;
+    FidelityBypassMode fidelity_mode_ = FidelityBypassMode::NativeBypass;
+    Eigen::Isometry3d frozen_map_to_odom_ = Eigen::Isometry3d::Identity();
+    int nominal_idle_streak_kfs_ = 0;
+    std::size_t fidelity_enter_count_ = 0;
+    std::size_t fidelity_exit_count_ = 0;
+    struct PendingLoopFactorSlot
+    {
+        std::size_t loop_constraint_idx = 0;
+        std::size_t graph_index = 0;
+        std::size_t source_id = 0;
+        std::size_t target_id = 0;
+    };
+    struct ActiveLoopRecord
+    {
+        gtsam::FactorIndex isam_factor_idx = 0;
+        std::size_t source_id = 0;
+        std::size_t target_id = 0;
+    };
+    std::vector<PendingLoopFactorSlot> pending_loop_factor_slots_;
+    std::vector<ActiveLoopRecord> active_loop_factors_;
     struct PreUpdateNisSample { double nis = 0.0; int dof = 0; };
     std::vector<PreUpdateNisSample> pre_nis_loop_;
     std::vector<PreUpdateNisSample> pre_nis_loop_all_;

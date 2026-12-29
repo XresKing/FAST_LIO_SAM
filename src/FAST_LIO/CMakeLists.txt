@@ -86,6 +86,7 @@ add_library(fast_lio_structural_core STATIC
   src/plane_covariance.cpp
   src/relative_plane_factor.cpp
   src/plane_registration.cpp
+  src/risk_limited_fusion.cpp
   src/structural_priors.cpp
 )
 add_dependencies(fast_lio_structural_core ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
@@ -335,6 +336,16 @@ if(CATKIN_ENABLE_TESTING)
       target_link_libraries(test_v072_weak_subspace_thinning gtest_main)
     elseif(TARGET GTest::Main)
       target_link_libraries(test_v072_weak_subspace_thinning GTest::Main)
+    endif()
+  endif()
+  catkin_add_gtest(test_v073_risk_limited_and_bypass test/test_v073_risk_limited_and_bypass.cpp)
+  if(TARGET test_v073_risk_limited_and_bypass)
+    add_dependencies(test_v073_risk_limited_and_bypass ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+    target_link_libraries(test_v073_risk_limited_and_bypass fast_lio_pgo_core ${catkin_LIBRARIES} ${PCL_LIBRARIES} gtsam small_gicp::small_gicp)
+    if(TARGET gtest_main)
+      target_link_libraries(test_v073_risk_limited_and_bypass gtest_main)
+    elseif(TARGET GTest::Main)
+      target_link_libraries(test_v073_risk_limited_and_bypass GTest::Main)
     endif()
   endif()
 endif()

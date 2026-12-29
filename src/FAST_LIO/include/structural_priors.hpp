@@ -28,6 +28,7 @@
 #include "plane_covariance.hpp"
 #include "plane_registration.hpp"
 #include "relative_plane_factor.hpp"
+#include "risk_limited_fusion.hpp"
 
 namespace pgo
 {
@@ -126,6 +127,9 @@ struct StructuralPriorConfig
     double cylinder_dir_sigma_deg = 2.0;
     double cylinder_mu_thresh = 0.8;
     double cylinder_mu_hard_cutoff = 1.5;
+
+    // v0.7.3 (N17): directional MSE risk-limited admission for structural plane observations.
+    RiskLimitedConfig risk_limited;
 };
 
 struct LocalPlaneObservation
@@ -474,7 +478,8 @@ public:
         const gtsam::Values& optimized_estimates,
         const MeasuredGravityHint* measured_gravity = nullptr,
         double plane_arb_sigma_scale = 1.0,
-        const Eigen::Isometry3d* odom_pose_lidar = nullptr);
+        const Eigen::Isometry3d* odom_pose_lidar = nullptr,
+        const Matrix6* prior_pose_cov_lidar = nullptr);
 
     void bindNewIsamFactorIndices(
         const gtsam::FactorIndices& new_indices,
@@ -535,6 +540,17 @@ public:
     }
     std::size_t maxActiveTracksObserved() const { return max_active_tracks_observed_; }
     std::size_t activeTracksCount() const { return active_planes_.size(); }
+    std::size_t activeInIsamTrackCount() const
+    {
+        std::size_t cnt = 0;
+        for(const auto& tr : active_planes_)
+        {
+            if(tr.in_isam)
+                ++cnt;
+        }
+        return cnt;
+    }
+    std::size_t totalPlaneRejectedRisk() const { return total_plane_rejected_risk_; }
 
 private:
     struct BufferedPlaneObs
@@ -662,7 +678,8 @@ private:
         gtsam::Values& initial_estimates,
         const gtsam::Values& optimized_estimates,
         const MeasuredGravityHint* measured_gravity,
-        double plane_arb_sigma_scale = 1.0);
+        double plane_arb_sigma_scale = 1.0,
+        const Matrix6* prior_pose_cov_lidar = nullptr);
 
     void sealOrTrimTrack(
         PlaneLandmarkTrack& tr,
@@ -708,6 +725,7 @@ private:
     std::size_t total_reg_rejected_low_rank_ = 0;
     std::size_t total_reg_rejected_low_gain_ = 0;
     std::size_t total_reg_rejected_consistency_ = 0;
+    std::size_t total_plane_rejected_risk_ = 0;
     double reg_gain_min_sum_ = 0.0;
     double reg_gain_weak_sum_ = 0.0;
     std::size_t reg_gain_eval_cnt_ = 0;

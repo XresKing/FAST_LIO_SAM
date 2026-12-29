@@ -1304,7 +1304,8 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
     const gtsam::Values& optimized_estimates,
     const MeasuredGravityHint* measured_gravity,
     const double plane_arb_sigma_scale,
-    const Eigen::Isometry3d* odom_pose_lidar)
+    const Eigen::Isometry3d* odom_pose_lidar,
+    const Matrix6* prior_pose_cov_lidar)
 {
     StructuralStepReport report;
     const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
@@ -1335,7 +1336,7 @@ StructuralStepReport StructuralPriorManager::processKeyframe(
         report = processKeyframeGaugeFree(
             kf_id, arc_len_m, world_T_lidar, odom_T, cloud_lidar, geometry,
             gravity_down_lidar, isam, graph, initial_estimates, optimized_estimates,
-            measured_gravity, arb_scale);
+            measured_gravity, arb_scale, prior_pose_cov_lidar);
     }
     else if(config_.enable_plane_priors)
     {
@@ -2354,7 +2355,8 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
     gtsam::Values& initial_estimates,
     const gtsam::Values& optimized_estimates,
     const MeasuredGravityHint* measured_gravity,
-    const double plane_arb_sigma_scale)
+    const double plane_arb_sigma_scale,
+    const Matrix6* prior_pose_cov_lidar)
 {
     StructuralStepReport report;
     const double arb_scale = std::clamp(plane_arb_sigma_scale, 1.0, 10.0);
@@ -2712,20 +2714,56 @@ StructuralStepReport StructuralPriorManager::processKeyframeGaugeFree(
                     }
                     if(all_poses_ok && pose_keys.size() >= 2u)
                     {
-                        if(tr.in_isam)
+                        // v0.7.3 (N17): directional MSE risk gate for structural plane updates.
+                        bool plane_risk_ok = true;
+                        if(config_.risk_limited.enabled && config_.risk_limited.enable_plane_risk_gate &&
+                           prior_pose_cov_lidar != nullptr && prior_pose_cov_lidar->allFinite())
                         {
-                            report.remove_factor_indices.push_back(tr.isam_factor_idx);
+                            const gtsam::Symbol a_sym('x', tr.pose_kf_ids.front());
+                            Eigen::Isometry3d w_T_a = Eigen::Isometry3d::Identity();
+                            if(getCurrentPose(a_sym, initial_estimates, optimized_estimates, w_T_a))
+                            {
+                                const Eigen::Isometry3d w_T_k = world_T_lidar;
+                                const Eigen::Isometry3d a_T_k = w_T_a.inverse() * w_T_k;
+                                const gtsam::Pose3 pose_a_k(
+                                    gtsam::Rot3(a_T_k.linear()), gtsam::Point3(a_T_k.translation()));
+                                gtsam::Matrix36 H_pose_3x6 = gtsam::Matrix36::Zero();
+                                (void)tr.smart_obs.front().measured_plane.transform(
+                                    pose_a_k, boost::none, H_pose_3x6);
+                                const Eigen::Matrix3d B_plane = buildPlaneBiasEllipsoid(
+                                    obs.rmse_m, obs.span_m, obs.is_floor_candidate,
+                                    config_.plane_floor_sigma_scale, config_.risk_limited);
+                                const RiskEvaluationResult risk_res = evaluatePlaneRiskLimited(
+                                    *prior_pose_cov_lidar, H_pose_3x6, scaled_cov, B_plane,
+                                    std::max(1.0, obs.span_m), config_.risk_limited);
+                                if(risk_res.valid && !risk_res.admitted)
+                                {
+                                    plane_risk_ok = false;
+                                    ++total_plane_rejected_risk_;
+                                    FL_DETAIL("STRUCT", "plane_rejected_risk",
+                                              "kf=" << kf_id << " plane=" << tr.plane_id
+                                                    << " margin=" << risk_res.min_active_mse_margin
+                                                    << " reason=" << risk_res.rejection_reason);
+                                }
+                            }
                         }
-                        else
+                        if(plane_risk_ok)
                         {
-                            tr.initialized_in_graph = true;
-                            ++report.plane_landmarks_created;
+                            if(tr.in_isam)
+                            {
+                                report.remove_factor_indices.push_back(tr.isam_factor_idx);
+                            }
+                            else
+                            {
+                                tr.initialized_in_graph = true;
+                                ++report.plane_landmarks_created;
+                            }
+                            graph.add(SmartPlaneTrackFactor(pose_keys, tr.smart_obs));
+                            report.pending_smart_factor_slots.push_back(
+                                StructuralStepReport::PendingSmartFactorSlot{tr.plane_id, graph.size() - 1u});
+                            ++report.plane_factors_added;
+                            ++total_plane_factors_;
                         }
-                        graph.add(SmartPlaneTrackFactor(pose_keys, tr.smart_obs));
-                        report.pending_smart_factor_slots.push_back(
-                            StructuralStepReport::PendingSmartFactorSlot{tr.plane_id, graph.size() - 1u});
-                        ++report.plane_factors_added;
-                        ++total_plane_factors_;
                     }
                 }
             }

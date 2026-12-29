@@ -1825,6 +1825,16 @@ MODE_OVERRIDES = {
                 "plane_long_horizon_striding_en": True, "max_obs_per_track": 10,
                 "plane_thinning_policy": "weak_subspace_info"},
     },
+    "v073_default": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True},
+    },
+    "v073_risk_off": {
+        "pgo_enable": True, "mu_decouple": False, "collect_timing": True, "rate_override": 1.0,
+        "mapping_overrides": {"ikdtree_sync_rebuild_en": True},
+        "pgo": {"deterministic_loop_mode": True, "risk_limited_enabled": False},
+    },
     "p2_v0616_noloop": {
         "pgo_enable": True,
         "mu_decouple": False,
@@ -2492,6 +2502,12 @@ def run_single(seq_name, mode_name, run_idx, out_root, ref_kf_map, sequences, ra
                         "loop_nis_all_in99_ratio": _opt_float("loop_nis_all_in99_ratio"),
                         "loop_nis_rej_count": int(tr["loop_nis_rej_count"]) if "loop_nis_rej_count" in tr else None,
                         "loop_nis_rej_mean": _opt_float("loop_nis_rej_mean"),
+                        "loop_rejected_risk": int(tr["loop_rejected_risk"]) if "loop_rejected_risk" in tr else None,
+                        "loop_rolled_back": int(tr["loop_rolled_back"]) if "loop_rolled_back" in tr else None,
+                        "plane_rejected_risk": int(tr["plane_rejected_risk"]) if "plane_rejected_risk" in tr else None,
+                        "fidelity_mode": int(tr["fidelity_mode"]) if "fidelity_mode" in tr else None,
+                        "fidelity_enter_count": int(tr["fidelity_enter_count"]) if "fidelity_enter_count" in tr else None,
+                        "fidelity_exit_count": int(tr["fidelity_exit_count"]) if "fidelity_exit_count" in tr else None,
                     }
             grav_stats = analyze_gravity_csv(out_dir / "gravity.csv")
             pln_stats = analyze_plane_residuals(run_dir / "factor_residuals.csv")
@@ -3607,6 +3623,19 @@ def build_jobs(part):
         for seq in ("exp01_construction_ground_level", "Tunneling_tunnel5_gamma"):
             jobs.append((seq, "v072_m5_c", 1))
             jobs.append((seq, "v072_m5_e", 1))
+    elif part == "v073_risk_check":
+        for seq in (
+            "Offroad1_alpha",
+            "exp01_construction_ground_level",
+            "exp06_construction_upper_level_3",
+            "exp07_long_corridor",
+            "Offroad7_gamma",
+            "Tunneling_tunnel4_gamma",
+            "hallway",
+        ):
+            jobs.append((seq, "v073_default", 1))
+        for seq in ("Offroad1_alpha", "exp01_construction_ground_level"):
+            jobs.append((seq, "v073_risk_off", 1))
     return jobs
 
 
@@ -3621,7 +3650,7 @@ def main():
             "tro_m0", "tro_m2", "tro_m3", "tro_m35_fast", "tro_m35_diag", "tro_m35", "tro_m4_lite",
             "tim_smoke", "tim_main", "tim_noloop", "tim_noloop_ext", "tim_baseline", "tim_ablation", "tim_runtime",
             "tim_ladder", "tim_t3_geode", "tim_ext_default", "tim_t3_ours_avia", "tim_baseline_1x", "tim_v058_verify",
-            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation",
+            "p0_equiv", "p0_orth_cal", "p0_v061_fe", "p0_v061_be", "p0_v061_be_loopfix", "p1_v062_core", "p1_v063_core", "p1_v064_core", "p1_v065_core", "p2_v066_gate", "p2_v067_ablation", "p2_v067_gate", "p2_v068_gate", "p2_v069_gate", "p2_v0610_gate", "p2g_profile_dev", "p2g_cal_sweep", "p2_v0611_gate", "p2_v0611_ablation", "p2_v0611_holdout", "p2_v0613_sweep", "p2_v0613_gate", "p2_v0613_ablation", "p2_v0614_dev_check", "p2_v0614_gate", "p2_v0614_ablation", "p2_v0615_ablation", "p2_v0615_gate", "p2_v0616_profile_dev", "p2_v0616_ablation", "p2_v0616_gate", "p2_v0617_profile_dev", "p2_v0617_gate", "p2_v0618_repeat3x", "p2_v0618_holdout", "v0619a_regression", "v0619a_exp01_det_vs_async", "v0619b_n15_audit", "v070_m15_check", "v071_m4_ablation", "v071_m4_c3c4_recheck", "v071_m4_density", "v072_m5_ablation", "v073_risk_check",
         ],
         required=True,
     )
