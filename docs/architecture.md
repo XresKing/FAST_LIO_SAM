@@ -1,6 +1,6 @@
 # FAST_LIO_SAM 工程架构与代码审计图谱
 
-> **定性概述**：本项目是在 **FAST-LIO2**（紧耦合误差状态迭代卡尔曼滤波 IESKF / IKFoM 前端 + `ikd-Tree` 局部地图）原版骨架上持续叠加演进出的 **LiDAR-Inertial SLAM 系统**。前端扩展了可切换的 `VoxelMap++` 风格概率体素平面图、基于信息增益比 $\mu$ 的退化诊断/子空间解耦/地图写隔离门控、多套关键帧门控与盲飞惯性接管接口；后端挂接了基于 **GTSAM iSAM2** 的异步双线程位姿图优化（`PgoBackend`）、`small_gicp` + `ScanContext` 回环/跨会话拼接、重力姿态先验仲裁以及两套并存的分段平面/圆管结构先验后端（传统锚定地标与无规范 Schur 消元 + 部分秩星座配准）。
+> **定性概述**：本项目是在 **FAST-LIO2**（紧耦合误差状态迭代卡尔曼滤波 IESKF / IKFoM 前端 + `ikd-Tree` 局部地图）原版骨架上持续演进出的 **LiDAR-Inertial SLAM 系统（当前版本 `v0.7.5`，算法二进制冻结于 `v0.7.4`）**。前端扩展了可切换的 `VoxelMap++` 风格概率体素平面图、基于信息增益比 $\mu$ 的退化诊断/子空间解耦/地图写隔离门控、多套关键帧门控、盲飞惯性接管接口，以及 **双层定位完整性监测与共形保护级（`IntegrityMonitor`，`M7`）**；后端挂接了基于 **GTSAM iSAM2** 的异步双线程位姿图优化（`PgoBackend`）、`RelativeOdomPropagator` 跨关键帧相关保持随机传播（`M1 / M1.5`）、`spatial_corr_info` 等立体角空间相关方向信息建模（`M4`）、`small_gicp` + `ScanContext` 回环/跨会话拼接、重力姿态先验仲裁（含默认关闭的 `BiasDecoupledGravityFactor` `M2` 负消融）、两套并存的分段平面/圆管结构先验后端（传统锚定地标与无规范 Schur 消元 + 弱子空间信息平面抽稀 `M5` + 部分秩星座配准），以及 **方向 MSE 风险受限融合与三态保真旁路（`risk_limited_fusion`，`M6`）**。
 
 ---
 
@@ -19,6 +19,11 @@
 | `StructuralPriorManager` + 平面/圆管因子族 | [structural_priors.hpp](../src/FAST_LIO/include/structural_priors.hpp) / [relative_plane_factor.hpp](../src/FAST_LIO/include/relative_plane_factor.hpp) / [plane_registration.hpp](../src/FAST_LIO/include/plane_registration.hpp) / [plane_covariance.hpp](../src/FAST_LIO/include/plane_covariance.hpp) | 关键帧点云、`world_T_lidar`、`GeometrySnapshot`、重力提示、`ISAM2`/`Values` | 增删 `SmartPlaneTrackFactor` / `PlaneRegistrationFactor` / `CylinderSectionFactor` 或旧式因子；输出 `RollPitchSupportSummary` 与 `StructuralStepReport` | 持 `active_planes_`、`cylinder_track_`、`active_seg_`、`matured_segments_`、`plane_res_window_`、`recent_bridges_` 等 | 嵌套于 `PgoBackend`，仅由 `worker_thread_`（与 `stop()` 收尾）访问 |
 | 后端辅助与 I/O（`pgo_measurements` / `scan_context` / `pgo_map_io` / `voxel_select` / `console_log` / `diagnostic_io`） | [pgo_measurements.hpp](../src/FAST_LIO/src/pgo_measurements.hpp) / [scan_context.hpp](../src/FAST_LIO/src/scan_context.hpp) / [pgo_map_io.hpp](../src/FAST_LIO/src/pgo_map_io.hpp) / [voxel_select.hpp](../src/FAST_LIO/src/voxel_select.hpp) / [console_log.hpp](../src/FAST_LIO/src/console_log.hpp) / [diagnostic_io.hpp](../src/FAST_LIO/src/diagnostic_io.hpp) | `GeometrySnapshot`、点云、`PgoSnapshot`、日志事件 | 自适应 6x6 里程计协方差、ScanContext 描述符、全局地图 PCD、受互斥锁保护的节流日志 | `console_log::RateGate` 内置互斥锁保护静态节流状态 | 多线程共用 |
 | `structural_information`（可观测性与 Schur 增益分析，仅单测） | [structural_information.hpp](../src/FAST_LIO/include/structural_information.hpp) | 点面/平面/圆管/重力 Hessian、`GeometrySnapshot` | `ObservabilityReport`、`SchurGainResult`、增广 $\mu_k$ | `TrajectoryObservabilityAccumulator` | 仅在 `test_tro_structural` 单元测试中链接调用，不进主程序 |
+| `RelativeOdomPropagator`（`M1 / M1.5` 相关保持相对里程计传播） | [relative_odom_propagator.hpp](../src/FAST_LIO/include/relative_odom_propagator.hpp) | 关键帧间 IMU 传播与 LiDAR 信息、球面宏面片索引（单一编解码真值 `N01`） | 15 维相对位姿协方差与跨关键帧相关传播摘要（`corr_summary`） | 无锁实例，随 `LaserMapper` 与 `PgoBackend` 帧间隔维护 | 主线程累积，随 `KeyFrameData` 传入 `worker_thread_` |
+| `spatial_corr_info`（`M4` 空间相关方向信息模型） | [spatial_corr_info.hpp](../src/FAST_LIO/include/spatial_corr_info.hpp) | 局部点面观测、球面等立体角分桶（`C0`–`C4`，默认 `C2`）、共享平面协方差 | 有效方向 Fisher 信息（支持低维 Woodbury 消元） | 无状态 / 纯函数与轻量配置结构 | `worker_thread_` 与 `loop_worker_thread_` |
+| `BiasDecoupledGravityFactor`（`M2` 偏置解耦重力因子，默认关闭） | [structural_priors.hpp](../src/FAST_LIO/include/structural_priors.hpp) | IMU 比力观测、位姿与偏置变量 | 2-DoF 切空间重力姿态残差 | 因子图只读（默认关闭，归档为负消融与可辨识性边界） | 仅启用消融时由 `worker_thread_` 插入 |
+| `risk_limited_fusion`（`M6` 风险受限增强与三态保真旁路） | [risk_limited_fusion.hpp](../src/FAST_LIO/include/risk_limited_fusion.hpp) | 候选回环/平面信息增益、先验协方差、偏差上界 | 方向 MSE 风险门判据、`FidelityBypassMode`（`NativeBypass / Enhanced / RigidFrozenBypass`） | `PgoBackend` 与 `StructuralPriorManager` 持有状态机计数与回滚槽 | `worker_thread_` |
+| `IntegrityMonitor`（`M7` 双层定位完整性监测与共形保护级） | [integrity_monitor.hpp](../src/FAST_LIO/include/integrity_monitor.hpp) | `IntegrityObservation`（局部/全局协方差、匹配数、速度/加速度、滑行时长） | 五态语义、`PL_local / PL_global`、`/pgo/integrity_status`、`integrity_log.csv` / `integrity_summary.csv` | `LaserMapper` 持 `integrity_monitor_` 与状态历史 | `LaserMapper::run()` 主线程（统一覆盖全部 3 条扫描路径） |
 | 离线 PGO 诊断工具（`offline_pgo::`） | [graph_io.hpp](../src/FAST_LIO/tools/offline_pgo/graph_io.hpp) / [recovery.hpp](../src/FAST_LIO/tools/offline_pgo/recovery.hpp) / [spectrum.hpp](../src/FAST_LIO/tools/offline_pgo/spectrum.hpp) | 离线冻结日志 CSV、稀疏 Hessian | `offline_pgo_replay` / `offline_pgo_modes` / `offline_recovery_candidate` | 与主进程隔离 | 独立离线可执行进程 |
 
 ---
@@ -44,21 +49,23 @@ flowchart LR
         ImuProc["ImuProcess 传播与去畸变"]
         IESKF["esekf 迭代与 hShareModel OpenMP"]
         MapBE["FrontendMapBackend ikdTree 或 VoxelMap"]
-        Degen["degen 分析 subspace 投影与 WriteGate"]
+        Degen["degen 分析与 RelOdom M1.5 累积"]
         KFGates["关键帧门控 Dynamic / WeakDir / NIS"]
-        PubNode["ROS 发布与 PCD 导出"]
+        Integ["IntegrityMonitor M7 五态与保护级"]
+        PubNode["ROS 发布与 integrity 状态导出"]
     end
 
     subgraph T_PGO["PgoBackend::worker_thread_ 优化线程"]
         KfQ["keyframe_queue_ 与 queue_mutex_"]
         GraphOpt["processKeyframe 与 iSAM2 graph_mutex_"]
-        StructMgr["StructuralPriorManager 平面与圆管因子"]
+        StructMgr["StructuralPrior M5 弱子空间抽稀"]
+        RiskGate["RiskLimited M6 MSE 风险门与三态旁路"]
         PubState["published_snapshot_ 与 result_mutex_"]
     end
 
     subgraph T_LOOP["PgoBackend::loop_worker_thread_ 回环线程"]
         LoopQ["pending_loop_job_ 与 loop_mutex_"]
-        LoopReg["ScanContext 与 small_gicp 验证"]
+        LoopReg["ScanContext small_gicp 与 M4 等立体角协方差"]
     end
 
     LidarCB --> Preproc --> BufQ
@@ -73,17 +80,18 @@ flowchart LR
     IESKF --> Degen
     Degen -.->|"写隔离与 mu 冻结"| MapBE
     Degen --> KFGates
-    IESKF --> PubNode
+    KFGates -.->|"coasting 门控"| Integ
+    IESKF --> Integ --> PubNode
 
     KFGates -->|"enqueueKeyframe"| KfQ
     RawWin -.->|"盲飞提取样本"| KFGates
     KfQ -->|"queue_cv_ 唤醒"| GraphOpt
-    GraphOpt --> StructMgr --> GraphOpt
+    GraphOpt --> StructMgr --> RiskGate --> GraphOpt
     GraphOpt -->|"投递候选任务"| LoopQ
     LoopQ -->|"loop_cv_ 唤醒"| LoopReg
-    LoopReg -.->|"completed_loop_batches_"| GraphOpt
+    LoopReg -.->|"completed_loop_batches_"| RiskGate
     GraphOpt --> PubState
-    PubState -.->|"getSnapShot 与 Reset"| PubNode
+    PubState -.->|"getSnapShot 与全局协方差"| Integ
     PubState -.->|"FrontendResetCommand"| KFGates
 ```
 

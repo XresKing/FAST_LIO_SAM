@@ -1,5 +1,5 @@
-# fast_lio (FAST_LIO_SAM v0.6.18)
+# fast_lio (FAST_LIO_SAM v0.7.5)
 
-本目录为 **FAST_LIO_SAM** 的核心 ROS 1 功能包（包名 `fast_lio`）。
+本目录为 **FAST_LIO_SAM** 的核心 ROS 1 功能包（包名 `fast_lio`），提供相关性感知不确定度传播（`M1.5 / M4(C2)`）、弱子空间信息平面抽稀（`M5(E)`）、方向 MSE 风险受限融合与三态保真旁路（`M6`），以及双层定位完整性监测与共形保护级（`M7`）。
 
-完整特性介绍、双前端地图后端（`ikd-Tree` / `VoxelMap++`）选型建议、编译步骤、各雷达启动命令与 YAML 参数说明，请查阅仓库根目录文档：[`../../README.md`](../../README.md)。
+完整特性介绍、双前端地图后端（`ikd-Tree` / `VoxelMap++`）选型建议、编译步骤、各雷达启动命令、YAML 参数与 `v0.7.5` 基准报告，请查阅仓库根目录文档：[`../../README.md`](../../README.md)。

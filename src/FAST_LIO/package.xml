@@ -1,12 +1,12 @@
 <?xml version="1.0"?>
 <package>
   <name>fast_lio</name>
-  <version>0.6.18</version>
+  <version>0.7.5</version>
 
   <description>
-    FAST_LIO_SAM: Degeneracy-aware LiDAR-Inertial SLAM with dual ikd-Tree / VoxelMap++
-    frontend backends, mu-unified observability supervision, GTSAM iSAM2 pose graph
-    optimization, and piecewise structural priors.
+    FAST_LIO_SAM: Correlation-aware uncertainty propagation, risk-limited structural
+    fusion, and two-tier conformal integrity monitoring for LiDAR-Inertial SLAM
+    built on FAST-LIO2 and GTSAM iSAM2.
   </description>
 
   <maintainer email="dev@livoxtech.com">claydergc</maintainer>
